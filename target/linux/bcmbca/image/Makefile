@@ -44,4 +44,17 @@ define Image/mkfs/squashfs-common
 		-comp $(SQUASHFSCOMP) $(SQUASHFSOPT)
 endef
 
+define Device/nokia_bgw320_505
+  DEVICE_VENDOR := Nokia
+  DEVICE_MODEL := BGW320-505
+  SUPPORTED_DEVICES := nokia,bgw320-505
+  DEVICE_DTS := bcm96858-bgw320-505
+  # CFE TFTP boot: emit plain ARM64 Image + built-in initramfs, not FIT
+  KERNEL := kernel-bin
+  KERNEL_INITRAMFS := kernel-bin
+  KERNEL_INITRAMFS_SUFFIX := -initramfs-kernel.bin
+  IMAGES :=
+endef
+TARGET_DEVICES += nokia_bgw320_505
+
 $(eval $(call BuildImage))

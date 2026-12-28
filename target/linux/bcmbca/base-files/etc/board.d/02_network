@@ -9,6 +9,10 @@ board_config_update
 board=$(board_name)
 
 case "$board" in
+nokia,bgw320-505)
+	# M8 bring-up mapping (placeholder until 6858 XRDP port map is verified)
+	ucidef_set_interfaces_lan_wan "eth0" "eth1"
+	;;
 tianyi,tewa-1108v|\
 ty,tewa-1108v)
 	# Bridge all 4 RJ45 ports (eth0=2.5G YT8821C, eth1..eth3=1G EGPHY)

@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Nokia BGW320-505 (BCM96858 / BCM6858) - M0 bring-up device tree
+ *
+ * Baseline: bcm96858.dts (upstream "BCM96858 Reference Board"), which only
+ * enables uart0/hsspi/nand and declares 128 MiB of DRAM.  The BGW320-505
+ * differs in two ways that matter for M0:
+ *
+ *   1. DDR is 1 GiB, not 128 MiB.  CFE prints
+ *      "Total Memory: 1073741824 bytes (1024MB)" on every cold boot and the
+ *      shipped 4.1.45 kernel manages ~973 MiB, so the memory node has to be
+ *      overridden here.
+ *   2. Only UART0 (0xff800640, GIC SPI 32) is needed for M0.  eMMC/PCIe/NAND
+ *      stay disabled: M0 = serial console + initramfs shell only.
+ *
+ * Vendor cross-checks (both live in this workspace):
+ *   - work/sdk-build-41/kernel/dts/96858.dts (4.1 SDK board dts): UART0 at
+ *     0x640 / SPI 32, same as upstream.  Its "uart_clk = 29491200" applies to
+ *     a bcm6345-uart node kept status="disabled" (the vendor kernel used
+ *     CONFIG_BCM_SERIAL), so it is NOT evidence for the mainline clock.
+ *   - work/fw-unpack/dtbs/3175_bgw320_500.dtb (U-Boot-era vendor DTB): the
+ *     live serial0 node is clocked from periph-osc = 200 MHz, which is
+ *     exactly the upstream bcm6858.dtsi periph_clk.  Hence no clock override.
+ *
+ * The RDPA Runner stack (rdpa.ko / data_path_init) needs the vendor
+ * reserved-memory nodes below; they were deliberately omitted during the
+ * M0-only stage and are restored now that the BCM driver stack builds.
+ */
+
+#include "broadcom/bcmbca/bcm96858.dts"
+
+/*
+ * CFE keeps the ARM bootstrap / spin-table release code in the first 128 KiB
+ * of DRAM (0xfff8 is the shared spin-table release address).  Reserve it so
+ * the mainline kernel does not allocate over the secondary-CPU mailbox.
+ */
+/ {
+	model = "Nokia BGW320-505 (BCM96858)";
+	compatible = "nokia,bgw320-505", "brcm,bcm96858", "brcm,bcm6858", "brcm,bcmbca";
+
+	/*
+	 * BGW320 CFE does not implement PSCI/SMCCC: an SMC call traps.  The
+	 * vendor 4.1 DTB instead boots secondary Brahma-B53 cores through the
+	 * spin-table at 0xfff8.  Drop the inherited PSCI node (psci_dt_init()
+	 * ignores status="disabled") and switch CPUs 1..3 to spin-table, as in
+	 * vendor dts/bcm_b53_template.dtsi.
+	 */
+	/delete-node/ psci;
+
+	chosen {
+		/*
+		 * console=ttyS0 selects drivers/tty/serial/bcm63xx_uart.c
+		 * ("brcm,bcm6345-uart", uart_driver dev_name "ttyS").
+		 * "earlycon" without arguments resolves through stdout-path and
+		 * the driver's OF_EARLYCON_DECLARE.  ignore_loglevel keeps the
+		 * full boot log on the console for M0 forensics; panic=10 makes a
+		 * failed boot fall back to a normal CFE autoboot (production slot)
+		 * instead of hanging forever.
+		 */
+		bootargs = "console=ttyS0,115200 earlycon ignore_loglevel panic=10 clk_ignore_unused pd_ignore_unused bcm6858_xrdp.stage2=0 bcm6858_xrdp.stage3=1";
+		stdout-path = "serial0:115200n8";
+	};
+
+	/*
+	 * Vendor 4.1 DTS reserved-memory layout.  BcmMemReserveGetByName() in
+	 * the ported support layer looks these up by the stripped node name
+	 * ("fpm_pool", "rnr_tbls", ...).
+	 */
+	reserved-memory {
+		#address-cells = <0x2>;
+		#size-cells = <0x2>;
+		ranges;
+
+		dt_reserved_arm_boot {
+			reg = <0x0 0x0 0x0 0x20000>;
+			no-map;
+		};
+
+		dt_reserved_fpm_pool {
+			reg = <0x0 0x1e000000 0x0 0x2000000>; /* 32 MiB */
+		};
+		dt_reserved_rnr_tbls {
+			reg = <0x0 0x1dc00000 0x0 0x800000>; /* 8 MiB */
+		};
+		/* CFE patches these regs at boot (vendor placeholders). */
+		dt_reserved_dhd0 {
+			reg = <0x0 0x0 0x0 0xe00000>;
+		};
+		dt_reserved_dhd1 {
+			reg = <0x0 0x0 0x0 0xe00000>;
+		};
+		dt_reserved_dhd2 {
+			reg = <0x0 0x0 0x0 0xe00000>;
+		};
+		/*
+		 * CFE's XRDP CPU rings/descriptors and packet buffers live in
+		 * DDR 0x01000000..0x04000000.  CFE's ether_close is a no-op, so
+		 * the runner can still DMA to those pages after handoff; keep
+		 * them out of the kernel allocator until bcm_enet reinitialises
+		 * the rings.
+		 */
+		dt_reserved_cfe_rdp {
+			reg = <0x0 0x1000000 0x0 0x3000000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * Trigger the ported 4.1 bcm_legacy_io_map init: maps bcm_legacy_irq_map
+	 * and bcm_io_block_address[] used by lport/rdpa register accessors.
+	 */
+	brcm_legacy: legacy {
+		compatible = "brcm,brcm-legacy";
+		interrupt-parent = <&gic>;
+	};
+};
+
+/*
+ * 1 GiB of DDR at 0x0.  This replaces the reference board's 128 MiB node.
+ * (Address/size cells come from bcm6858.dtsi: #address-cells = #size-cells = 2.)
+ */
+&{/memory@0} {
+	reg = <0x0 0x0 0x0 0x40000000>;
+};
+
+&B53_0 {
+	/delete-property/ enable-method;
+};
+
+&B53_1 {
+	enable-method = "spin-table";
+	cpu-release-addr = <0x0 0xfff8>;
+};
+
+&B53_2 {
+	enable-method = "spin-table";
+	cpu-release-addr = <0x0 0xfff8>;
+};
+
+&B53_3 {
+	enable-method = "spin-table";
+	cpu-release-addr = <0x0 0xfff8>;
+};
+
+&uart0 {
+	status = "okay";
+};
+
+/* Not part of M0; keep the reference-board peripherals quiet. */
+&hsspi {
+	status = "disabled";
+};
+
+&nand_controller {
+	status = "disabled";
+};
+
+/*
+ * eMMC / SDHCI controller at 0xff858000 (bus@ff800000 offset 0x58000).
+ *
+ * The BGW320-505 eMMC is soldered and the boardparm table has no SD card
+ * detect external IRQ, so the host is non-removable and has no card-detect
+ * or write-protect GPIO.  Keep the vendor 8-bit, 3.3V-only (no-1-8-v)
+ * setup.  Register windows match the vendor DTB exactly:
+ *   sdhci-base       0xff858000 (SDHCI core)
+ *   sdhci-topcfg     0xff858100 (EMMC_TOP_CFG)
+ *   sdhci-boot       0xff858200 (EMMC_BOOT)
+ *   sdhci-ahbss-ctrl 0xff858300 (AHBSS_CTRL)
+ * The vendor 4.19 DTS has no clock-frequency and the vendor PMC has no
+ * BCM96858 SDHCI PLL entry, so the driver uses the hardware CAPS base
+ * clock; periph_clk is the 200 MHz fixed-clock feeding the SDHCI block.
+ */
+&{/bus@ff800000} {
+	sdhci: sdhci@58000 {
+		compatible = "brcm,bcm63xx-sdhci";
+		reg = <0x58000 0x100>,
+		      <0x58100 0x100>,
+		      <0x58200 0x40>,
+		      <0x58300 0x100>;
+		reg-names = "sdhci-base", "sdhci-topcfg", "sdhci-boot",
+			    "sdhci-ahbss-ctrl";
+		interrupts = <GIC_SPI 95 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&periph_clk>;
+		clock-names = "core";
+		bus-width = <8>;
+		non-removable;
+		no-1-8-v;
+		status = "okay";
+	};
+};
+
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Draft PCIe nodes for Nokia BGW320-505 (BCM96858 / BCM6858), mainline 6.18.69.
+ *
+ * Intended to be appended to arch/arm64/boot/dts/broadcom/bcmbca/
+ * bcm96858-bgw320-505.dts after its existing nodes.  The root address/size
+ * cells (2/2), the gic label and GIC_SPI/IRQ_TYPE macros come from
+ * bcm6858.dtsi (included through bcm96858.dts).
+ *
+ * Notes for the 6.18 mainline brcmstb-pcie binding/driver:
+ *  - There is no brcm,pcie-ob-windows property in Linux 6.18; outbound
+ *    windows are programmed from 'ranges' below (WIN0 at 0x400c/0x4070).
+ *  - brcm,bcm6858-pcie must be added to brcm,stb-pcie.yaml (draft patch in
+ *    port/pci/dts/brcm-stb-pcie-6858-binding.patch).
+ *  - The driver obtains MSI via irq_of_parse_and_map(np, 1), so a second
+ *    interrupt is declared. BCM6858 exposes only one GIC SPI per core, so
+ *    both entries use the same SPI; see REPORT.md risk #3 if INTx/MSI share
+ *    the line badly.  Remove msi-parent as a first fallback to disable MSI.
+ *  - No clocks/resets properties: 6858 has no mainline reset-controller
+ *    provider in this tree; reset (MISC_PCIE_CTRL 0x4064 bit2), PHY WAR and
+ *    PMC PMBM power-on are handled inside the patched controller driver.
+ *  - dma-ranges: BGW320-505 has 1 GiB DDR at CPU address 0; BCM6858 inbound
+ *    is mapped at PCI address 0 via BAR1 (vendor DDR_UBUS_ADDRESS_BASE=0).
+ *  - pcie2 is enabled: vendor 4.1 board log shows three 6858 PCI domains
+ *    and a BCM43684 [14e4:aaa4] behind 0002:01:00.0, so core 2 is wired.
+ */
+
+/ {
+	pcie0: pcie@80040000 {
+		compatible = "brcm,bcm6858-pcie";
+		device_type = "pci";
+		reg = <0x0 0x80040000 0x0 0xa000>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+
+		/* Duplicate SPI 60 intentionally satisfies the 2-IRQ MSI binding. */
+		interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "pcie", "msi";
+
+		interrupt-map-mask = <0x0 0x0 0x0 0x0>;
+		interrupt-map = <0x0 0x0 0x0 0x0 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
+
+		msi-controller;
+		msi-parent = <&pcie0>;
+
+		/* 0xC0000000 CPU <-> 0xC0000000 PCI, 256 MiB (vendor layout). */
+		ranges = <0x02000000 0x0 0xc0000000 0x0 0xc0000000 0x0 0x10000000>;
+		/* 1 GiB inbound DMA window at PCI address 0 (BGW320-505 DDR). */
+		dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 0x0 0x40000000>;
+
+		/* Safe mode: keep refclk driven unconditionally during bring-up. */
+		brcm,clkreq-mode = "safe";
+		status = "okay";
+	};
+
+	pcie1: pcie@80050000 {
+		compatible = "brcm,bcm6858-pcie";
+		device_type = "pci";
+		reg = <0x0 0x80050000 0x0 0xa000>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+
+		interrupts = <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "pcie", "msi";
+
+		interrupt-map-mask = <0x0 0x0 0x0 0x0>;
+		interrupt-map = <0x0 0x0 0x0 0x0 &gic GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
+
+		msi-controller;
+		msi-parent = <&pcie1>;
+
+		ranges = <0x02000000 0x0 0xd0000000 0x0 0xd0000000 0x0 0x10000000>;
+		dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 0x0 0x40000000>;
+
+		brcm,clkreq-mode = "safe";
+		status = "okay";
+	};
+
+	pcie2: pcie@80060000 {
+		compatible = "brcm,bcm6858-pcie";
+		device_type = "pci";
+		reg = <0x0 0x80060000 0x0 0xa000>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		#interrupt-cells = <1>;
+
+		interrupts = <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
+		interrupt-names = "pcie", "msi";
+
+		interrupt-map-mask = <0x0 0x0 0x0 0x0>;
+		interrupt-map = <0x0 0x0 0x0 0x0 &gic GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
+
+		msi-controller;
+		msi-parent = <&pcie2>;
+
+		ranges = <0x02000000 0x0 0xe0000000 0x0 0xe0000000 0x0 0x10000000>;
+		dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 0x0 0x40000000>;
+
+		brcm,clkreq-mode = "safe";
+		/* BCM43684 confirmed on 0002:01:00.0 in vendor 4.1 log. */
+		status = "okay";
+	};
+};
+
+/*
+ * BCM6858 XRDP Stage 1 (bring-up probe only, added on top of the M8 DTS).
+ *
+ * This node is intentionally bound only by the new brcm,bcm6858-xrdp-enet
+ * driver (bcm6858_xrdp_main.c).  The 6856 driver's of_match_table lists only
+ * 6856/tewa compatibles, so it will not claim this node.
+ *
+ * Stage 1 maps the windows below, takes a read-only hardware snapshot and
+ * talks C22 MDIO through the LPORT MDIO controller at 0x8013d400 (0x8013c000
+ * is LPORT_CTRL, not the MDIO block).  It does
+ * not load RNR firmware, program rings/FPM, touch QEGPHY/SGMII/UMAC/PON or
+ * enable the XRDP interrupt.  No memory-region property is declared yet: the
+ * FPM pool is not used in Stage 1.
+ */
+/ {
+	ethernet@82000000 {
+		compatible = "brcm,bcm6858-xrdp-enet", "brcm,bcm6858";
+		reg = <0x0 0x82000000 0x0 0xe51000>,
+		      <0x0 0x82d00000 0x0 0x2000>,
+		      <0x0 0x82d02000 0x0 0x2000>,
+		      <0x0 0x82600000 0x0 0x200000>,
+		      <0x0 0x80138000 0x0 0x6000>,
+		      <0x0 0x8013d400 0x0 0x10>,
+		      <0x0 0xff800500 0x0 0x60>;
+		reg-names = "xrdp", "bbh-tx", "bbh-rx", "sbpm-buf",
+			    "lport", "lport-mdio", "gpio";
+		interrupt-parent = <&gic>;
+		interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>;
+		status = "okay";
+
+		mdio {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			/* LAN1 EGPHY: addr 0xae025381, M8 p153 verified. */
+			phy1: ethernet-phy@2 {
+				reg = <2>;
+			};
+		};
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@1 {
+				reg = <1>;
+				label = "lan1";
+				phy-handle = <&phy1>;
+				phy-mode = "gmii";
+			};
+		};
+	};
+};
