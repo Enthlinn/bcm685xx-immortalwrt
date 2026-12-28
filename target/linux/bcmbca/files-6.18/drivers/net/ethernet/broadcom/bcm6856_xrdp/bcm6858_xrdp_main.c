@@ -65,6 +65,7 @@
 #include <linux/sprintf.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <asm/cacheflush.h>
 
@@ -297,8 +298,19 @@ struct bcm6858_xrdp {
 	void __iomem *rdd;
 	struct net_device *netdev;
 	struct delayed_work rx_poll_work;
+	struct delayed_work ka_work;
+	unsigned long ka_sent;
+	unsigned long ka_bad;
+	/* m9w10: fast wedge watchdog (ka_work samples DQM push/pop) */
+	u32 kaw_push;
+	u32 kaw_pop;
+	unsigned int kaw_stall;
+	unsigned long kaw_wedges;
+	bool kaw_frozen;
 	spinlock_t tx_lock;
 	unsigned int tx_next_slot;
+	u8 *tx_buf[8];		/* m9w9: CFE-style per-slot DDR TX buffers */
+	u64 tx_buf_pa[8];
 	unsigned int rx_log;
 	unsigned int tx_log;
 	unsigned int rx_drained;
@@ -776,34 +788,51 @@ static int bcm6858_bpcm_xfer(struct bcm6858_xrdp *priv, u16 dev, u32 off,
 	unsigned int bus = (dev >> 8) & 0x3u;
 	void __iomem *pmbm;
 	u32 ctrl;
-	unsigned int i;
+	unsigned int i, attempt;
 
 	if (!priv->procmon)
 		return -ENODEV;
 	if (bus >= 2)
 		return -EINVAL;
 	pmbm = priv->procmon + BCM6858_PMBM_OFFSET + bus * BCM6858_PMBM_STRIDE;
-	if (readl(pmbm) & PMBM_CTRL_START)
-		return -EBUSY;
-	if (write)
-		writel(*val, pmbm + PMBM_WR_DATA);
-	ctrl = PMBM_CTRL_START | ((dev & 0xffu) << 12) | (off & 0xfffu);
-	if (write)
-		ctrl |= PMBM_CTRL_WRITE;
-	writel(ctrl, pmbm);
-	for (i = 0; i < 10000; i++) {
-		ctrl = readl(pmbm);
-		if (!(ctrl & PMBM_CTRL_START))
-			break;
-		udelay(1);
+	/*
+	 * m9z7: PMBM can still be busy (START set) when probe runs while
+	 * CFE/runner traffic left a transaction in flight, and a single
+	 * PMB slave error is transient.  Wait for completion and retry
+	 * instead of failing immediately (a transient -EBUSY previously
+	 * marked quad0 "not ready" and skipped its DDR/UBUS setup).
+	 */
+	for (attempt = 0; attempt < 3; attempt++) {
+		for (i = 0; i < 2000; i++) {
+			if (!(readl(pmbm) & PMBM_CTRL_START))
+				break;
+			udelay(2);
+		}
+		if (readl(pmbm) & PMBM_CTRL_START)
+			return -EBUSY;
+		if (write)
+			writel(*val, pmbm + PMBM_WR_DATA);
+		ctrl = PMBM_CTRL_START | ((dev & 0xffu) << 12) |
+		       (off & 0xfffu);
+		if (write)
+			ctrl |= PMBM_CTRL_WRITE;
+		writel(ctrl, pmbm);
+		for (i = 0; i < 10000; i++) {
+			ctrl = readl(pmbm);
+			if (!(ctrl & PMBM_CTRL_START))
+				break;
+			udelay(1);
+		}
+		if (ctrl & PMBM_CTRL_START)
+			return -ETIMEDOUT;
+		if (!(ctrl & (PMBM_CTRL_TIMEOUT | PMBM_CTRL_SLAVE_ERR))) {
+			if (!write)
+				*val = readl(pmbm + PMBM_RD_DATA);
+			return 0;
+		}
+		udelay(50);
 	}
-	if (ctrl & PMBM_CTRL_START)
-		return -ETIMEDOUT;
-	if (ctrl & (PMBM_CTRL_TIMEOUT | PMBM_CTRL_SLAVE_ERR))
-		return -EIO;
-	if (!write)
-		*val = readl(pmbm + PMBM_RD_DATA);
-	return 0;
+	return -EIO;
 }
 
 static void bcm6858_bpcm_dump(struct bcm6858_xrdp *priv)
@@ -1652,7 +1681,8 @@ static void bcm6858_s2_6b(struct bcm6858_xrdp *priv, int irq, u32 ier_saved)
 			 "Stage2 S2-6b INJECT skipped: FPM pool4 token invalid\n");
 		return;
 	}
-	paddr = bcm6858_fpm_phys + (u64)bn * 512ULL;
+	/* m9w9: FPM pool4 token buffer size on this board is 256 B */
+	paddr = bcm6858_fpm_phys + (u64)bn * 256ULL;
 	if (paddr + len > bcm6858_fpm_phys + bcm6858_fpm_size) {
 		dev_warn(dev,
 			 "Stage2 S2-6b INJECT skipped: token addr 0x%llx outside pool 0x%llx+0x%llx\n",
@@ -2151,9 +2181,18 @@ static void bcm6858_stage3_quad_prepare(struct bcm6858_xrdp *priv)
 		u16 d = quad_devs[i];
 		u32 zc = 0, sr = 0, w;
 		int rc, attempt;
+		int retry;
 
-		rc = bcm6858_bpcm_xfer(priv, d, BPCM_REG_ZONE(0), &zc, false);
-		rc |= bcm6858_bpcm_xfer(priv, d, BPCM_REG_SR_CONTROL, &sr, false);
+		rc = -EIO;
+		for (retry = 0; retry < 5; retry++) {
+			rc = bcm6858_bpcm_xfer(priv, d, BPCM_REG_ZONE(0), &zc,
+					       false);
+			rc |= bcm6858_bpcm_xfer(priv, d, BPCM_REG_SR_CONTROL,
+						&sr, false);
+			if (!rc)
+				break;
+			msleep(5);
+		}
 		if (!rc && (zc & BPCM_ZONE_PWR_ON_STATE) &&
 		    (zc & BPCM_ZONE_RESET_STATE)) {
 			for (attempt = 0; attempt < 3 &&
@@ -2189,6 +2228,26 @@ static void bcm6858_stage3_quad_prepare(struct bcm6858_xrdp *priv)
 			 "Stage3 BPCM QUAD%u: zone0=0x%08x ON=%u reset_state=%u sr=0x%08x ready=%u\n",
 			 i, zc, (zc >> 26) & 1u, (zc >> 31) & 1u, sr,
 			 !!(ready & BIT(i)));
+	}
+	/*
+	 * m9z7: BPCM status is advisory for a quad that CFE already booted
+	 * from.  Any runner core with GLOBAL_CTRL.EN=1 proves the quad is
+	 * powered/clocked, so never let a transient BPCM failure skip its
+	 * DDR/UBUS relocation (that mismatch wedged TX after a few frames).
+	 */
+	for (i = 0; i < 4; i++) {
+		u32 gctrl = 0;
+		unsigned int c;
+
+		for (c = 0; c < 4; c++)
+			gctrl |= readl(bcm6858_rnr_reg_base(priv, i, c) +
+				       RNR_REG_GLOBAL_CTRL);
+		if ((gctrl & 1u) && !(ready & BIT(i))) {
+			dev_warn(dev,
+				 "Stage3 RC_QUAD%u: BPCM not ready but runner EN=1; forcing ready\n",
+				 i);
+			ready |= BIT(i);
+		}
 	}
 	bcm6858_quad_ready = ready;
 	dev_info(dev, "Stage3 RC_QUAD ready mask=0x%x\n", ready);
@@ -2276,7 +2335,8 @@ static int bcm6858_stage3_send_arp(struct bcm6858_xrdp *priv, unsigned int seq)
 			 seq, raw);
 		return -EAGAIN;
 	}
-	paddr = bcm6858_fpm_phys + (u64)bn * 512ULL;
+	/* m9w9: FPM pool4 token buffer size on this board is 256 B */
+	paddr = bcm6858_fpm_phys + (u64)bn * 256ULL;
 	if (paddr + len > bcm6858_fpm_phys + bcm6858_fpm_size) {
 		dev_warn(dev, "Stage3 TX seq%u: token 0x%llx outside pool\n", seq,
 			 (unsigned long long)paddr);
@@ -2650,6 +2710,265 @@ static void bcm6858_stage3_rx_dump(struct bcm6858_xrdp *priv, const char *tag)
 	bcm6858_rxprobe_walk(priv, tag);
 }
 
+/*
+ * m9z4: full BBH_TX1 + DQM + QM-DQM-status dump to compare good and bad
+ * boots (TX occasionally stalls in boot state; RX always works).
+ */
+static void bcm6858_btx_dump(struct bcm6858_xrdp *priv, const char *tag)
+{
+	struct device *dev = priv->dev;
+	void __iomem *tx = bcm6858_bbh_tx_inst(priv, BCM6858_STAGE3_LAN_PORT);
+	void __iomem *qm = priv->xrdp + XRDP_OFF_QM;
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	u32 qs[2] = { BCM6858_STAGE3_FIRST_Q, BCM6858_STAGE3_Q };
+	unsigned int i, j;
+
+	if (!tx) {
+		dev_info(dev, "M9Z4[%s] no BBH_TX1\n", tag);
+		return;
+	}
+	for (i = 0; i < 20; i += 10) {
+		u32 base = i * 4;
+
+		dev_info(dev,
+			 "M9Z4[%s] BTX1[0x%02x..]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			 tag, base, readl(tx + base), readl(tx + base + 4),
+			 readl(tx + base + 8), readl(tx + base + 12),
+			 readl(tx + base + 16), readl(tx + base + 20),
+			 readl(tx + base + 24), readl(tx + base + 28),
+			 readl(tx + base + 32), readl(tx + base + 36));
+	}
+	for (i = 0; i < 0x60; i += 32) {
+		u32 base = 0x400 + i;
+
+		dev_info(dev,
+			 "M9Z4[%s] BTX1[0x%03x..]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			 tag, base, readl(tx + base), readl(tx + base + 4),
+			 readl(tx + base + 8), readl(tx + base + 12),
+			 readl(tx + base + 16), readl(tx + base + 20),
+			 readl(tx + base + 24), readl(tx + base + 28));
+	}
+	dev_info(dev,
+		 "M9Z4[%s] BTX1[0xb0..]: txrstcmd=%08x dbgsel=%08x clkgate=%08x\n",
+		 tag, readl(tx + 0xb0), readl(tx + 0xb4), readl(tx + 0xb8));
+	dev_info(dev,
+		 "M9Z4[%s] BTX1[0x500..] P = %08x %08x %08x %08x %08x %08x | [0x550]=%08x %08x | [0x600]=%08x %08x %08x %08x %08x %08x\n",
+		 tag, readl(tx + 0x500), readl(tx + 0x504), readl(tx + 0x508),
+		 readl(tx + 0x50c), readl(tx + 0x510), readl(tx + 0x514),
+		 readl(tx + 0x550), readl(tx + 0x554),
+		 readl(tx + 0x600), readl(tx + 0x604), readl(tx + 0x608),
+		 readl(tx + 0x60c), readl(tx + 0x610), readl(tx + 0x614));
+	for (i = 0; i < 0x60; i += 32) {
+		u32 base = 0x700 + i;
+
+		dev_info(dev,
+			 "M9Z4[%s] BTX1[0x%03x..]: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			 tag, base, readl(tx + base), readl(tx + base + 4),
+			 readl(tx + base + 8), readl(tx + base + 12),
+			 readl(tx + base + 16), readl(tx + base + 20),
+			 readl(tx + base + 24), readl(tx + base + 28));
+	}
+
+	dev_info(dev,
+		 "M9Z4[%s] DQM[0x00..]: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x | [0x28..]=%08x %08x %08x %08x %08x | [0x7b4]=%08x\n",
+		 tag, readl(dqm + 0x00), readl(dqm + 0x04), readl(dqm + 0x08),
+		 readl(dqm + 0x0c), readl(dqm + 0x10), readl(dqm + 0x14),
+		 readl(dqm + 0x18), readl(dqm + 0x1c), readl(dqm + 0x20),
+		 readl(dqm + 0x24), readl(dqm + 0x28), readl(dqm + 0x2c),
+		 readl(dqm + 0x30), readl(dqm + 0x34), readl(dqm + 0x38),
+		 readl(dqm + 0x7b4));
+	for (i = 0; i < 2; i++) {
+		u32 q = qs[i];
+		u32 o32 = q * 32u;
+
+		dev_info(dev,
+			 "M9Z4[%s] DQM q%u: head=%u tail=%u size=%08x cfga=%08x cfgb=%08x ptok=%08x pptok=%08x pnext=%08x poptok=%08x popnext=%08x\n",
+			 tag, q, readl(dqm + 0xfb4 + q * 8u),
+			 readl(dqm + 0xfb8 + q * 8u),
+			 readl(dqm + 0x1fb4 + o32), readl(dqm + 0x1fb8 + o32),
+			 readl(dqm + 0x1fbc + o32), readl(dqm + 0x1fc4 + o32),
+			 readl(dqm + 0x1fc8 + o32), readl(dqm + 0x1fcc + o32),
+			 readl(dqm + 0x1fd0 + o32), readl(dqm + 0x1fd4 + o32));
+	}
+	dev_info(dev,
+		 "M9Z4[%s] QM DQM_FULL[8]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		 tag, readl(qm + 0x40), readl(qm + 0x44), readl(qm + 0x48),
+		 readl(qm + 0x4c), readl(qm + 0x50), readl(qm + 0x54),
+		 readl(qm + 0x58), readl(qm + 0x5c));
+	dev_info(dev,
+		 "M9Z4[%s] QM DQM_NOT_EMPTY[8]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		 tag, readl(qm + 0x70), readl(qm + 0x74), readl(qm + 0x78),
+		 readl(qm + 0x7c), readl(qm + 0x80), readl(qm + 0x84),
+		 readl(qm + 0x88), readl(qm + 0x8c));
+	dev_info(dev,
+		 "M9Z4[%s] QM DQM_POP_READY[8]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		 tag, readl(qm + 0xa0), readl(qm + 0xa4), readl(qm + 0xa8),
+		 readl(qm + 0xac), readl(qm + 0xb0), readl(qm + 0xb4),
+		 readl(qm + 0xb8), readl(qm + 0xbc));
+	for (j = 0; j < 288; j += 32) {
+		u32 m = 0;
+
+		for (i = 0; i < 32; i++)
+			if (readl(dqm + 0x1fbc + (j + i) * 32u))
+				m |= BIT(i);
+		if (m)
+			dev_info(dev,
+				 "M9Z4[%s] DQM enabled queues[%u..%u] mask=0x%08x\n",
+				 tag, j, j + 31, m);
+	}
+}
+
+/*
+ * m9z5: deep QM/group/DQM/RNR dump + compact per-tick snapshot.  Purpose:
+ * find why QM stops popping DS queue 161 (group0) in some boots while RX
+ * queues keep being popped.
+ */
+static void bcm6858_m9z5_tick(struct bcm6858_xrdp *priv)
+{
+	struct device *dev = priv->dev;
+	void __iomem *qm = priv->xrdp + XRDP_OFF_QM;
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	void __iomem *r0 = bcm6858_rnr_reg_base(priv, 0, 0);
+	void __iomem *r2 = bcm6858_rnr_reg_base(priv, 0, 2);
+	u32 g0 = BCM6858_QM_GRP_OFF(0);
+	u32 g3 = BCM6858_QM_GRP_OFF(3);
+	u32 g8 = BCM6858_QM_GRP_OFF(8);
+	u32 q = BCM6858_STAGE3_FIRST_Q;
+
+	dev_info(dev,
+		 "m9z5 TICK c0[WK=%08x IC=%08x IM=%08x STA=%u/%u IDL=%u JMP=%u] c2[WK=%08x IC=%08x IM=%08x] g0=%08x/%08x/%08x/%08x g3=%08x/%08x/%08x/%08x g8=%08x/%08x/%08x/%08x\n",
+		 readl(r0 + RNR_REG_CPU_WAKEUP), readl(r0 + 0x08), readl(r0 + 0x0c),
+		 readl(r0 + 0xc0), readl(r0 + 0xc4), readl(r0 + 0xc8), readl(r0 + 0xcc),
+		 readl(r2 + RNR_REG_CPU_WAKEUP), readl(r2 + 0x08), readl(r2 + 0x0c),
+		 readl(qm + g0), readl(qm + g0 + 4), readl(qm + g0 + 8),
+		 readl(qm + g0 + 12),
+		 readl(qm + g3), readl(qm + g3 + 4), readl(qm + g3 + 8),
+		 readl(qm + g3 + 12),
+		 readl(qm + g8), readl(qm + g8 + 4), readl(qm + g8 + 8),
+		 readl(qm + g8 + 12));
+	dev_info(dev,
+		 "m9z5 q%u DQMS=%08x hd=%u tl=%u CFGA=%08x CFGB=%08x PTOK=%08x PTOKN=%08x POPTOK=%08x POPN=%08x QCTX=%08x PDFPTR=%08x TV=%u/%u DV=%u/%u UPD0=%08x\n",
+		 q, readl(dqm + 0x7b4 + q * 4),
+		 readl(dqm + 0xfb4 + q * 8), readl(dqm + 0xfb8 + q * 8),
+		 readl(dqm + 0x1fb4 + q * 32), readl(dqm + 0x1fbc + q * 32),
+		 readl(dqm + 0x1fc4 + q * 32), readl(dqm + 0x1fc8 + q * 32),
+		 readl(dqm + 0x1fcc + q * 32), readl(dqm + 0x1fd0 + q * 32),
+		 readl(qm + 0x800 + q * 4), readl(qm + 0x6000 + q * 4),
+		 readl(qm + 0x2000 + q * 8), readl(qm + 0x2000 + q * 8 + 4),
+		 readl(qm + 0x3000 + q * 8), readl(qm + 0x3000 + q * 8 + 4),
+		 readl(qm + 0x6500));
+}
+
+static void bcm6858_m9z5_dump(struct bcm6858_xrdp *priv, const char *tag)
+{
+	struct device *dev = priv->dev;
+	void __iomem *qm = priv->xrdp + XRDP_OFF_QM;
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	static const u32 qlist[] = { 160, 161, 256, 257, 267, 268, 269 };
+	void __iomem *mem;
+	u32 g0rnrc, g0pdf, g0upd, pd_off, upd_off, bb;
+	unsigned int g, i, c;
+
+	dev_info(dev,
+		 "M9Z5[%s] QM GLOB EN=%08x GEN=%08x FPMCTL=%08x PDCONG=%08x/%08x ABSDROP=%08x AGG=%08x FPMBASE=%08x FPMCOH=%08x\n",
+		 tag, readl(qm + 0x00), readl(qm + 0x08), readl(qm + 0x0c),
+		 readl(qm + 0x20), readl(qm + 0x24), readl(qm + 0x28),
+		 readl(qm + 0x2c), readl(qm + 0x30), readl(qm + 0x34));
+	for (g = 0; g < 16; g++) {
+		u32 o = BCM6858_QM_GRP_OFF(g);
+		u32 v0 = readl(qm + o + 0x0);
+		u32 v1 = readl(qm + o + 0x4);
+		u32 v2 = readl(qm + o + 0x8);
+		u32 v3 = readl(qm + o + 0xc);
+
+		if (!(v0 | v1 | v2 | v3))
+			continue;
+		dev_info(dev,
+			 "M9Z5[%s] QM g%u RNRC=%08x(bb=%u task=%u en=%u) QCFG=%08x(start=%u end=%u) PD=%08x(base=0x%x size=%u) UPD=%08x(base=0x%x size=%u)\n",
+			 tag, g, v0, v0 & 0x3fu, (v0 >> 8) & 0xfu,
+			 (v0 >> 16) & 1u, v1, v1 & 0x1ffu,
+			 (v1 >> 16) & 0x1ffu, v2, v2 & 0x3ff8u,
+			 (v2 >> 16) & 3u, v3, v3 & 0x3ff8u,
+			 (v3 >> 16) & 7u);
+	}
+	for (i = 0; i < 8; i += 4) {
+		dev_info(dev, "M9Z5[%s] QM FULL[%u..]=%08x %08x %08x %08x\n",
+			 tag, i, readl(qm + 0x40 + i * 4),
+			 readl(qm + 0x44 + i * 4), readl(qm + 0x48 + i * 4),
+			 readl(qm + 0x4c + i * 4));
+		dev_info(dev, "M9Z5[%s] QM NOTEMPTY[%u..]=%08x %08x %08x %08x\n",
+			 tag, i, readl(qm + 0x70 + i * 4),
+			 readl(qm + 0x74 + i * 4), readl(qm + 0x78 + i * 4),
+			 readl(qm + 0x7c + i * 4));
+		dev_info(dev, "M9Z5[%s] QM POPRDY[%u..]=%08x %08x %08x %08x\n",
+			 tag, i, readl(qm + 0xa0 + i * 4),
+			 readl(qm + 0xa4 + i * 4), readl(qm + 0xa8 + i * 4),
+			 readl(qm + 0xac + i * 4));
+	}
+	for (i = 0; i < ARRAY_SIZE(qlist); i++) {
+		u32 q = qlist[i];
+
+		dev_info(dev,
+			 "M9Z5[%s] q%u QCTX=%08x PDFPTR=%08x TV=%u/%u DV=%u/%u DQMS=%08x hd=%u tl=%u SZ=%08x CFGA=%08x CFGB=%08x PTOK=%08x PTOKN=%08x POPTOK=%08x POPN=%08x\n",
+			 tag, q, readl(qm + 0x800 + q * 4),
+			 readl(qm + 0x6000 + q * 4),
+			 readl(qm + 0x2000 + q * 8),
+			 readl(qm + 0x2000 + q * 8 + 4),
+			 readl(qm + 0x3000 + q * 8),
+			 readl(qm + 0x3000 + q * 8 + 4),
+			 readl(dqm + 0x7b4 + q * 4),
+			 readl(dqm + 0xfb4 + q * 8),
+			 readl(dqm + 0xfb8 + q * 8),
+			 readl(dqm + 0x1fb4 + q * 32),
+			 readl(dqm + 0x1fb8 + q * 32),
+			 readl(dqm + 0x1fbc + q * 32),
+			 readl(dqm + 0x1fc4 + q * 32),
+			 readl(dqm + 0x1fc8 + q * 32),
+			 readl(dqm + 0x1fcc + q * 32),
+			 readl(dqm + 0x1fd0 + q * 32));
+	}
+	dev_info(dev,
+		 "M9Z5[%s] QM UPD_FIFO_PTR[0..15]=%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		 tag, readl(qm + 0x6500), readl(qm + 0x6504), readl(qm + 0x6508),
+		 readl(qm + 0x650c), readl(qm + 0x6510), readl(qm + 0x6514),
+		 readl(qm + 0x6518), readl(qm + 0x651c), readl(qm + 0x6520),
+		 readl(qm + 0x6524), readl(qm + 0x6528), readl(qm + 0x652c),
+		 readl(qm + 0x6530), readl(qm + 0x6534), readl(qm + 0x6538),
+		 readl(qm + 0x653c));
+	for (c = 0; c < 3; c++) {
+		void __iomem *r = bcm6858_rnr_reg_base(priv, 0, c);
+
+		dev_info(dev,
+			 "M9Z5[%s] RNR c%u GCTRL=%08x WK=%08x ICTL=%08x IMSK=%08x GEN=%08x CAM=%08x DDR=%08x PSRAM=%08x SCH=%08x PC=%08x PROF=%08x STALL=%u/%u IDLE=%u JMP=%u\n",
+			 tag, c, readl(r + 0x00), readl(r + 0x04),
+			 readl(r + 0x08), readl(r + 0x0c), readl(r + 0x30),
+			 readl(r + 0x34), readl(r + 0x40), readl(r + 0x44),
+			 readl(r + 0x4c), readl(r + 0x5c), readl(r + 0xb0),
+			 readl(r + 0xc0), readl(r + 0xc4), readl(r + 0xc8),
+			 readl(r + 0xcc));
+	}
+	/* group0 PD / UPDATE FIFO content in its runner MEM */
+	g0rnrc = readl(qm + 0x300);
+	g0pdf = readl(qm + 0x308);
+	g0upd = readl(qm + 0x30c);
+	bb = g0rnrc & 0x3fu;
+	pd_off = g0pdf & 0x3ff8u;
+	upd_off = g0upd & 0x3ff8u;
+	if (bb > 2)
+		return;
+	mem = bcm6858_rnr_mem_base(priv, 0, bb);
+	dev_info(dev,
+		 "M9Z5[%s] g0 bb=%u PD@0x%x: %08x %08x %08x %08x %08x %08x %08x %08x | UPD@0x%x: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		 tag, bb, pd_off, readl(mem + pd_off), readl(mem + pd_off + 4),
+		 readl(mem + pd_off + 8), readl(mem + pd_off + 12),
+		 readl(mem + pd_off + 16), readl(mem + pd_off + 20),
+		 readl(mem + pd_off + 24), readl(mem + pd_off + 28),
+		 upd_off, readl(mem + upd_off), readl(mem + upd_off + 4),
+		 readl(mem + upd_off + 8), readl(mem + upd_off + 12),
+		 readl(mem + upd_off + 16), readl(mem + upd_off + 20),
+		 readl(mem + upd_off + 24), readl(mem + upd_off + 28));
+}
+
 static void bcm6858_rx_probe_work(struct work_struct *work)
 {
 	struct bcm6858_xrdp *priv = container_of(work, struct bcm6858_xrdp,
@@ -2660,6 +2979,11 @@ static void bcm6858_rx_probe_work(struct work_struct *work)
 	if (stage3 >= 3 && priv->netdev) {
 		void __iomem *m1 = bcm6858_rnr_mem_base(priv, 0, 1);
 		void __iomem *r = bcm6858_rnr_reg_base(priv, 0, 1);
+		void __iomem *r0 = bcm6858_rnr_reg_base(priv, 0, 0);
+		void __iomem *r2 = bcm6858_rnr_reg_base(priv, 0, 2);
+		void __iomem *tx1 = bcm6858_bbh_tx_inst(priv,
+							 BCM6858_STAGE3_LAN_PORT);
+		void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
 
 		dev_info(priv->dev,
 			 "m9y TICK core1 PC=0x%08x ring0 w=%u r=%u feed w=%u r=%u hold=%u rx=%lu tx=%lu drop=%lu polls=%u ev=%u err=%u\n",
@@ -2673,6 +2997,33 @@ static void bcm6858_rx_probe_work(struct work_struct *work)
 			 (unsigned long)priv->netdev->stats.tx_packets,
 			 (unsigned long)priv->netdev->stats.tx_dropped,
 			 priv->rx_polls, priv->rx_events, priv->rx_errs);
+		dev_info(priv->dev, "m9w8 KTICK ka_sent=%lu ka_bad=%lu\n",
+			 priv->ka_sent, priv->ka_bad);
+		dev_info(priv->dev,
+			 "m9z4 TICK core0 PC=0x%08x EN=%u | core2 PC=0x%08x EN=%u WK=0x%08x | DQM tok=%u push=%u pop=%u irq=0x%08x msk=0x%08x | BTx1 DBG SRAMPD=%u DDRPD=%u PDDROP=%u STSCNT=%u STSDROP=%u MSGCNT=%u MSGDROP=%u GETNEXTNULL=%u FLUSHPKTS=%u LENERR=%u SRAMPKT=%u DDRPKT=%u SRAMBYTE=%u DDRBYTE=%u\n",
+			 readl(r0 + RNR_REG_PC_STS),
+			 readl(r0 + RNR_REG_GLOBAL_CTRL) & 1u,
+			 readl(r2 + RNR_REG_PC_STS),
+			 readl(r2 + RNR_REG_GLOBAL_CTRL) & 1u,
+			 readl(r2 + RNR_REG_CPU_WAKEUP),
+			 readl(dqm + 0x18), readl(dqm + 0x1c),
+			 readl(dqm + 0x20), readl(dqm + 0x04),
+			 readl(dqm + 0x08),
+			 tx1 ? readl(tx1 + 0x700) : 0,
+			 tx1 ? readl(tx1 + 0x704) : 0,
+			 tx1 ? readl(tx1 + 0x708) : 0,
+			 tx1 ? readl(tx1 + 0x710) : 0,
+			 tx1 ? readl(tx1 + 0x714) : 0,
+			 tx1 ? readl(tx1 + 0x718) : 0,
+			 tx1 ? readl(tx1 + 0x71c) : 0,
+			 tx1 ? readl(tx1 + 0x720) : 0,
+			 tx1 ? readl(tx1 + 0x724) : 0,
+			 tx1 ? readl(tx1 + 0x728) : 0,
+			 tx1 ? readl(tx1 + 0x730) : 0,
+			 tx1 ? readl(tx1 + 0x734) : 0,
+			 tx1 ? readl(tx1 + 0x738) : 0,
+			 tx1 ? readl(tx1 + 0x73c) : 0);
+		bcm6858_m9z5_tick(priv);
 	} else {
 		bcm6858_stage3_rx_dump(priv, "tick");
 	}
@@ -2686,8 +3037,200 @@ static int bcm6858_rx_state_show(struct seq_file *s, void *unused)
 	struct bcm6858_xrdp *priv = s->private;
 
 	bcm6858_stage3_rx_dump(priv, "ondemand");
+	bcm6858_btx_dump(priv, "ondemand");
+	bcm6858_m9z5_dump(priv, "ondemand");
 	seq_puts(s, "dumped to kernel log\n");
 	return 0;
+}
+
+/*
+ * m9w10: fast wedge dumps.  The TX wedge is visible within ~200 ms as DQM
+ * push advancing while DQM pop stays frozen, so dump all QM / DS_TM state we
+ * know about at that moment (instead of waiting for the 2 s tick).
+ */
+static void bcm6858_m9w10_stats(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *qm = priv->xrdp + XRDP_OFF_QM;
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	void __iomem *r0 = bcm6858_rnr_reg_base(priv, 0, 0);
+	u32 q = BCM6858_STAGE3_FIRST_Q;
+	u32 nw = q >> 5;
+
+	dev_info(priv->dev,
+		 "M9W10 STAT[%s] push=%u pop=%u q%u PDFPTR=%08x TV=%u/%u DQMS=%08x hd=%u tl=%u NOTEMPTY=%08x POPRDY=%08x UPD0=%08x c0[WK=%08x PC=%08x] wedge=%lu stall=%u frozen=%d ka_sent=%lu\n",
+		 tag, readl(dqm + 0x1c), readl(dqm + 0x20), q,
+		 readl(qm + 0x6000 + q * 4),
+		 readl(qm + 0x2000 + q * 8), readl(qm + 0x2000 + q * 8 + 4),
+		 readl(dqm + 0x7b4 + q * 4),
+		 readl(dqm + 0xfb4 + q * 8), readl(dqm + 0xfb8 + q * 8),
+		 readl(qm + 0x70 + nw * 4), readl(qm + 0xa0 + nw * 4),
+		 readl(qm + 0x6500),
+		 readl(r0 + RNR_REG_CPU_WAKEUP), readl(r0 + RNR_REG_PC_STS),
+		 priv->kaw_wedges, priv->kaw_stall, priv->kaw_frozen ? 1 : 0,
+		 priv->ka_sent);
+}
+
+static void bcm6858_m9w10_qm_health(struct bcm6858_xrdp *priv, const char *tag)
+{
+	struct device *dev = priv->dev;
+	void __iomem *qm = priv->xrdp + XRDP_OFF_QM;
+
+	dev_info(dev,
+		 "M9W10[%s] QM GEN SWRST=%08x GEN=%08x FPMCTL=%08x DDRBYTE=%08x/%08x/%08x/%08x DDRPD=%08x QMPD=%08x ABSDROP=%08x AGG=%08x FPMBASE=%08x FPMCOH=%08x DDTSOP=%08x EPON=%08x\n",
+		 tag, readl(qm + 0x04), readl(qm + 0x08), readl(qm + 0x0c),
+		 readl(qm + 0x10), readl(qm + 0x14), readl(qm + 0x18),
+		 readl(qm + 0x1c), readl(qm + 0x20), readl(qm + 0x24),
+		 readl(qm + 0x28), readl(qm + 0x2c), readl(qm + 0x30),
+		 readl(qm + 0x34), readl(qm + 0x38), readl(qm + 0x3c));
+	dev_info(dev,
+		 "M9W10[%s] QM CTRL AGGTMR=%08x GRPRES=%08x BUFTHR=%08x FCRNR=%08x FCINTR=%08x UGBL=%08x EFLUSH=%08x ISR=%08x ISM=%08x IER=%08x ITR=%08x\n",
+		 tag, readl(qm + 0x100), readl(qm + 0x104), readl(qm + 0x10c),
+		 readl(qm + 0x110), readl(qm + 0x114), readl(qm + 0x118),
+		 readl(qm + 0x11c), readl(qm + 0x400), readl(qm + 0x404),
+		 readl(qm + 0x408), readl(qm + 0x40c));
+	dev_info(dev,
+		 "M9W10[%s] QM CNT l1=%u/%u l2=%u/%u copy=%u/%u agg=%u/%u a1=%u a2=%u a3=%u a4=%u DROP wred=%u fpm=%u ddrpd=%u ddrb=%u qmpd=%u absreq=%u\n",
+		 tag, readl(qm + 0x16010), readl(qm + 0x16014),
+		 readl(qm + 0x16018), readl(qm + 0x1601c),
+		 readl(qm + 0x16020), readl(qm + 0x16024),
+		 readl(qm + 0x16028), readl(qm + 0x1602c),
+		 readl(qm + 0x16030), readl(qm + 0x16034),
+		 readl(qm + 0x16038), readl(qm + 0x1603c),
+		 readl(qm + 0x16040), readl(qm + 0x16048),
+		 readl(qm + 0x16050), readl(qm + 0x16054),
+		 readl(qm + 0x16058), readl(qm + 0x1605c));
+	dev_info(dev,
+		 "M9W10[%s] QM FIFO fpm0..3=%08x/%08x/%08x/%08x rmt=%08x/%08x ndout=%08x preCM=%08x cmrd=%08x cmwr=%08x cmin=%08x bb0o=%08x bb1o=%08x bb1i=%08x egrD=%08x egrRR=%08x\n",
+		 tag, readl(qm + 0x16060), readl(qm + 0x16064),
+		 readl(qm + 0x16068), readl(qm + 0x1606c),
+		 readl(qm + 0x16070), readl(qm + 0x16074),
+		 readl(qm + 0x16078), readl(qm + 0x1607c),
+		 readl(qm + 0x16080), readl(qm + 0x16084),
+		 readl(qm + 0x16088), readl(qm + 0x1608c),
+		 readl(qm + 0x16090), readl(qm + 0x16094),
+		 readl(qm + 0x16098), readl(qm + 0x1609c));
+	dev_info(dev,
+		 "M9W10[%s] QM STAT in=%08x egr=%08x cm=%08x fpf=%08x cnack=%08x ddrwr=%08x ddrpipe=%08x absreqv=%08x ill=%08x incap=%08x cmcap=%08x fpmdrop=%08x grpdrop=%08x bufdrop=%08x psram=%08x\n",
+		 tag, readl(qm + 0x160b0), readl(qm + 0x160b4),
+		 readl(qm + 0x160b8), readl(qm + 0x160bc),
+		 readl(qm + 0x160c0), readl(qm + 0x160c4),
+		 readl(qm + 0x160c8), readl(qm + 0x160cc),
+		 readl(qm + 0x160d0), readl(qm + 0x160e0),
+		 readl(qm + 0x160f0), readl(qm + 0x16100),
+		 readl(qm + 0x16110), readl(qm + 0x16120),
+		 readl(qm + 0x16124));
+}
+
+static void bcm6858_m9w10_dstm_line(struct bcm6858_xrdp *priv, const char *tag,
+				    u32 base, unsigned int n)
+{
+	void __iomem *m0 = bcm6858_rnr_mem_base(priv, 0, 0);
+	char line[220];
+	int pos = 0;
+	unsigned int i;
+
+	for (i = 0; i < n; i++)
+		pos += scnprintf(line + pos, sizeof(line) - pos, " %08x",
+				 readl(m0 + base + i * 4));
+	dev_info(priv->dev, "M9W10[%s] DSTM %04x:%s\n", tag, base, line);
+}
+
+static void bcm6858_m9w10_dstm(struct bcm6858_xrdp *priv, const char *tag)
+{
+	bcm6858_m9w10_dstm_line(priv, tag, 0x0000, 8);	/* PD FIFO[0..1] */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x1400, 8);	/* complex sched[0] */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x1800, 16);	/* sched queue[0..7] */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x1d00, 8);	/* TM flow cntr */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x1d40, 8);	/* BBH TX egress cnt */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x1e00, 16);	/* basic sched DS */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x2800, 8);	/* trace buffer */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x2a00, 12);	/* action ptr.. */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x2a30, 12);	/* flush cred..upd */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x2a80, 8);	/* flush vec.. */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x2ac0, 8);	/* agg ctx.. */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x2ae0, 8);	/* rl valid..fpm */
+	bcm6858_m9w10_dstm_line(priv, tag, 0x2c00, 16);	/* bbh tx queue tbl */
+}
+
+static ssize_t bcm6858_rx_state_write(struct file *file, const char __user *ubuf,
+				      size_t len, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct bcm6858_xrdp *priv = s->private;
+	char buf[128], cmd[16];
+	unsigned int a = 0, b = 0, c = 0;
+	u32 v;
+	int n;
+
+	if (len == 0 || len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = '\0';
+	n = sscanf(buf, "%15s %x %x %x", cmd, &a, &b, &c);
+	if (n < 1)
+		return -EINVAL;
+	if (!strcmp(cmd, "qw") && n == 3) {
+		writel(b, priv->xrdp + XRDP_OFF_QM + a);
+		dev_info(priv->dev, "M9Z5 WR qw[0x%x]=0x%08x\n", a, b);
+	} else if (!strcmp(cmd, "dw") && n == 3) {
+		writel(b, priv->xrdp + BCM6858_DQM_BASE_OFF + a);
+		dev_info(priv->dev, "M9Z5 WR dw[0x%x]=0x%08x\n", a, b);
+	} else if (!strcmp(cmd, "bw") && n == 3) {
+		void __iomem *tx = bcm6858_bbh_tx_inst(priv,
+						       BCM6858_STAGE3_LAN_PORT);
+
+		if (!tx)
+			return -ENODEV;
+		writel(b, tx + a);
+		dev_info(priv->dev, "M9Z5 WR bw[0x%x]=0x%08x\n", a, b);
+	} else if (!strcmp(cmd, "mw") && n == 4) {
+		if (a > 2)
+			return -EINVAL;
+		writel(c, bcm6858_rnr_mem_base(priv, 0, a) + b);
+		dev_info(priv->dev, "M9Z5 WR m%u[0x%x]=0x%08x\n", a, b, c);
+	} else if (!strcmp(cmd, "rw") && n == 4) {
+		if (a > 2)
+			return -EINVAL;
+		writel(c, bcm6858_rnr_reg_base(priv, 0, a) + b);
+		dev_info(priv->dev, "M9Z5 WR r%u[0x%x]=0x%08x\n", a, b, c);
+	} else if (!strcmp(cmd, "wake") && n == 3) {
+		void __iomem *r;
+
+		if (a > 2)
+			return -EINVAL;
+		r = bcm6858_rnr_reg_base(priv, 0, a);
+		v = readl(r + RNR_REG_CPU_WAKEUP);
+		writel((v & ~0xfu) | (b & 0xfu), r + RNR_REG_CPU_WAKEUP);
+		dev_info(priv->dev,
+			 "M9Z5 WR wake c%u task=%u (was 0x%08x -> 0x%08x)\n",
+			 a, b, v, readl(r + RNR_REG_CPU_WAKEUP));
+	} else if (!strcmp(cmd, "btxrst")) {
+		void __iomem *tx = bcm6858_bbh_tx_inst(priv,
+						       BCM6858_STAGE3_LAN_PORT);
+		u32 bits = n >= 2 ? a : 0xffffu;
+
+		if (!tx)
+			return -ENODEV;
+		v = readl(tx + 0xb0);
+		writel(v | bits, tx + 0xb0);
+		udelay(50);
+		dev_info(priv->dev,
+			 "M9Z7 WR btxrst: txrstcmd 0x%08x -> 0x%08x (bits=0x%x)\n",
+			 v, readl(tx + 0xb0), bits);
+	} else if (!strcmp(cmd, "stats")) {
+		bcm6858_m9w10_stats(priv, "cmd");
+	} else if (!strcmp(cmd, "wdump")) {
+		bcm6858_m9w10_stats(priv, "wdump");
+		bcm6858_m9w10_qm_health(priv, "wdump");
+		bcm6858_m9w10_dstm(priv, "wdump");
+		bcm6858_m9z5_dump(priv, "wdump");
+		bcm6858_btx_dump(priv, "wdump");
+	} else {
+		return -EINVAL;
+	}
+	wmb();
+	return len;
 }
 
 static int bcm6858_rx_state_open(struct inode *inode, struct file *file)
@@ -2699,6 +3242,7 @@ static const struct file_operations bcm6858_rx_state_fops = {
 	.owner = THIS_MODULE,
 	.open = bcm6858_rx_state_open,
 	.read = seq_read,
+	.write = bcm6858_rx_state_write,
 	.llseek = seq_lseek,
 	.release = single_release,
 };
@@ -2772,66 +3316,81 @@ static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
 	void __iomem *mem2 = bcm6858_rnr_mem_base(priv, 0, 2);
 	void __iomem *ring = mem2 + 0x1380;
 	void __iomem *r2 = bcm6858_rnr_reg_base(priv, 0, 2);
-	u32 raw, idx, bn, abs0, abs1, w0, w1, flen, dv, poll;
+	u32 raw = 0, idx = 0, bn = 0, abs0, abs1, w0, w1, flen, dv, poll;
 	u64 paddr;
-	u8 *p, desc[16];
-	unsigned int slot, i, attempt;
-	int consumed = 0, woken = 0, rc = 0;
+	u8 *p;
+	unsigned int slot = 0, attempt, skips = 0;
+	int consumed = 0, woken = 0, rc = 0, fpm_tok = 0;
 
 	if (!tx || !frame || len < 14 || len > 512)
 		return -EINVAL;
 
 	flen = len < 60 ? 60 : len;
 	spin_lock(&priv->tx_lock);
-	raw = readl(fpm + BCM6858_FPM_POOL4_ALLOC_OFF);
-	idx = (raw >> 12) & 0x1ffffu;
-	bn = (((raw >> 29) & 1u) << 16) | (idx & 0xffffu);
-	if (!(raw & BIT(31))) {
-		dev_warn_ratelimited(dev, "m9y TX[%s]: FPM pool4 token invalid raw=0x%08x\n",
-				     tag, raw);
-		rc = -EAGAIN;
-		goto out_unlock;
+	/* FPM pool4 fallback only when the per-slot DDR buffers are absent */
+	if (!priv->tx_buf[0]) {
+		if (flen > 256) {
+			rc = -EINVAL;
+			goto out_unlock;
+		}
+		raw = readl(fpm + BCM6858_FPM_POOL4_ALLOC_OFF);
+		idx = (raw >> 12) & 0x1ffffu;
+		bn = (((raw >> 29) & 1u) << 16) | (idx & 0xffffu);
+		if (!(raw & BIT(31))) {
+			dev_warn_ratelimited(dev, "m9y TX[%s]: FPM pool4 token invalid raw=0x%08x\n",
+					     tag, raw);
+			rc = -EAGAIN;
+			goto out_unlock;
+		}
+		fpm_tok = 1;
 	}
-	paddr = bcm6858_fpm_phys + (u64)bn * 512ULL;
-	if (paddr + flen > bcm6858_fpm_phys + bcm6858_fpm_size) {
-		dev_warn_ratelimited(dev, "m9y TX[%s]: token paddr=0x%llx outside pool\n",
-				     tag, (unsigned long long)paddr);
-		rc = -EINVAL;
-		goto out_free;
-	}
-	p = phys_to_virt(paddr);
-	memcpy(p, frame, len);
-	if (flen > len)
-		memset(p + len, 0, flen - len);
-	dcache_clean_poc((unsigned long)p, (unsigned long)(p + flen));
-
-	abs0 = (u32)(paddr & 0x3ffffULL);
-	abs1 = (u32)((paddr >> 18) & 0x3fffffULL);
-	w0 = BIT(31) | ((BCM6858_STAGE3_FIRST_Q & 0x1ffu) << 22) |
-	     (abs1 & 0x3fffffu);
-	w1 = ((abs0 & 0x3ffffu) << 14) | (flen & 0x3fffu);
-	desc[0] = w0 >> 24; desc[1] = w0 >> 16; desc[2] = w0 >> 8;
-	desc[3] = w0;
-	desc[4] = w1 >> 24; desc[5] = w1 >> 16; desc[6] = w1 >> 8;
-	desc[7] = w1;
-	desc[8] = 0x14;		/* DO_NOT_RECYCLE(0x10) | LAN(0x04) */
-	desc[9] = 0x00;
-	desc[10] = 0x10;	/* SBPM_COPY */
-	desc[11] = 0x00;
-	desc[12] = 0x20;	/* ABS */
-	desc[13] = 0x00;
-	desc[14] = 0x00;
-	desc[15] = 0x00;
 
 	for (attempt = 0; attempt < 8 && !consumed; attempt++) {
 		slot = (priv->tx_next_slot + attempt) & 7u;
-		if (readb(ring + slot * 16) & 0x80)
+		if (readb(ring + slot * 16) & 0x80) {
+			skips++;
 			continue;
-		for (i = 0; i < 16; i++)
-			writeb(desc[i], ring + slot * 16 + i);
+		}
+		if (fpm_tok) {
+			/* m9w9: pool4 token buffer size is 256 B on this board */
+			paddr = bcm6858_fpm_phys + (u64)bn * 256ULL;
+			if (paddr + flen > bcm6858_fpm_phys + bcm6858_fpm_size) {
+				dev_warn_ratelimited(dev,
+						     "m9y TX[%s]: token paddr=0x%llx outside pool\n",
+						     tag,
+						     (unsigned long long)paddr);
+				rc = -EINVAL;
+				goto out_free;
+			}
+			p = phys_to_virt(paddr);
+		} else {
+			paddr = (u64)priv->tx_buf_pa[slot];
+			p = priv->tx_buf[slot];
+		}
+		memcpy(p, frame, len);
+		if (flen > len)
+			memset(p + len, 0, flen - len);
+		dcache_clean_poc((unsigned long)p, (unsigned long)(p + flen));
+
+		abs0 = (u32)(paddr & 0x3ffffULL);
+		abs1 = (u32)((paddr >> 18) & 0x3fffffULL);
+		w0 = BIT(31) | ((BCM6858_STAGE3_FIRST_Q & 0x1ffu) << 22) |
+		     (abs1 & 0x3fffffu);
+		w1 = ((abs0 & 0x3ffffu) << 14) | (flen & 0x3fffu);
+		/*
+		 * m9z6: write descriptor body FIRST (words 1..3) and the
+		 * valid bit (word 0) LAST, mirroring CFE's VALID-last
+		 * ordering.  Writing valid first lets core2's egress thread
+		 * pick up a half-written descriptor (packet_length /
+		 * abs_data not yet landed), which produces zero-length PDs
+		 * and wedges BBH_TX1 on some boots.
+		 */
+		writel(cpu_to_be32(0x14001000u), ring + slot * 16 + 8);
+		writel(cpu_to_be32(0x20000000u), ring + slot * 16 + 12);
+		writel(cpu_to_be32(w1), ring + slot * 16 + 4);
 		wmb();
-		if (!(readb(ring + slot * 16) & 0x80))
-			continue;
+		writel(cpu_to_be32(w0), ring + slot * 16);
+		wmb();
 		for (poll = 0; poll < 400; poll++) {
 			udelay(5);
 			dv = readb(ring + slot * 16);
@@ -2858,19 +3417,23 @@ static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
 	}
 	if (consumed)
 		priv->tx_next_slot = (slot + 1) & 7u;
-	if (verbose || !consumed) {
+	if (verbose || !consumed ||
+	    (priv->tx_log < 48u && !(tag[0] == 'k' && consumed))) {
 		priv->tx_log++;
 		dev_info(dev,
-			 "m9y TX[%s] len=%u slot=%u consumed=%d next=%u woken=%d\n",
-			 tag, flen, slot, consumed, priv->tx_next_slot & 7u, woken);
+			 "m9y TX[%s] len=%u slot=%u consumed=%d next=%u woken=%d skip=%u att=%u j=%lu\n",
+			 tag, flen, slot, consumed, priv->tx_next_slot & 7u,
+			 woken, skips, attempt, jiffies);
 	}
 	if (!consumed)
 		rc = -EIO;
 out_free:
-	writel(BIT(31) | (((raw >> 29) & 1u) << 29) |
-	       ((idx & 0x1ffffu) << 12) | (flen & 0xfffu),
-	       fpm + BCM6858_FPM_POOL4_ALLOC_OFF);
-	wmb();
+	if (fpm_tok) {
+		writel(BIT(31) | (((raw >> 29) & 1u) << 29) |
+		       ((idx & 0x1ffffu) << 12) | (flen & 0xfffu),
+		       fpm + BCM6858_FPM_POOL4_ALLOC_OFF);
+		wmb();
+	}
 out_unlock:
 	spin_unlock(&priv->tx_lock);
 	return rc;
@@ -3030,6 +3593,7 @@ static int bcm6858_net_open(struct net_device *ndev)
 	netif_carrier_on(ndev);
 	netif_start_queue(ndev);
 	schedule_delayed_work(&priv->rx_poll_work, 0);
+	schedule_delayed_work(&priv->ka_work, msecs_to_jiffies(200));
 	dev_info(priv->dev, "m9y netdev %s opened\n", ndev->name);
 	return 0;
 }
@@ -3041,8 +3605,77 @@ static int bcm6858_net_stop(struct net_device *ndev)
 	netif_stop_queue(ndev);
 	netif_carrier_off(ndev);
 	cancel_delayed_work_sync(&priv->rx_poll_work);
+	cancel_delayed_work_sync(&priv->ka_work);
 	dev_info(priv->dev, "m9y netdev %s stopped\n", ndev->name);
 	return 0;
+}
+
+/*
+ * m9w8: periodic keepalive TX (60B 0x88b5 broadcast every 200 ms).
+ * Hypothesis: the first TX after a long quiet period occasionally gets
+ * turned into a 0-byte PD by the TX pipeline (BBH_TX1 SRAMPD=1,
+ * SRAMPKT=1, SRAMBYTE=0) and wedges BBH_TX1.  Keep the pipeline busy so
+ * it never goes idle.  Consumed frames are silent unless ka_bad grows.
+ */
+static void bcm6858_ka_work_fn(struct work_struct *work)
+{
+	struct bcm6858_xrdp *priv = container_of(work, struct bcm6858_xrdp,
+						 ka_work.work);
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	static u8 ka_frame[60] = {
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0,
+		0x88, 0xb5,
+		'M', '9', 'K', 'A',
+	};
+	u32 push = readl(dqm + 0x1c);
+	u32 pop = readl(dqm + 0x20);
+	int rc;
+
+	if (priv->stopping || stage3 < 3 || !priv->netdev)
+		return;
+	if (!netif_running(priv->netdev))
+		goto rearm;
+	/* m9w10: wedge watchdog.  While wedged DQM push keeps moving (ka frames
+	 * keep getting accepted by core2) but DQM pop is frozen. */
+	if (!priv->kaw_frozen) {
+		if (push != priv->kaw_push && pop == priv->kaw_pop) {
+			priv->kaw_stall++;
+		} else {
+			priv->kaw_stall = 0;
+		}
+		if (priv->kaw_stall >= 5u) {
+			priv->kaw_frozen = true;
+			priv->kaw_wedges++;
+			dev_err(priv->dev,
+				"m9w10 WEDGE: push=%u pop=%u stall=%u\n",
+				push, pop, priv->kaw_stall);
+			bcm6858_m9w10_stats(priv, "wedge");
+			bcm6858_m9w10_qm_health(priv, "wedge");
+			bcm6858_m9w10_dstm(priv, "wedge");
+			bcm6858_m9z5_dump(priv, "m9w10");
+			bcm6858_btx_dump(priv, "m9w10");
+		}
+	} else if (pop != priv->kaw_pop) {
+		priv->kaw_frozen = false;
+		priv->kaw_stall = 0;
+		dev_info(priv->dev, "m9w10 UNWEDGE: push=%u pop=%u\n",
+			 push, pop);
+	}
+	priv->kaw_push = push;
+	priv->kaw_pop = pop;
+	if (priv->kaw_frozen)
+		goto rearm;
+	memcpy(ka_frame + 6, priv->st3_mac, 6);
+	priv->ka_sent++;
+	rc = bcm6858_hw_tx(priv, ka_frame, sizeof(ka_frame), "ka", false);
+	if (rc) {
+		priv->ka_bad++;
+		if (priv->ka_bad <= 8u)
+			dev_info(priv->dev, "m9y KA tx failed rc=%d\n", rc);
+	}
+rearm:
+	if (!priv->stopping)
+		schedule_delayed_work(&priv->ka_work, msecs_to_jiffies(200));
 }
 
 static netdev_tx_t bcm6858_net_xmit(struct sk_buff *skb, struct net_device *ndev)
@@ -3092,6 +3725,7 @@ static const struct net_device_ops bcm6858_netdev_ops = {
 static int bcm6858_netdev_init(struct bcm6858_xrdp *priv)
 {
 	struct net_device *ndev;
+	unsigned int i, have = 0;
 	int rc, drained;
 
 	ndev = alloc_etherdev(sizeof(struct bcm6858_xrdp *));
@@ -3106,7 +3740,41 @@ static int bcm6858_netdev_init(struct bcm6858_xrdp *priv)
 	ndev->max_mtu = 1500;
 	spin_lock_init(&priv->tx_lock);
 	priv->tx_next_slot = 4;	/* CFE ring consumer slot at handoff */
+	/*
+	 * m9w9: CFE-style per-slot DDR payload buffers (8 x 2048) for the
+	 * CPU_TX ring, cf. CFE rdd_cpu_tx_ring.c cpu_tx_ring_buf_array[].
+	 * Replaces the FPM pool4 token allocation: pool4 buffers on this
+	 * board are 256 B (FPM_POOL1_CFG1.FPM_BUF_SIZE=1 -> 256) but the
+	 * old code addressed them with a 512 B stride, so every TX wrote
+	 * outside its own token into the neighbouring FPM token memory.
+	 */
+	for (i = 0; i < 8; i++) {
+		u8 *b = kmalloc(2048, GFP_KERNEL);
+
+		if (!b)
+			break;
+		priv->tx_buf[i] = b;
+		priv->tx_buf_pa[i] = (u64)virt_to_phys(b);
+		have++;
+	}
+	if (have != 8) {
+		unsigned int n = have;
+
+		while (n--)
+			kfree(priv->tx_buf[n]);
+		memset(priv->tx_buf, 0, sizeof(priv->tx_buf));
+		memset(priv->tx_buf_pa, 0, sizeof(priv->tx_buf_pa));
+		dev_warn(priv->dev,
+			 "m9w9: tx_buf alloc failed (%u/8), using FPM fallback\n",
+			 have);
+	} else {
+		dev_info(priv->dev,
+			 "m9w9: tx_buf 8x2048 DDR pa=%llx..%llx (FPM pool4 unused)\n",
+			 (unsigned long long)priv->tx_buf_pa[0],
+			 (unsigned long long)priv->tx_buf_pa[7]);
+	}
 	INIT_DELAYED_WORK(&priv->rx_poll_work, bcm6858_net_rx_poll_work);
+	INIT_DELAYED_WORK(&priv->ka_work, bcm6858_ka_work_fn);
 	rc = register_netdev(ndev);
 	if (rc) {
 		dev_err(priv->dev, "m9y register_netdev failed: %d\n", rc);
@@ -3212,23 +3880,35 @@ static void bcm6858_stage3(struct bcm6858_xrdp *priv)
 		 old_base, q_base, readl(dqm + 0x10));
 
 	for (qq = 0; qq < 4; qq++) {
-		if (!(bcm6858_quad_ready & BIT(qq)))
-			continue;
 		for (c = 0; c < 4; c++) {
 			void __iomem *r = bcm6858_rnr_reg_base(priv, qq, c);
-			u32 old = readl(r + 0x40);
-			u32 want = (old & ~0x000fffffu) |
-				   (rnr_dma_base & 0xfffffu);
+			u32 gctrl = readl(r + RNR_REG_GLOBAL_CTRL);
+			u32 old, want;
+
+			/*
+			 * m9z7: write every live core, regardless of BPCM
+			 * status; only skip clearly dead/absent slots when the
+			 * quad is not marked ready either.
+			 */
+			if (!(gctrl & 1u) && !(bcm6858_quad_ready & BIT(qq)))
+				continue;
+			old = readl(r + 0x40);
+			want = (old & ~0x000fffffu) |
+			       (rnr_dma_base & 0xfffffu);
 
 			if (old != want) {
 				writel(want, r + 0x40);
 				wmb();
+				if (readl(r + 0x40) != want) {
+					writel(want, r + 0x40);
+					wmb();
+				}
 			}
-			if (qq == 0 && c < 3)
+			if ((qq == 0 && c < 3) || old != want)
 				dev_info(dev,
-					 "Stage3 RNR CFG_DDR_CFG q%uc%u: 0x%08x -> 0x%08x rb=0x%08x EN=%u\n",
+					 "Stage3 RNR CFG_DDR_CFG q%uc%u: 0x%08x -> 0x%08x rb=0x%08x EN=%u mask=0x%x\n",
 					 qq, c, old, want, readl(r + 0x40),
-					 readl(r + RNR_REG_GLOBAL_CTRL) & 1u);
+					 gctrl & 1u, bcm6858_quad_ready);
 		}
 	}
 
@@ -3298,6 +3978,7 @@ static void bcm6858_stage3(struct bcm6858_xrdp *priv)
 
 	bcm6858_stage3_ring_dump(priv, "pre-ARP");
 	bcm6858_s2_6b_cnt(dev, "Stage3 pre-ARP", qm, BCM6858_STAGE3_Q);
+	bcm6858_btx_dump(priv, "pre");
 	dev_info(dev, "Stage3 setup done; ARP sender: %d frames every %d ms\n",
 		 stage3_arp, stage3_arp_ms);
 }
@@ -4128,14 +4809,14 @@ static int bcm6858_xrdp_probe(struct platform_device *pdev)
 	}
 	if (stage3) {
 		bcm6858_stage3_rx_dump(priv, "pre");
-		priv->rx_ticks_left = 10;
+		priv->rx_ticks_left = 60;
 		schedule_delayed_work(&priv->rx_probe_work,
 				      msecs_to_jiffies(2000));
-		priv->rx_dbg = debugfs_create_file("bcm6858_rx_state", 0444,
+		priv->rx_dbg = debugfs_create_file("bcm6858_rx_state", 0644,
 						   NULL, priv,
 						   &bcm6858_rx_state_fops);
 		dev_info(dev,
-			 "Stage3b RX probe: 10 ticks every 2000 ms, debugfs bcm6858_rx_state=%s\n",
+			 "Stage3b RX probe: 60 ticks every 2000 ms, debugfs bcm6858_rx_state=%s\n",
 			 priv->rx_dbg ? "created" : "FAILED");
 	}
 	if (stage3 && stage3 < 3 && stage3_arp > 0) {
@@ -4173,6 +4854,7 @@ static void bcm6858_xrdp_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&priv->rx_probe_work);
 	if (priv->netdev) {
 		cancel_delayed_work_sync(&priv->rx_poll_work);
+		cancel_delayed_work_sync(&priv->ka_work);
 		unregister_netdev(priv->netdev);
 		free_netdev(priv->netdev);
 		priv->netdev = NULL;
