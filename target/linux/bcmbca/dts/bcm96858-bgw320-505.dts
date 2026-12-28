@@ -57,7 +57,7 @@
 		 * failed boot fall back to a normal CFE autoboot (production slot)
 		 * instead of hanging forever.
 		 */
-		bootargs = "console=ttyS0,115200 earlycon ignore_loglevel panic=10 clk_ignore_unused pd_ignore_unused bcm6858_xrdp.stage2=0 bcm6858_xrdp.stage3=1";
+		bootargs = "console=ttyS0,115200 earlycon ignore_loglevel panic=10 clk_ignore_unused pd_ignore_unused bcm6858_xrdp.stage2=0 bcm6858_xrdp.stage3=3";
 		stdout-path = "serial0:115200n8";
 	};
 
