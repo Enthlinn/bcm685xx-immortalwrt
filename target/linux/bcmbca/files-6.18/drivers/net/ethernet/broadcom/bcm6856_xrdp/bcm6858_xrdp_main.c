@@ -48,6 +48,7 @@
 #include <linux/ioport.h>
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
+#include <linux/ktime.h>
 #include <linux/kernel.h>
 #include <linux/mii.h>
 #include <linux/mdio.h>
@@ -267,6 +268,18 @@ module_param(stage3_reloc, int, 0444);
 MODULE_PARM_DESC(stage3_reloc,
 		 "Stage3A: 1=relocate FPM/DDR bases to reserved fpm_pool (default 1)");
 
+/*
+ * m9w25: RX poll batching limits.  rx_hold[] holds freed RX host-buffer slots
+ * waiting for a free feed-ring entry (fnum is 512 on this board); the old
+ * 16-entry array silently dropped buffers when the feed ring was full, which
+ * leaked feed slots.  rx_poll_work loops with these budgets and reschedules
+ * itself immediately while ring0 still has descriptors.
+ */
+#define BCM6858_RX_HOLD_MAX	512
+#define BCM6858_RX_POLL_CAP	256	/* descriptors per rx_consume() call */
+#define BCM6858_RX_POLL_BUDGET	1024	/* descriptors per poll work run */
+#define BCM6858_RX_POLL_MS	4	/* max wall time per poll work run */
+
 struct bcm6858_xrdp {
 	struct device *dev;
 	void __iomem *procmon;
@@ -329,8 +342,9 @@ struct bcm6858_xrdp {
 	unsigned int rx_events;
 	unsigned int rx_errs;
 	unsigned int rx_warns;
-	u8 rx_hold[16][5];
+	u8 rx_hold[BCM6858_RX_HOLD_MAX][5];
 	unsigned int rx_hold_n;
+	unsigned int rx_hold_full;	/* m9w25: polls stopped with hold full */
 	unsigned int tx_drop_log;
 	bool stopping;
 };
@@ -2723,7 +2737,7 @@ static void bcm6858_stage3_rx_dump(struct bcm6858_xrdp *priv, const char *tag)
 		 readl(u + 0x8c));
 	if (priv->netdev)
 		dev_info(dev,
-			 "RXPROBE[%s] M9Y netdev=%s rx_pkts=%lu rx_bytes=%lu tx_pkts=%lu tx_bytes=%lu tx_drop=%lu rx_drop=%lu rx_drained=%u polls=%u events=%u errs=%u\n",
+			 "RXPROBE[%s] M9Y netdev=%s rx_pkts=%lu rx_bytes=%lu tx_pkts=%lu tx_bytes=%lu tx_drop=%lu rx_drop=%lu rx_drained=%u polls=%u events=%u errs=%u hold=%u/%u hold_full=%u\n",
 			 tag, priv->netdev->name,
 			 (unsigned long)priv->netdev->stats.rx_packets,
 			 (unsigned long)priv->netdev->stats.rx_bytes,
@@ -2732,7 +2746,9 @@ static void bcm6858_stage3_rx_dump(struct bcm6858_xrdp *priv, const char *tag)
 			 (unsigned long)priv->netdev->stats.tx_dropped,
 			 (unsigned long)priv->netdev->stats.rx_dropped,
 			 priv->rx_drained, priv->rx_polls, priv->rx_events,
-			 priv->rx_errs);
+			 priv->rx_errs, priv->rx_hold_n,
+			 (unsigned int)ARRAY_SIZE(priv->rx_hold),
+			 priv->rx_hold_full);
 	bcm6858_rxprobe_walk(priv, tag);
 }
 
@@ -4032,6 +4048,15 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 		u64 ptr;
 		int j;
 
+		/* m9w25: never silently drop a freed RX buffer when the hold
+		 * queue is full (that leaks a feed slot): retry the flush
+		 * first and, if still full, leave this descriptor in ring0
+		 * (r0ri unchanged) for the next poll. */
+		bcm6858_feed_flush(priv, &fwi, fnum, fbase, r0off, fd);
+		if (priv->rx_hold_n >= ARRAY_SIZE(priv->rx_hold)) {
+			priv->rx_hold_full++;
+			break;
+		}
 		for (j = 0; j < 16; j++)
 			b[j] = readb(priv->rdd + (r0base - r0off) +
 				     (u64)r0ri * 16 + j);
@@ -4062,8 +4087,8 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 					u8 *pkt = skb_put(skb, plen);
 					u16 ethtype;
 
-					for (j = 0; j < (int)plen; j++)
-						pkt[j] = readb(priv->rdd + pbase + j);
+					memcpy_fromio(pkt, priv->rdd + pbase,
+						      plen);
 					ethtype = ((u16)pkt[12] << 8) | pkt[13];
 					skb->protocol = eth_type_trans(skb, ndev);
 					if (unlikely(skb->pkt_type == PACKET_OTHERHOST)) {
@@ -4111,30 +4136,76 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 	return got;
 }
 
+/* m9w25: true while CFE ring0 still has unconsumed descriptors. */
+static bool bcm6858_rx_pending(struct bcm6858_xrdp *priv)
+{
+	void __iomem *m1 = bcm6858_rnr_mem_base(priv, 0, 1);
+	void __iomem *r0d = m1 + BCM6858_RXPROBE_M1_RING0;
+	u32 r0w0, r0num;
+	u16 r0wi, r0ri;
+
+	if (!priv->rdd)
+		return false;
+	r0w0 = be32_to_cpu(readl(r0d + 0));
+	r0num = ((r0w0 >> 16) & 0x7ffu) << 5;
+	r0wi = be16_to_cpu(readw(r0d + 6));
+	r0ri = be16_to_cpu(readw(r0d + 12));
+	if (r0num < 16 || r0wi >= r0num || r0ri >= r0num)
+		return false;
+	return r0ri != r0wi;
+}
+
 static void bcm6858_net_rx_poll_work(struct work_struct *work)
 {
 	struct bcm6858_xrdp *priv = container_of(work, struct bcm6858_xrdp,
 						 rx_poll_work.work);
 	struct net_device *ndev = priv->netdev;
+	ktime_t deadline;
+	unsigned int hf0 = priv->rx_hold_full;
+	int total = 0, rounds = 0, n, err = 0;
+	bool more = false, hold_stalled;
 
 	if (priv->stopping || !ndev)
 		return;
-	if (netif_running(ndev)) {
-		int n = bcm6858_rx_consume(priv, true, 64);
-
-		priv->rx_polls++;
+	if (!netif_running(ndev))
+		return;
+	priv->rx_polls++;
+	/* m9w25: keep draining in batches (CAP descs per call, BUDGET descs
+	 * or POLL_MS per work run) and reschedule at 0 while ring0 is not
+	 * empty, instead of a single 64-desc batch every 3 ms. */
+	deadline = ktime_add_ms(ktime_get(), BCM6858_RX_POLL_MS);
+	do {
+		n = bcm6858_rx_consume(priv, true, BCM6858_RX_POLL_CAP);
 		if (n < 0) {
-			priv->rx_errs++;
-		} else if (n > 0) {
-			priv->rx_events++;
-			if (priv->rx_events <= 16u)
-				dev_info(priv->dev,
-					 "m9y RX poll: %d descs (total=%u events=%u)\n",
-					 n, priv->rx_drained, priv->rx_events);
+			err = n;
+			break;
 		}
+		total += n;
+		rounds++;
+		more = bcm6858_rx_pending(priv);
+	} while (more && total < BCM6858_RX_POLL_BUDGET &&
+		 ktime_before(ktime_get(), deadline));
+	/* If the loop stopped because rx_hold is full (feed ring full), do not
+	 * reschedule immediately or we would spin; wait for the next tick. */
+	hold_stalled = priv->rx_hold_full != hf0;
+	if (err) {
+		priv->rx_errs++;
+	} else if (total > 0) {
+		priv->rx_events++;
+		if (priv->rx_events <= 16u)
+			dev_info(priv->dev,
+				 "m9y RX poll: %d descs in %d rounds (total=%u events=%u)\n",
+				 total, rounds, priv->rx_drained,
+				 priv->rx_events);
+	}
+	if (err || hold_stalled)
 		schedule_delayed_work(&priv->rx_poll_work,
 				      msecs_to_jiffies(3));
-	}
+	else if (more)
+		schedule_delayed_work(&priv->rx_poll_work, 0);
+	else
+		schedule_delayed_work(&priv->rx_poll_work,
+				      msecs_to_jiffies(3));
 }
 
 static int bcm6858_net_open(struct net_device *ndev)
