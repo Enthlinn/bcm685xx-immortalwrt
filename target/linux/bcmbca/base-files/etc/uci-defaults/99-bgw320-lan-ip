@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# BGW320-505 (M9 XRDP bring-up): add the fixed test address 192.168.1.77/24
+# to the default LAN interface (br-lan) so the board is reachable right after
+# a TFTP/initramfs boot without any manual `ip addr add`.  The default
+# 192.168.1.1/24 is kept so existing tooling / LuCI on .1 keeps working.
+#
+# Runs via /etc/init.d/boot (uci_apply_defaults, START=10) before
+# /etc/init.d/network (S20network) starts netifd, so netifd picks it up on
+# its first load of /etc/config/network.
+
+[ -f /etc/config/network ] || exit 0
+[ -n "$(uci -q get network.lan)" ] || exit 0
+[ "$(uci -q get network.lan.proto)" = "static" ] || exit 0
+
+# Idempotent: rebuild the address list with .77 first, then the .1 default.
+case " $(uci -q get network.lan.ipaddr) " in
+*" 192.168.1.77/24 "*) exit 0 ;;
+esac
+
+uci -q delete network.lan.ipaddr
+uci -q add_list network.lan.ipaddr='192.168.1.77/24'
+uci -q add_list network.lan.ipaddr='192.168.1.1/24'
+exit 0
