@@ -3002,6 +3002,10 @@ static void bcm6858_btx_dump(struct bcm6858_xrdp *priv, const char *tag)
 	u32 qs[2] = { BCM6858_STAGE3_FIRST_Q, BCM6858_STAGE3_Q };
 	unsigned int i, j, inst;
 
+	/* m9w37: XLIF TX interface register for lport2 (read-only, txb §17). */
+	dev_info(dev, "M9W37[%s] XLIF_TX_IF[2] @0x82d2b440 = 0x%08x\n",
+		 tag, readl(priv->xrdp + 0xd2b440u));
+
 	for (inst = 1; inst <= 3; inst++) {
 		void __iomem *tx = bcm6858_bbh_tx_inst(priv, inst);
 
@@ -4093,7 +4097,7 @@ static void bcm6858_m9w26_mpa_dump(struct bcm6858_xrdp *priv, const char *tag)
 
 static int bcm6858_hw_tx_port(struct bcm6858_xrdp *priv, const u8 *frame,
 			      u32 len, const char *tag, bool verbose,
-			      unsigned int lport);
+			      unsigned int lport, bool sleepable);
 
 /* m9w27: read (clear-on-read) the BBH_TX debug counters 0x700..0x73c. */
 static void bcm6858_m9w27_btx_counters_read(void __iomem *tx, u32 *out)
@@ -4164,7 +4168,7 @@ static int bcm6858_m9w27_mp_tx(struct bcm6858_xrdp *priv, unsigned int lport,
 	for (i = 0; i < count; i++) {
 		frame[21] = (u8)i;
 		last_rc = bcm6858_hw_tx_port(priv, frame, sizeof(frame),
-					     "mptx", true, lport);
+					     "mptx", true, lport, true);
 		if (!last_rc)
 			ok++;
 		else
@@ -4791,10 +4795,20 @@ static inline u8 bcm6858_net_lport(struct net_device *ndev)
  * m9y: send one Ethernet frame out of LAN1 using the CFE-stock CPU_TX ring
  * (core2 MEM + 0x1380, old 8-slot descriptor ring, BBH_TX1 SRAM PD path).
  * Modeled line-for-line on bcm6858_stage3_send_arp() (m9v, verified 8/8).
+ *
+ * m9w37: tx_lock is now spin_lock_bh() and every in-lock poll is bounded to
+ * a few hundred microseconds (<= ~2 ms per attempt).  Before this, the
+ * kworker (ka_work_fn) held a plain spin_lock() across up to ~200 ms of
+ * __const_udelay polling, so a same-CPU softirq (arp_solicit ->
+ * __dev_queue_xmit -> bcm6858_net_xmit -> spin_lock(&tx_lock)) could spin
+ * forever on the same lock and hard-lock the CPU (RCU stall, m9w36).
+ * sleepable callers (ka_work_fn, debugfs mp_tx) retry outside the lock with
+ * usleep_range(); the net_xmit path (BH/softirq context) makes a single
+ * attempt and never sleeps.
  */
 static int bcm6858_hw_tx_port(struct bcm6858_xrdp *priv, const u8 *frame,
 			      u32 len, const char *tag, bool verbose,
-			      unsigned int lport)
+			      unsigned int lport, bool sleepable)
 {
 	struct device *dev = priv->dev;
 	void __iomem *fpm = priv->xrdp + XRDP_OFF_FPM;
@@ -4807,7 +4821,7 @@ static int bcm6858_hw_tx_port(struct bcm6858_xrdp *priv, const u8 *frame,
 	u32 p0 = 0, ser = 0, first_q;
 	u64 paddr;
 	u8 *p;
-	unsigned int slot = 0, attempt, skips = 0;
+	unsigned int slot = 0, attempt, skips = 0, outer, max_outer;
 	int consumed = 0, woken = 0, rc = 0, fpm_tok = 0;
 
 	if (!mp)
@@ -4817,100 +4831,96 @@ static int bcm6858_hw_tx_port(struct bcm6858_xrdp *priv, const u8 *frame,
 	if (!tx || !frame || len < 14 || len > BCM6858_TX_FRAME_MAX)
 		return -EINVAL;
 	flen = len < 60 ? 60 : len;
-	spin_lock(&priv->tx_lock);
-	/* FPM pool4 fallback only when the per-slot DDR buffers are absent */
-	if (!priv->tx_buf[0]) {
-		if (flen > 256) {
-			rc = -EINVAL;
-			goto out_unlock;
-		}
-		raw = readl(fpm + BCM6858_FPM_POOL4_ALLOC_OFF);
-		idx = (raw >> 12) & 0x1ffffu;
-		bn = (((raw >> 29) & 1u) << 16) | (idx & 0xffffu);
-		if (!(raw & BIT(31))) {
-			dev_warn_ratelimited(dev, "m9y TX[%s]: FPM pool4 token invalid raw=0x%08x\n",
-					     tag, raw);
-			rc = -EAGAIN;
-			goto out_unlock;
-		}
-		fpm_tok = 1;
-	}
-
-	for (attempt = 0; attempt < 8 && !consumed; attempt++) {
-		slot = (priv->tx_next_slot + attempt) & 7u;
-		if (readb(ring + slot * 16) & 0x80) {
-			skips++;
-			continue;
-		}
-		if (fpm_tok) {
-			/* m9w9: pool4 token buffer size is 256 B on this board */
-			paddr = bcm6858_fpm_phys + (u64)bn * 256ULL;
-			if (paddr + flen > bcm6858_fpm_phys + bcm6858_fpm_size) {
-				dev_warn_ratelimited(dev,
-						     "m9y TX[%s]: token paddr=0x%llx outside pool\n",
-						     tag,
-						     (unsigned long long)paddr);
-				rc = -EINVAL;
-				goto out_free;
+	/* m9w37: drop tx_lock between attempts instead of retrying under it.
+	 * Only process-context callers (ka_work_fn, debugfs mp_tx) may sleep;
+	 * the net_xmit path runs in BH/softirq context and never sleeps. */
+	max_outer = sleepable ? 8u : 1u;
+	for (outer = 0; outer < max_outer && !consumed; outer++) {
+		if (outer)
+			usleep_range(1000, 1500);
+		woken = 0;
+		fpm_tok = 0;
+		spin_lock_bh(&priv->tx_lock);
+		/* FPM pool4 fallback only when the per-slot DDR buffers are absent */
+		if (!priv->tx_buf[0]) {
+			if (flen > 256) {
+				spin_unlock_bh(&priv->tx_lock);
+				return -EINVAL;
 			}
-			p = phys_to_virt(paddr);
-		} else {
-			paddr = (u64)priv->tx_buf_pa[slot];
-			p = priv->tx_buf[slot];
-		}
-		memcpy(p, frame, len);
-		if (flen > len)
-			memset(p + len, 0, flen - len);
-		dcache_clean_poc((unsigned long)p, (unsigned long)(p + flen));
-
-		/* m9w12 fix-3: keep at most one TX descriptor in flight.
-		 * Wait until the DQM queue (all queues) is drained before
-		 * submitting the next descriptor. */
-		for (poll = 0; poll < 4000; poll++) {
-			void __iomem *dq = priv->xrdp + BCM6858_DQM_BASE_OFF;
-
-			if (readl(dq + 0x20) == readl(dq + 0x1c))
-				break;
-			udelay(5);
-		}
-		if (poll >= 4000)
-			ser++;
-		p0 = readl(priv->xrdp + BCM6858_DQM_BASE_OFF + 0x1c);
-
-		abs0 = (u32)(paddr & 0x3ffffULL);
-		abs1 = (u32)((paddr >> 18) & 0x3fffffULL);
-		w0 = BIT(31) | ((first_q & 0x1ffu) << 22) |
-		     (abs1 & 0x3fffffu);
-		w1 = ((abs0 & 0x3ffffu) << 14) | (flen & 0x3fffu);
-		/*
-		 * m9z6: write descriptor body FIRST (words 1..3) and the
-		 * valid bit (word 0) LAST, mirroring CFE's VALID-last
-		 * ordering.  Writing valid first lets core2's egress thread
-		 * pick up a half-written descriptor (packet_length /
-		 * abs_data not yet landed), which produces zero-length PDs
-		 * and wedges BBH_TX1 on some boots.
-		 */
-		writel(cpu_to_be32(0x14001000u), ring + slot * 16 + 8);
-		writel(cpu_to_be32(0x20000000u), ring + slot * 16 + 12);
-		writel(cpu_to_be32(w1), ring + slot * 16 + 4);
-		wmb();
-		writel(cpu_to_be32(w0), ring + slot * 16);
-		wmb();
-		for (poll = 0; poll < 400; poll++) {
-			udelay(5);
-			dv = readb(ring + slot * 16);
-			if (!(dv & 0x80)) {
-				consumed = 1;
-				break;
+			raw = readl(fpm + BCM6858_FPM_POOL4_ALLOC_OFF);
+			idx = (raw >> 12) & 0x1ffffu;
+			bn = (((raw >> 29) & 1u) << 16) | (idx & 0xffffu);
+			if (!(raw & BIT(31))) {
+				dev_warn_ratelimited(dev, "m9y TX[%s]: FPM pool4 token invalid raw=0x%08x\n",
+						     tag, raw);
+				spin_unlock_bh(&priv->tx_lock);
+				return -EAGAIN;
 			}
+			fpm_tok = 1;
 		}
-		if (!consumed && !woken) {
-			u32 wk = readl(r2 + RNR_REG_CPU_WAKEUP);
 
-			woken = 1;
-			writel((wk & ~0xfu) | 3u, r2 + RNR_REG_CPU_WAKEUP);
+		for (attempt = 0; attempt < 8 && !consumed; attempt++) {
+			slot = (priv->tx_next_slot + attempt) & 7u;
+			if (readb(ring + slot * 16) & 0x80) {
+				skips++;
+				continue;
+			}
+			if (fpm_tok) {
+				/* m9w9: pool4 token buffer size is 256 B on this board */
+				paddr = bcm6858_fpm_phys + (u64)bn * 256ULL;
+				if (paddr + flen > bcm6858_fpm_phys + bcm6858_fpm_size) {
+					dev_warn_ratelimited(dev,
+							     "m9y TX[%s]: token paddr=0x%llx outside pool\n",
+							     tag,
+							     (unsigned long long)paddr);
+					spin_unlock_bh(&priv->tx_lock);
+					rc = -EINVAL;
+					goto out_free;
+				}
+				p = phys_to_virt(paddr);
+			} else {
+				paddr = (u64)priv->tx_buf_pa[slot];
+				p = priv->tx_buf[slot];
+			}
+			memcpy(p, frame, len);
+			if (flen > len)
+				memset(p + len, 0, flen - len);
+			dcache_clean_poc((unsigned long)p, (unsigned long)(p + flen));
+
+			/* m9w12 fix-3 / m9w37: keep at most one TX descriptor in
+			 * flight; wait for the DQM queue to drain, bounded to
+			 * 0.5 ms so tx_lock is never held long. */
+			for (poll = 0; poll < 100; poll++) {
+				void __iomem *dq = priv->xrdp + BCM6858_DQM_BASE_OFF;
+
+				if (readl(dq + 0x20) == readl(dq + 0x1c))
+					break;
+				udelay(5);
+			}
+			if (poll >= 100)
+				ser++;
+			p0 = readl(priv->xrdp + BCM6858_DQM_BASE_OFF + 0x1c);
+
+			abs0 = (u32)(paddr & 0x3ffffULL);
+			abs1 = (u32)((paddr >> 18) & 0x3fffffULL);
+			w0 = BIT(31) | ((first_q & 0x1ffu) << 22) |
+			     (abs1 & 0x3fffffu);
+			w1 = ((abs0 & 0x3ffffu) << 14) | (flen & 0x3fffu);
+			/*
+			 * m9z6: write descriptor body FIRST (words 1..3) and the
+			 * valid bit (word 0) LAST, mirroring CFE's VALID-last
+			 * ordering.  Writing valid first lets core2's egress thread
+			 * pick up a half-written descriptor (packet_length /
+			 * abs_data not yet landed), which produces zero-length PDs
+			 * and wedges BBH_TX1 on some boots.
+			 */
+			writel(cpu_to_be32(0x14001000u), ring + slot * 16 + 8);
+			writel(cpu_to_be32(0x20000000u), ring + slot * 16 + 12);
+			writel(cpu_to_be32(w1), ring + slot * 16 + 4);
 			wmb();
-			for (poll = 0; poll < 400; poll++) {
+			writel(cpu_to_be32(w0), ring + slot * 16);
+			wmb();
+			for (poll = 0; poll < 100; poll++) {
 				udelay(5);
 				dv = readb(ring + slot * 16);
 				if (!(dv & 0x80)) {
@@ -4918,19 +4928,39 @@ static int bcm6858_hw_tx_port(struct bcm6858_xrdp *priv, const u8 *frame,
 					break;
 				}
 			}
-		}
-	}
-	if (consumed) {
-		/* m9w12 fix-3: wait until the DQM pop for this frame happened */
-		for (poll = 0; poll < 4000; poll++) {
-			u32 pv = readl(priv->xrdp + BCM6858_DQM_BASE_OFF + 0x20);
+			if (!consumed && !woken) {
+				u32 wk = readl(r2 + RNR_REG_CPU_WAKEUP);
 
-			if ((s32)(pv - (p0 + 1u)) >= 0)
+				woken = 1;
+				writel((wk & ~0xfu) | 3u, r2 + RNR_REG_CPU_WAKEUP);
+				wmb();
+				for (poll = 0; poll < 100; poll++) {
+					udelay(5);
+					dv = readb(ring + slot * 16);
+					if (!(dv & 0x80)) {
+						consumed = 1;
+						break;
+					}
+				}
+			}
+			/* m9w37: never retry inside the lock */
+			if (!consumed)
 				break;
-			udelay(5);
 		}
-		if (poll >= 4000)
-			ser++;
+		if (consumed) {
+			/* m9w12 fix-3: wait until the DQM pop for this frame
+			 * happened (bounded to 0.5 ms under the lock) */
+			for (poll = 0; poll < 100; poll++) {
+				u32 pv = readl(priv->xrdp + BCM6858_DQM_BASE_OFF + 0x20);
+
+				if ((s32)(pv - (p0 + 1u)) >= 0)
+					break;
+				udelay(5);
+			}
+			if (poll >= 100)
+				ser++;
+		}
+		spin_unlock_bh(&priv->tx_lock);
 	}
 	if (consumed)
 		priv->tx_next_slot = (slot + 1) & 7u;
@@ -4957,16 +4987,14 @@ out_free:
 		       fpm + BCM6858_FPM_POOL4_ALLOC_OFF);
 		wmb();
 	}
-out_unlock:
-	spin_unlock(&priv->tx_lock);
 	return rc;
 }
 
 static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
-			 const char *tag, bool verbose)
+			 const char *tag, bool verbose, bool sleepable)
 {
 	return bcm6858_hw_tx_port(priv, frame, len, tag, verbose,
-				  bcm6858_mp_txlport());
+				  bcm6858_mp_txlport(), sleepable);
 }
 
 /*
@@ -5316,7 +5344,7 @@ static void bcm6858_ka_work_fn(struct work_struct *work)
 		goto rearm;
 	memcpy(ka_frame + 6, priv->st3_mac, 6);
 	priv->ka_sent++;
-	rc = bcm6858_hw_tx(priv, ka_frame, sizeof(ka_frame), "ka", false);
+	rc = bcm6858_hw_tx(priv, ka_frame, sizeof(ka_frame), "ka", false, true);
 	if (rc) {
 		priv->ka_bad++;
 		if (priv->ka_bad <= 8u)
@@ -5351,7 +5379,7 @@ static netdev_tx_t bcm6858_net_xmit(struct sk_buff *skb, struct net_device *ndev
 	}
 	/* m9w28: TX follows the lport of the netdev the skb came from. */
 	rc = bcm6858_hw_tx_port(priv, skb->data, skb->len, "skb", false,
-				lport);
+				lport, false);
 	if (rc) {
 		ndev->stats.tx_dropped++;
 		if (priv->tx_drop_log < 8u) {
