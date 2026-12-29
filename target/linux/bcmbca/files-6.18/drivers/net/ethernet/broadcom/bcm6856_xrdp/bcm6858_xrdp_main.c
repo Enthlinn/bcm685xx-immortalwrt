@@ -268,19 +268,20 @@ module_param(stage3_reloc, int, 0444);
 MODULE_PARM_DESC(stage3_reloc,
 		 "Stage3A: 1=relocate FPM/DDR bases to reserved fpm_pool (default 1)");
 /*
- * m9w27: multiport (LAN1/2/3) parameters.
- * lan_ports is a bitmask over the logical ports: bit1=LAN1 (default),
- * bit2=LAN2, bit3=LAN3.  tx_lport selects the logical port used for the
- * eth0 MAC, the keepalive source MAC and the TX first-level queue.
+ * m9w27/m9w28: multiport (LAN1/2/3) parameters.
+ * lan_ports is a bitmask over the logical ports: bit1=LAN1, bit2=LAN2,
+ * bit3=LAN3.  m9w28 defaults to 0xe (LAN1/2/3 -> eth0/eth1/eth2); 0x2
+ * keeps the single netdev (eth0) behaviour.  tx_lport is the legacy
+ * single-port TX lport and is ignored when more than one port is enabled.
  */
-static int lan_ports = 0x2;
+static int lan_ports = 0xe;
 module_param(lan_ports, int, 0444);
 MODULE_PARM_DESC(lan_ports,
-		 "m9w27: LAN port bitmask (bit1=LAN1, bit2=LAN2, bit3=LAN3; default 0x2)");
+		 "LAN port bitmask (bit1=LAN1, bit2=LAN2, bit3=LAN3; default 0xe; 0x2=single eth0)");
 static int tx_lport = 1;
 module_param(tx_lport, int, 0444);
 MODULE_PARM_DESC(tx_lport,
-		 "m9w27: logical port for eth0 MAC/TX first_level_q (1..3; default 1)");
+		 "legacy single-port tx lport (1..3; ignored when >1 LAN port enabled)");
 
 /*
  * m9w25: RX poll batching limits.  rx_hold[] holds freed RX host-buffer slots
@@ -315,6 +316,7 @@ struct bcm6858_xrdp {
 	struct delayed_work link_work;
 	unsigned int link_polls;
 	int last_link[4];	/* m9w27: per logical port (index 1..3) */
+	struct phy_device *phydev[4];	/* m9w28: per logical port PHY */
 	struct delayed_work arp_work;
 	unsigned int arp_left;
 	unsigned int arp_seq;
@@ -323,7 +325,9 @@ struct bcm6858_xrdp {
 	unsigned int rx_ticks_left;
 	struct dentry *rx_dbg;
 	void __iomem *rdd;
-	struct net_device *netdev;
+	struct net_device *netdev;		/* m9w28: primary netdev (eth0) */
+	struct net_device *ndev_by_lport[4];	/* m9w28: netdev per lport 1..3 */
+	u8 primary_lport;
 	struct delayed_work rx_poll_work;
 	struct delayed_work ka_work;
 	unsigned long ka_sent;
@@ -356,6 +360,7 @@ struct bcm6858_xrdp {
 	unsigned long rxvp_logged;
 	unsigned long rxvp_ok;
 	unsigned long rxvp_unknown;
+	unsigned long rxvp_drop;	/* m9w28: vp disabled/out of range */
 	unsigned int rx_polls;
 	unsigned int rx_events;
 	unsigned int rx_errs;
@@ -687,9 +692,47 @@ static const struct bcm6858_mp_port *bcm6858_mp_port_get(unsigned int lport)
 	return NULL;
 }
 
+static unsigned int bcm6858_mp_mask(void)
+{
+	unsigned int m = (unsigned int)lan_ports & 0xe;
+
+	return m ? m : 2u;
+}
+
+static unsigned int bcm6858_mp_first_lport(void)
+{
+	unsigned int lp;
+
+	for (lp = 1; lp <= 3; lp++)
+		if (lan_ports & BIT(lp))
+			return lp;
+	return 1u;
+}
+
 static unsigned int bcm6858_mp_txlport(void)
 {
-	return (tx_lport >= 1 && tx_lport <= 3) ? (unsigned int)tx_lport : 1u;
+	/* m9w28: with more than one LAN port enabled, tx_lport is ignored.
+	 * Per-netdev TX follows the netdev's lport; internal TX (keepalive)
+	 * uses the first enabled port. */
+	if (lan_ports & (lan_ports - 1))
+		return bcm6858_mp_first_lport();
+	if (tx_lport >= 1 && tx_lport <= 3 && (lan_ports & BIT(tx_lport)))
+		return (unsigned int)tx_lport;
+	return bcm6858_mp_first_lport();
+}
+
+/* m9w28: true when at least one of the port netdevs is administratively up. */
+static bool bcm6858_net_running_any(struct bcm6858_xrdp *priv)
+{
+	unsigned int lp;
+
+	for (lp = 1; lp <= 3; lp++) {
+		struct net_device *n = priv->ndev_by_lport[lp];
+
+		if (n && netif_running(n))
+			return true;
+	}
+	return false;
 }
 
 static void bcm6858_mp_mac(u8 *out, unsigned int lport)
@@ -736,30 +779,50 @@ static void bcm6858_link_work_fn(struct work_struct *work)
 	priv->link_polls++;
 	elapsed = (priv->link_polls - 1) * BCM6858_PHY_POLL_MS;
 
-	/* m9w27: poll every LAN PHY enabled in lan_ports (addr 2/3/4). */
+	/* m9w28: poll every LAN PHY enabled in lan_ports (PHY2/3/4) and drive
+	 * each port netdev's carrier from the real PHY link state. */
 	for (i = 0; i < ARRAY_SIZE(bcm6858_mp_ports); i++) {
 		const struct bcm6858_mp_port *mp = &bcm6858_mp_ports[i];
+		struct net_device *ndev = priv->ndev_by_lport[mp->lport_idx];
+		struct phy_device *phyd = priv->phydev[mp->lport_idx];
 		int bmsr, bmsr2, bmcr, stat1000, link;
+		bool changed;
 		int *last;
 
 		if (!(lan_ports & BIT(mp->lport_idx)))
 			continue;
+		if (!phyd && priv->mii_bus) {
+			phyd = mdiobus_get_phy(priv->mii_bus, mp->phy_addr);
+			priv->phydev[mp->lport_idx] = phyd;
+		}
 		last = &priv->last_link[mp->lport_idx];
 		/* BMSR link status latches low: read twice. */
-		bmsr = mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMSR);
-		bmsr2 = mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMSR);
-		bmcr = mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMCR);
-		stat1000 = mdiobus_read(priv->mii_bus, mp->phy_addr,
-					MII_STAT1000);
+		bmsr = phyd ? phy_read(phyd, MII_BMSR) :
+			mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMSR);
+		bmsr2 = phyd ? phy_read(phyd, MII_BMSR) :
+			mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMSR);
+		bmcr = phyd ? phy_read(phyd, MII_BMCR) :
+			mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMCR);
+		stat1000 = phyd ? phy_read(phyd, MII_STAT1000) :
+			mdiobus_read(priv->mii_bus, mp->phy_addr,
+				     MII_STAT1000);
 		if (bmsr2 >= 0)
 			bmsr = bmsr2;
 
 		link = (bmsr >= 0) && (bmsr & BMSR_LSTATUS);
+		changed = (priv->link_polls == 1) || (link != *last);
 
-		if (priv->link_polls == 1 || link != *last ||
+		if (ndev) {
+			if (link && !netif_carrier_ok(ndev))
+				netif_carrier_on(ndev);
+			else if (!link && netif_carrier_ok(ndev))
+				netif_carrier_off(ndev);
+		}
+
+		if (priv->link_polls == 1 || changed ||
 		    priv->link_polls == BCM6858_PHY_POLL_COUNT) {
 			dev_info(dev,
-				 "PHY%d poll #%u t=%ums: bmsr=%s bmcr=%s stat1000=%s link=%d%s%s speed=%s\n",
+				 "PHY%d poll #%u t=%ums: bmsr=%s bmcr=%s stat1000=%s link=%d%s%s speed=%s dev=%s phydev=%s carrier=%d\n",
 				 mp->phy_addr, priv->link_polls, elapsed,
 				 bcm6858_reg_str(b1, sizeof(b1), bmsr),
 				 bcm6858_reg_str(b2, sizeof(b2), bmcr),
@@ -769,12 +832,18 @@ static void bcm6858_link_work_fn(struct work_struct *work)
 					" aneg-done" : "",
 				 (priv->link_polls != 1 && link != *last) ?
 					" *change*" : "",
-				 link ? bcm6858_speed_str(bmcr, stat1000) : "-");
+				 link ? bcm6858_speed_str(bmcr, stat1000) : "-",
+				 ndev ? ndev->name : "-",
+				 phyd ? "bound" : "none",
+				 ndev ? (netif_carrier_ok(ndev) ? 1 : 0) : 0);
 		}
 		*last = link;
 	}
 
-	if (priv->link_polls < BCM6858_PHY_POLL_COUNT && !priv->stopping)
+	/* m9w28: keep polling while a netdev is up so carrier tracks link
+	 * changes beyond the boot window (30 s). */
+	if ((priv->link_polls < BCM6858_PHY_POLL_COUNT ||
+	     bcm6858_net_running_any(priv)) && !priv->stopping)
 		schedule_delayed_work(&priv->link_work,
 				      msecs_to_jiffies(BCM6858_PHY_POLL_MS));
 }
@@ -3223,10 +3292,26 @@ static void bcm6858_rx_probe_work(struct work_struct *work)
 static int bcm6858_rx_state_show(struct seq_file *s, void *unused)
 {
 	struct bcm6858_xrdp *priv = s->private;
+	unsigned int i;
 
 	bcm6858_stage3_rx_dump(priv, "ondemand");
 	bcm6858_btx_dump(priv, "ondemand");
 	bcm6858_m9z5_dump(priv, "ondemand");
+	/* m9w28: per-port PHY link / carrier view */
+	for (i = 0; i < ARRAY_SIZE(bcm6858_mp_ports); i++) {
+		const struct bcm6858_mp_port *mp = &bcm6858_mp_ports[i];
+		struct net_device *pnd = priv->ndev_by_lport[mp->lport_idx];
+
+		seq_printf(s,
+			   "m9w28 lport=%u phy%d enabled=%d dev=%s link=%d carrier=%d rx_pkts=%lu tx_pkts=%lu\n",
+			   mp->lport_idx, mp->phy_addr,
+			   (lan_ports & BIT(mp->lport_idx)) ? 1 : 0,
+			   pnd ? pnd->name : "-",
+			   priv->last_link[mp->lport_idx],
+			   pnd ? (netif_carrier_ok(pnd) ? 1 : 0) : 0,
+			   pnd ? (unsigned long)pnd->stats.rx_packets : 0,
+			   pnd ? (unsigned long)pnd->stats.tx_packets : 0);
+	}
 	seq_puts(s, "dumped to kernel log\n");
 	return 0;
 }
@@ -3255,7 +3340,7 @@ static void bcm6858_m9w10_stats(struct bcm6858_xrdp *priv, const char *tag)
 		 readl(qm + 0x6500),
 		 readl(r0 + RNR_REG_CPU_WAKEUP), readl(r0 + RNR_REG_PC_STS),
 		 priv->kaw_wedges, priv->kaw_stall, priv->kaw_frozen ? 1 : 0,
-		 priv->ka_sent, priv->rxvp_ok, priv->rxvp_unknown);
+		 priv->ka_sent, priv->rxvp_ok, priv->rxvp_drop);
 }
 
 static void bcm6858_m9w10_qm_health(struct bcm6858_xrdp *priv, const char *tag)
@@ -4092,6 +4177,27 @@ static ssize_t bcm6858_rx_state_write(struct file *file, const char __user *ubuf
 	if (copy_from_user(buf, ubuf, len))
 		return -EFAULT;
 	buf[len] = '\0';
+	if (!strncmp(buf, "link", 4)) {
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(bcm6858_mp_ports); i++) {
+			const struct bcm6858_mp_port *mp =
+				&bcm6858_mp_ports[i];
+			struct net_device *pnd =
+				priv->ndev_by_lport[mp->lport_idx];
+
+			dev_info(priv->dev,
+				 "m9w28 LINK: lport=%u phy%d enabled=%d dev=%s link=%d carrier=%d phydev=%s\n",
+				 mp->lport_idx, mp->phy_addr,
+				 (lan_ports & BIT(mp->lport_idx)) ? 1 : 0,
+				 pnd ? pnd->name : "-",
+				 priv->last_link[mp->lport_idx],
+				 pnd ? (netif_carrier_ok(pnd) ? 1 : 0) : 0,
+				 priv->phydev[mp->lport_idx] ? "bound" : "none");
+		}
+		wmb();
+		return len;
+	}
 	if (!strncmp(buf, "mp_tx", 5)) {
 		unsigned int p = 0, cnt = 0;
 
@@ -4308,9 +4414,20 @@ static void bcm6858_feed_flush(struct bcm6858_xrdp *priv, u16 *fwi, u16 fnum,
 	}
 }
 
+/* m9w28: per-netdev private area: back pointer + logical port (1..3). */
+struct bcm6858_net_priv {
+	struct bcm6858_xrdp *priv;
+	u8 lport;
+};
+
 static inline struct bcm6858_xrdp *bcm6858_net_priv(struct net_device *ndev)
 {
-	return *(struct bcm6858_xrdp **)netdev_priv(ndev);
+	return ((struct bcm6858_net_priv *)netdev_priv(ndev))->priv;
+}
+
+static inline u8 bcm6858_net_lport(struct net_device *ndev)
+{
+	return ((struct bcm6858_net_priv *)netdev_priv(ndev))->lport;
 }
 
 /*
@@ -4497,7 +4614,6 @@ static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
  */
 static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 {
-	struct net_device *ndev = priv->netdev;
 	void __iomem *m1 = bcm6858_rnr_mem_base(priv, 0, 1);
 	void __iomem *r0d = m1 + BCM6858_RXPROBE_M1_RING0;
 	void __iomem *fd = m1 + BCM6858_RXPROBE_M1_FEED;
@@ -4569,49 +4685,75 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 						     fwi, r0ri,
 						     (unsigned int)(r0ri % fnum));
 			}
-			if (deliver && ndev) {
-				struct sk_buff *skb =
-					netdev_alloc_skb_ip_align(ndev, plen);
+			if (deliver) {
+				struct net_device *tdev = NULL;
 
-				if (skb) {
-					u8 *pkt = skb_put(skb, plen);
-					u16 ethtype;
+				/* m9w28: single ring0 for all LAN ports; the
+				 * descriptor vp selects the port netdev
+				 * (vp=1->eth0, 2->eth1, 3->eth2). */
+				if (vp >= 1u && vp <= 3u &&
+				    (lan_ports & BIT(vp)))
+					tdev = priv->ndev_by_lport[vp];
+				if (tdev) {
+					struct sk_buff *skb =
+						netdev_alloc_skb_ip_align(tdev,
+									  plen);
 
-					memcpy_fromio(pkt, priv->rdd + pbase,
-						      plen);
-					ethtype = ((u16)pkt[12] << 8) | pkt[13];
-					if (vp >= 1u && vp <= 3u &&
-					    (lan_ports & BIT(vp)))
-						priv->rxvp_ok++;
-					else
-						priv->rxvp_unknown++;
+					priv->rxvp_ok++;
 					if (priv->rxvp_logged < 16u) {
 						priv->rxvp_logged++;
 						dev_info(priv->dev,
-							 "m9w27 RXVP[%lu]: b8=%02x b9=%02x b10=%02x b11=%02x vp=%u lan=%u flow=%u plen=%u ridx=%u\n",
+							 "m9w28 RXVP[%lu]: b8=%02x b9=%02x b10=%02x b11=%02x vp=%u lan=%u flow=%u plen=%u ridx=%u dev=%s\n",
 							 priv->rxvp_logged,
-							 b[8], b[9], b[10],
-							 b[11], vp, lan,
-							 dflow, plen,
-							 (unsigned int)r0ri);
+							 b[8], b[9], b[10], b[11],
+							 vp, lan, dflow, plen,
+							 (unsigned int)r0ri,
+							 tdev->name);
 					}
-					skb->protocol = eth_type_trans(skb, ndev);
-					if (unlikely(skb->pkt_type == PACKET_OTHERHOST)) {
-						dev_kfree_skb_any(skb);
-					} else {
-						ndev->stats.rx_packets++;
-						ndev->stats.rx_bytes += plen;
-						if (priv->rx_log < 32u) {
-							priv->rx_log++;
-							dev_info(priv->dev,
-								 "m9y RX[%u]: ridx=%u plen=%u type=0x%04x\n",
-								 priv->rx_log, r0ri, plen,
-								 ethtype);
+					if (skb) {
+						u8 *pkt = skb_put(skb, plen);
+						u16 ethtype;
+
+						memcpy_fromio(pkt,
+							      priv->rdd + pbase,
+							      plen);
+						ethtype = ((u16)pkt[12] << 8) |
+							  pkt[13];
+						skb->protocol =
+							eth_type_trans(skb,
+								       tdev);
+						if (unlikely(skb->pkt_type ==
+							     PACKET_OTHERHOST)) {
+							dev_kfree_skb_any(skb);
+						} else {
+							tdev->stats.rx_packets++;
+							tdev->stats.rx_bytes +=
+								plen;
+							if (priv->rx_log < 32u) {
+								priv->rx_log++;
+								dev_info(priv->dev,
+									 "m9y RX[%u]: ridx=%u plen=%u type=0x%04x dev=%s\n",
+									 priv->rx_log,
+									 r0ri, plen,
+									 ethtype,
+									 tdev->name);
+							}
+							netif_rx(skb);
 						}
-						netif_rx(skb);
+					} else {
+						tdev->stats.rx_dropped++;
 					}
 				} else {
-					ndev->stats.rx_dropped++;
+					priv->rxvp_drop++;
+					if (priv->rxvp_unknown < 16u) {
+						priv->rxvp_unknown++;
+						dev_info(priv->dev,
+							 "m9w28 RXVP drop[%lu]: vp=%u lan=%u b8=%02x plen=%u ridx=%u lan_ports=0x%x\n",
+							 priv->rxvp_unknown,
+							 vp, lan, b[8], plen,
+							 (unsigned int)r0ri,
+							 lan_ports);
+					}
 				}
 			}
 			/* Recycle the 1728B host buffer slot into the feed ring */
@@ -4664,15 +4806,12 @@ static void bcm6858_net_rx_poll_work(struct work_struct *work)
 {
 	struct bcm6858_xrdp *priv = container_of(work, struct bcm6858_xrdp,
 						 rx_poll_work.work);
-	struct net_device *ndev = priv->netdev;
 	ktime_t deadline;
 	unsigned int hf0 = priv->rx_hold_full;
 	int total = 0, rounds = 0, n, err = 0;
 	bool more = false, hold_stalled;
 
-	if (priv->stopping || !ndev)
-		return;
-	if (!netif_running(ndev))
+	if (priv->stopping || !bcm6858_net_running_any(priv))
 		return;
 	priv->rx_polls++;
 	/* m9w25: keep draining in batches (CAP descs per call, BUDGET descs
@@ -4718,11 +4857,16 @@ static int bcm6858_net_open(struct net_device *ndev)
 	struct bcm6858_xrdp *priv = bcm6858_net_priv(ndev);
 
 	bcm6858_c0_prewarm(priv, "open");
-	netif_carrier_on(ndev);
+	/* m9w28: carrier follows the real PHY link (set by link_work_fn from
+	 * the PHY BMSR state), it is never forced on here. */
 	netif_start_queue(ndev);
 	schedule_delayed_work(&priv->rx_poll_work, 0);
 	schedule_delayed_work(&priv->ka_work, msecs_to_jiffies(200));
-	dev_info(priv->dev, "m9y netdev %s opened\n", ndev->name);
+	if (priv->mii_bus && priv->phy_present)
+		schedule_delayed_work(&priv->link_work, 0);
+	dev_info(priv->dev, "m9y netdev %s opened (lport=%u carrier=%d)\n",
+		 ndev->name, bcm6858_net_lport(ndev),
+		 netif_carrier_ok(ndev) ? 1 : 0);
 	return 0;
 }
 
@@ -4732,8 +4876,10 @@ static int bcm6858_net_stop(struct net_device *ndev)
 
 	netif_stop_queue(ndev);
 	netif_carrier_off(ndev);
-	cancel_delayed_work_sync(&priv->rx_poll_work);
-	cancel_delayed_work_sync(&priv->ka_work);
+	if (!bcm6858_net_running_any(priv)) {
+		cancel_delayed_work_sync(&priv->rx_poll_work);
+		cancel_delayed_work_sync(&priv->ka_work);
+	}
 	dev_info(priv->dev, "m9y netdev %s stopped\n", ndev->name);
 	return 0;
 }
@@ -4761,7 +4907,7 @@ static void bcm6858_ka_work_fn(struct work_struct *work)
 
 	if (priv->stopping || stage3 < 3 || !priv->netdev)
 		return;
-	if (!netif_running(priv->netdev))
+	if (!bcm6858_net_running_any(priv))
 		goto rearm;
 	/* m9w10: wedge watchdog.  While wedged DQM push keeps moving (ka frames
 	 * keep getting accepted by core2) but DQM pop is frozen. */
@@ -4812,6 +4958,7 @@ rearm:
 static netdev_tx_t bcm6858_net_xmit(struct sk_buff *skb, struct net_device *ndev)
 {
 	struct bcm6858_xrdp *priv = bcm6858_net_priv(ndev);
+	unsigned int lport = bcm6858_net_lport(ndev);
 	int rc;
 
 	if (skb->len < 14 || skb->len > BCM6858_TX_FRAME_MAX) {
@@ -4830,7 +4977,9 @@ static netdev_tx_t bcm6858_net_xmit(struct sk_buff *skb, struct net_device *ndev
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
 	}
-	rc = bcm6858_hw_tx(priv, skb->data, skb->len, "skb", false);
+	/* m9w28: TX follows the lport of the netdev the skb came from. */
+	rc = bcm6858_hw_tx_port(priv, skb->data, skb->len, "skb", false,
+				lport);
 	if (rc) {
 		ndev->stats.tx_dropped++;
 		if (priv->tx_drop_log < 8u) {
@@ -4853,22 +5002,27 @@ static const struct net_device_ops bcm6858_netdev_ops = {
 	.ndo_start_xmit = bcm6858_net_xmit,
 };
 
+static void bcm6858_netdev_free_all(struct bcm6858_xrdp *priv)
+{
+	unsigned int lp;
+
+	for (lp = 1; lp <= 3; lp++) {
+		struct net_device *n = priv->ndev_by_lport[lp];
+
+		if (!n)
+			continue;
+		priv->ndev_by_lport[lp] = NULL;
+		unregister_netdev(n);
+		free_netdev(n);
+	}
+	priv->netdev = NULL;
+}
+
 static int bcm6858_netdev_init(struct bcm6858_xrdp *priv)
 {
-	struct net_device *ndev;
-	unsigned int i, have = 0;
+	unsigned int i, have = 0, reg = 0;
 	int rc, drained;
 
-	ndev = alloc_etherdev(sizeof(struct bcm6858_xrdp *));
-	if (!ndev)
-		return -ENOMEM;
-	*(struct bcm6858_xrdp **)netdev_priv(ndev) = priv;
-	priv->netdev = ndev;
-	SET_NETDEV_DEV(ndev, priv->dev);
-	eth_hw_addr_set(ndev, priv->st3_mac);
-	ndev->netdev_ops = &bcm6858_netdev_ops;
-	ndev->min_mtu = 68;
-	ndev->max_mtu = 1500;
 	spin_lock_init(&priv->tx_lock);
 	priv->tx_next_slot = 4;	/* CFE ring consumer slot at handoff */
 	/*
@@ -4912,20 +5066,70 @@ static int bcm6858_netdev_init(struct bcm6858_xrdp *priv)
 	bcm6858_c0_prewarm(priv, "boot");
 	bcm6858_c0_aux(priv, "boot");
 	bcm6858_m9w26_mpa_dump(priv, "boot");
-	rc = register_netdev(ndev);
-	if (rc) {
-		dev_err(priv->dev, "m9y register_netdev failed: %d\n", rc);
-		free_netdev(ndev);
-		priv->netdev = NULL;
-		return rc;
+	/*
+	 * m9w28: one netdev per enabled LAN port (lport 1..3 -> eth0/eth1/
+	 * eth2 in registration order); netdev_priv carries {priv, lport}.
+	 */
+	for (i = 0; i < ARRAY_SIZE(bcm6858_mp_ports); i++) {
+		const struct bcm6858_mp_port *mp = &bcm6858_mp_ports[i];
+		struct bcm6858_net_priv *np;
+		struct net_device *ndev;
+		u8 mac[6];
+
+		if (!(lan_ports & BIT(mp->lport_idx)))
+			continue;
+		ndev = alloc_etherdev(sizeof(struct bcm6858_net_priv));
+		if (!ndev) {
+			rc = -ENOMEM;
+			goto err;
+		}
+		np = netdev_priv(ndev);
+		np->priv = priv;
+		np->lport = mp->lport_idx;
+		SET_NETDEV_DEV(ndev, priv->dev);
+		bcm6858_mp_mac(mac, mp->lport_idx);
+		eth_hw_addr_set(ndev, mac);
+		ndev->netdev_ops = &bcm6858_netdev_ops;
+		ndev->min_mtu = 68;
+		ndev->max_mtu = 1500;
+		priv->ndev_by_lport[mp->lport_idx] = ndev;
+		rc = register_netdev(ndev);
+		if (rc) {
+			dev_err(priv->dev,
+				"m9y register_netdev(lport %u) failed: %d\n",
+				mp->lport_idx, rc);
+			priv->ndev_by_lport[mp->lport_idx] = NULL;
+			free_netdev(ndev);
+			goto err;
+		}
+		if (!priv->netdev) {
+			priv->netdev = ndev;
+			priv->primary_lport = mp->lport_idx;
+		}
+		if (priv->mii_bus && !priv->phydev[mp->lport_idx])
+			priv->phydev[mp->lport_idx] =
+				mdiobus_get_phy(priv->mii_bus, mp->phy_addr);
+		dev_info(priv->dev,
+			 "m9y netdev registered: %s mac=%pM lport=%u (lan_ports=0x%x)\n",
+			 ndev->name, ndev->dev_addr, mp->lport_idx,
+			 lan_ports);
+		reg++;
 	}
-	dev_info(priv->dev, "m9y netdev registered: %s mac=%pM\n",
-		 ndev->name, ndev->dev_addr);
+	if (!reg) {
+		rc = -ENODEV;
+		goto err;
+	}
 	/* Drain any descriptors queued by CFE/early traffic without delivering */
 	drained = bcm6858_rx_consume(priv, false, 128);
 	dev_info(priv->dev, "m9y RX drain at init: %d pending descs consumed (rc/err=%d)\n",
 		 drained, drained < 0 ? drained : 0);
+	dev_info(priv->dev,
+		 "m9w28: %u netdev(s) registered, primary=%s (lport=%u)\n",
+		 reg, priv->netdev->name, priv->primary_lport);
 	return 0;
+err:
+	bcm6858_netdev_free_all(priv);
+	return rc;
 }
 
 static void bcm6858_stage3(struct bcm6858_xrdp *priv)
@@ -5882,6 +6086,8 @@ static int bcm6858_xrdp_probe(struct platform_device *pdev)
 	priv->dev = dev;
 	priv->last_link[0] = priv->last_link[1] = -1;
 	priv->last_link[2] = priv->last_link[3] = -1;
+	/* m9w28: normalize the LAN port mask (bit1..bit3, default 0xe) */
+	lan_ports = (int)bcm6858_mp_mask();
 	mutex_init(&priv->mdio_lock);
 	platform_set_drvdata(pdev, priv);
 
@@ -5994,9 +6200,7 @@ static void bcm6858_xrdp_remove(struct platform_device *pdev)
 	if (priv->netdev) {
 		cancel_delayed_work_sync(&priv->rx_poll_work);
 		cancel_delayed_work_sync(&priv->ka_work);
-		unregister_netdev(priv->netdev);
-		free_netdev(priv->netdev);
-		priv->netdev = NULL;
+		bcm6858_netdev_free_all(priv);
 	}
 	if (priv->rx_dbg)
 		debugfs_remove(priv->rx_dbg);

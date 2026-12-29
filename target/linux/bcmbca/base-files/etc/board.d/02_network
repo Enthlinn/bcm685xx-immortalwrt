@@ -10,8 +10,15 @@ board=$(board_name)
 
 case "$board" in
 nokia,bgw320-505)
-	# M8 bring-up mapping (placeholder until 6858 XRDP port map is verified)
-	ucidef_set_interfaces_lan_wan "eth0" "eth1"
+	# m9w28: the XRDP multiport driver (default lan_ports=0xe) exposes three
+	# LAN netdevs (eth0=LAN1, eth1=LAN2, eth2=LAN3) -> bridge all of them
+	# into br-lan and do not assign a WAN port.  Single-netdev boots
+	# (lan_ports=0x2: eth0 only) keep the legacy lan eth0 / wan eth1 split.
+	if [ -d /sys/class/net/eth2 ]; then
+		ucidef_set_interface_lan "eth0 eth1 eth2"
+	else
+		ucidef_set_interfaces_lan_wan "eth0" "eth1"
+	fi
 	;;
 tianyi,tewa-1108v|\
 ty,tewa-1108v)
