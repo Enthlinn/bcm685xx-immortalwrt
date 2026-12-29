@@ -267,6 +267,20 @@ static int stage3_reloc = 1;
 module_param(stage3_reloc, int, 0444);
 MODULE_PARM_DESC(stage3_reloc,
 		 "Stage3A: 1=relocate FPM/DDR bases to reserved fpm_pool (default 1)");
+/*
+ * m9w27: multiport (LAN1/2/3) parameters.
+ * lan_ports is a bitmask over the logical ports: bit1=LAN1 (default),
+ * bit2=LAN2, bit3=LAN3.  tx_lport selects the logical port used for the
+ * eth0 MAC, the keepalive source MAC and the TX first-level queue.
+ */
+static int lan_ports = 0x2;
+module_param(lan_ports, int, 0444);
+MODULE_PARM_DESC(lan_ports,
+		 "m9w27: LAN port bitmask (bit1=LAN1, bit2=LAN2, bit3=LAN3; default 0x2)");
+static int tx_lport = 1;
+module_param(tx_lport, int, 0444);
+MODULE_PARM_DESC(tx_lport,
+		 "m9w27: logical port for eth0 MAC/TX first_level_q (1..3; default 1)");
 
 /*
  * m9w25: RX poll batching limits.  rx_hold[] holds freed RX host-buffer slots
@@ -300,7 +314,7 @@ struct bcm6858_xrdp {
 
 	struct delayed_work link_work;
 	unsigned int link_polls;
-	int last_link;
+	int last_link[4];	/* m9w27: per logical port (index 1..3) */
 	struct delayed_work arp_work;
 	unsigned int arp_left;
 	unsigned int arp_seq;
@@ -338,6 +352,10 @@ struct bcm6858_xrdp {
 	unsigned int rx_log;
 	unsigned int tx_log;
 	unsigned int rx_drained;
+	/* m9w27: RX descriptor vport/lan/flow observation */
+	unsigned long rxvp_logged;
+	unsigned long rxvp_ok;
+	unsigned long rxvp_unknown;
 	unsigned int rx_polls;
 	unsigned int rx_events;
 	unsigned int rx_errs;
@@ -635,6 +653,51 @@ static int bcm6858_mdio_register(struct bcm6858_xrdp *priv)
 	return 0;
 }
 
+/*
+ * m9w27: per-port table (LAN1/2/3).  port = LPORT/XLMAC index (1..3);
+ * lport_idx = logical port used for MAC, TX first-level queue, RX flow:
+ *   LAN1: XLMAC1, q161, flow 289, PHY addr 2, MAC 20:78:52:c9:7d:3c
+ *   LAN2: XLMAC2, q162, flow 291, PHY addr 3, MAC 20:78:52:c9:7d:3d
+ *   LAN3: XLMAC3, q163, flow 293, PHY addr 4, MAC 20:78:52:c9:7d:3e
+ */
+struct bcm6858_mp_port {
+	u8 port;
+	u8 lport_idx;
+	u8 bbh_tx_inst;
+	u8 first_q;
+	u16 flow;
+	u8 phy_addr;
+};
+
+static const struct bcm6858_mp_port bcm6858_mp_ports[] = {
+	{ 1, 1, 1, 161, 289, 2 },
+	{ 2, 2, 2, 162, 291, 3 },
+	{ 3, 3, 3, 163, 293, 4 },
+};
+
+static const u8 bcm6858_mp_mac_base[6] = { 0x20, 0x78, 0x52, 0xc9, 0x7d, 0x3c };
+
+static const struct bcm6858_mp_port *bcm6858_mp_port_get(unsigned int lport)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bcm6858_mp_ports); i++)
+		if (bcm6858_mp_ports[i].lport_idx == lport)
+			return &bcm6858_mp_ports[i];
+	return NULL;
+}
+
+static unsigned int bcm6858_mp_txlport(void)
+{
+	return (tx_lport >= 1 && tx_lport <= 3) ? (unsigned int)tx_lport : 1u;
+}
+
+static void bcm6858_mp_mac(u8 *out, unsigned int lport)
+{
+	memcpy(out, bcm6858_mp_mac_base, 6);
+	out[5] = (u8)(out[5] + (lport - 1u));
+}
+
 /* ------------------------------------------------------------------------- */
 /* Async PHY link watcher (mirrors M8 p153 watcher, read-only)               */
 /* ------------------------------------------------------------------------- */
@@ -664,8 +727,7 @@ static void bcm6858_link_work_fn(struct work_struct *work)
 						 struct bcm6858_xrdp,
 						 link_work);
 	struct device *dev = priv->dev;
-	int bmsr, bmsr2, bmcr, stat1000, link;
-	unsigned int elapsed;
+	unsigned int elapsed, i;
 	char b1[8], b2[8], b3[8];
 
 	if (priv->stopping)
@@ -674,32 +736,43 @@ static void bcm6858_link_work_fn(struct work_struct *work)
 	priv->link_polls++;
 	elapsed = (priv->link_polls - 1) * BCM6858_PHY_POLL_MS;
 
-	/* BMSR link status latches low: read twice to get the current state. */
-	bmsr = mdiobus_read(priv->mii_bus, BCM6858_PHY_ID, MII_BMSR);
-	bmsr2 = mdiobus_read(priv->mii_bus, BCM6858_PHY_ID, MII_BMSR);
-	bmcr = mdiobus_read(priv->mii_bus, BCM6858_PHY_ID, MII_BMCR);
-	stat1000 = mdiobus_read(priv->mii_bus, BCM6858_PHY_ID, MII_STAT1000);
-	if (bmsr2 >= 0)
-		bmsr = bmsr2;
+	/* m9w27: poll every LAN PHY enabled in lan_ports (addr 2/3/4). */
+	for (i = 0; i < ARRAY_SIZE(bcm6858_mp_ports); i++) {
+		const struct bcm6858_mp_port *mp = &bcm6858_mp_ports[i];
+		int bmsr, bmsr2, bmcr, stat1000, link;
+		int *last;
 
-	link = (bmsr >= 0) && (bmsr & BMSR_LSTATUS);
+		if (!(lan_ports & BIT(mp->lport_idx)))
+			continue;
+		last = &priv->last_link[mp->lport_idx];
+		/* BMSR link status latches low: read twice. */
+		bmsr = mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMSR);
+		bmsr2 = mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMSR);
+		bmcr = mdiobus_read(priv->mii_bus, mp->phy_addr, MII_BMCR);
+		stat1000 = mdiobus_read(priv->mii_bus, mp->phy_addr,
+					MII_STAT1000);
+		if (bmsr2 >= 0)
+			bmsr = bmsr2;
 
-	if (priv->link_polls == 1 || link != priv->last_link ||
-	    priv->link_polls == BCM6858_PHY_POLL_COUNT) {
-		dev_info(dev,
-			 "PHY2 poll #%u t=%ums: bmsr=%s bmcr=%s stat1000=%s link=%d%s%s speed=%s\n",
-			 priv->link_polls, elapsed,
-			 bcm6858_reg_str(b1, sizeof(b1), bmsr),
-			 bcm6858_reg_str(b2, sizeof(b2), bmcr),
-			 bcm6858_reg_str(b3, sizeof(b3), stat1000),
-			 link,
-			 (bmsr >= 0 && (bmsr & BMSR_ANEGCOMPLETE)) ?
-				" aneg-done" : "",
-			 (priv->link_polls != 1 && link != priv->last_link) ?
-				" *change*" : "",
-			 link ? bcm6858_speed_str(bmcr, stat1000) : "-");
+		link = (bmsr >= 0) && (bmsr & BMSR_LSTATUS);
+
+		if (priv->link_polls == 1 || link != *last ||
+		    priv->link_polls == BCM6858_PHY_POLL_COUNT) {
+			dev_info(dev,
+				 "PHY%d poll #%u t=%ums: bmsr=%s bmcr=%s stat1000=%s link=%d%s%s speed=%s\n",
+				 mp->phy_addr, priv->link_polls, elapsed,
+				 bcm6858_reg_str(b1, sizeof(b1), bmsr),
+				 bcm6858_reg_str(b2, sizeof(b2), bmcr),
+				 bcm6858_reg_str(b3, sizeof(b3), stat1000),
+				 link,
+				 (bmsr >= 0 && (bmsr & BMSR_ANEGCOMPLETE)) ?
+					" aneg-done" : "",
+				 (priv->link_polls != 1 && link != *last) ?
+					" *change*" : "",
+				 link ? bcm6858_speed_str(bmcr, stat1000) : "-");
+		}
+		*last = link;
 	}
-	priv->last_link = link;
 
 	if (priv->link_polls < BCM6858_PHY_POLL_COUNT && !priv->stopping)
 		schedule_delayed_work(&priv->link_work,
@@ -1873,8 +1946,6 @@ static const struct bcm6858_ds_layout bcm6858_ds_new = {
 	0x2480, 0x23c0, 0x24c0, 0x2400,
 };
 
-static const u8 bcm6858_stage3_mac[6] = { 0x20, 0x78, 0x52, 0xc9, 0x7d, 0x3c };
-
 static void __iomem *bcm6858_bbh_tx_inst(struct bcm6858_xrdp *priv,
 					 unsigned int inst)
 {
@@ -1965,39 +2036,64 @@ static void bcm6858_stage3_qgphy(struct bcm6858_xrdp *priv)
 		 (st >> 9) & 0xfu);
 }
 
-static void bcm6858_stage3_lport(struct bcm6858_xrdp *priv, const u8 *mac)
+static void bcm6858_stage3_port(struct bcm6858_xrdp *priv,
+				const struct bcm6858_mp_port *mp, const u8 *mac)
 {
 	struct device *dev = priv->dev;
 	void __iomem *ctrl = priv->lport + LPORT_CTRL_OFFSET;
 	void __iomem *mab = priv->lport + LPORT_MAB_OFFSET;
-	const u32 port = BCM6858_STAGE3_LAN_PORT;
+	const u32 port = mp->port;
 	u64 sa = bcm6858_mac_sa_val(mac);
 	u32 lp, m0, wrr, v;
 	u64 r;
 
 	lp = readl(ctrl + 0x00);
-	dev_info(dev, "Stage3 LPORT_CNTRL before=0x%08x (GPORT_SEL_1=%u P0_MODE=%u)\n",
-		 lp, (lp >> 1) & 1u, (lp >> 8) & 1u);
-	v = lp & ~(BIT(1) | BIT(8));
-	if (v != lp) {
-		writel(v, ctrl + 0x00);
-		wmb();
+	if (port == BCM6858_STAGE3_LAN_PORT) {
+		dev_info(dev,
+			 "Stage3 LPORT_CNTRL before=0x%08x (GPORT_SEL_1=%u P0_MODE=%u)\n",
+			 lp, (lp >> 1) & 1u, (lp >> 8) & 1u);
+		v = lp & ~(BIT(1) | BIT(8));
+		if (v != lp) {
+			writel(v, ctrl + 0x00);
+			wmb();
+		}
+		dev_info(dev, "Stage3 LPORT_CNTRL after=0x%08x\n",
+			 readl(ctrl + 0x00));
+	} else {
+		/* m9w27: LAN2/3 must not touch LPORT_CNTRL (bit1/bit8 = LAN1) */
+		dev_info(dev,
+			 "Stage3 m9w27 port%u: LPORT_CNTRL=0x%08x (untouched)\n",
+			 port, lp);
 	}
-	dev_info(dev, "Stage3 LPORT_CNTRL after=0x%08x\n", readl(ctrl + 0x00));
 
-	bcm6858_stage3_qgphy(priv);
+	if (port == BCM6858_STAGE3_LAN_PORT) {
+		bcm6858_stage3_qgphy(priv);
+	} else {
+		u32 qc = readl(ctrl + 0x44);
+		u32 st = readl(ctrl + 0x48);
+		u32 tc = readl(ctrl + 0x40);
 
-	/* LPORT_MAB group0: release port1 GMII tx/rx reset, p5_weight=1 TDM */
+		/* m9w27: QEGPHY is shared by the 4 ports -> never written here */
+		dev_info(dev,
+			 "Stage3 m9w27 port%u: QEGPHY untouched (TEST_CNTRL=0x%08x CNTRL=0x%08x STATUS=0x%08x PLL_LOCK=%u)\n",
+			 port, tc, qc, st, (st >> 8) & 1u);
+	}
+
+	/* LPORT_MAB group0: release this port's GMII tx/rx reset.
+	 * m9w27: the WRR p5_weight=1 TDM formula stays LAN1-only; LAN2/3
+	 * keep the CFE MAB_TX_WRR=0x11131 untouched. */
 	m0 = readl(mab + 0x00);
 	wrr = readl(mab + 0x04);
-	dev_info(dev, "Stage3 MAB0 before: CNTRL=0x%08x WRR=0x%08x\n", m0, wrr);
+	dev_info(dev, "Stage3 MAB0 port%u before: CNTRL=0x%08x WRR=0x%08x\n",
+		 port, m0, wrr);
 	m0 &= ~((1u << port) | (1u << (8u + port)));
-	wrr |= BIT(16) | (1u << (4u + port));
+	if (port == BCM6858_STAGE3_LAN_PORT)
+		wrr |= BIT(16) | (1u << (4u + port));
 	writel(wrr, mab + 0x04);
 	writel(m0, mab + 0x00);
 	wmb();
-	dev_info(dev, "Stage3 MAB0 after: CNTRL=0x%08x WRR=0x%08x\n",
-		 readl(mab + 0x00), readl(mab + 0x04));
+	dev_info(dev, "Stage3 MAB0 port%u after: CNTRL=0x%08x WRR=0x%08x\n",
+		 port, readl(mab + 0x00), readl(mab + 0x04));
 
 	dev_info(dev,
 		 "Stage3 XLMAC%u before: CTRL=0x%llx MODE=0x%llx TX_CTRL=0x%llx RX_CTRL=0x%llx RX_MAX=0x%llx SA=0x%llx/0x%llx EEE=0x%llx\n",
@@ -2064,6 +2160,56 @@ static void bcm6858_stage3_lport(struct bcm6858_xrdp *priv, const u8 *mac)
 		 bcm6858_xlmac_rd64(priv, port, XLMAC_REG_TX_MAC_SA),
 		 bcm6858_xlmac_rd64(priv, port, XLMAC_REG_RX_MAC_SA),
 		 bcm6858_xlmac_rd64(priv, port, XLMAC_REG_EEE_CTRL));
+}
+
+/* m9w27: run stage3 port init for each port enabled in lan_ports. */
+static void bcm6858_stage3_lports(struct bcm6858_xrdp *priv)
+{
+	unsigned int i;
+	u8 mac[6];
+
+	dev_info(priv->dev,
+		 "m9w27: lan_ports=0x%x tx_lport=%u (enabled: %s%s%s)\n",
+		 lan_ports, bcm6858_mp_txlport(),
+		 (lan_ports & BIT(1)) ? "LAN1 " : "",
+		 (lan_ports & BIT(2)) ? "LAN2 " : "",
+		 (lan_ports & BIT(3)) ? "LAN3" : "");
+	for (i = 0; i < ARRAY_SIZE(bcm6858_mp_ports); i++) {
+		const struct bcm6858_mp_port *mp = &bcm6858_mp_ports[i];
+
+		if (!(lan_ports & BIT(mp->lport_idx)))
+			continue;
+		bcm6858_mp_mac(mac, mp->lport_idx);
+		bcm6858_stage3_port(priv, mp, mac);
+	}
+}
+
+/* m9w27: read-only confirmation of the LAN2/3 CFE state (no writes). */
+static void bcm6858_stage3_tbl_check(struct bcm6858_xrdp *priv)
+{
+	struct device *dev = priv->dev;
+	void __iomem *qm = priv->xrdp + XRDP_OFF_QM;
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	void __iomem *m0 = bcm6858_rnr_mem_base(priv, 0, 0);
+	u32 g0 = BCM6858_QM_GRP_OFF(0);
+	unsigned int q;
+
+	dev_info(dev,
+		 "m9w27 TBL check: QM g0 RNRC=0x%08x QCFG=0x%08x PD=0x%08x UPD=0x%08x\n",
+		 readl(qm + g0 + 0x0), readl(qm + g0 + 0x4),
+		 readl(qm + g0 + 0x8), readl(qm + g0 + 0xc));
+	for (q = 161; q <= 163; q++) {
+		u32 p = readl(qm + 0x6000u + q * 4u);
+		u32 w0 = readl(m0 + 0x1800u + q * 8u);
+
+		dev_info(dev,
+			 "m9w27 TBL q%u: DQM CFGB=0x%08x HEAD=%u TAIL=%u PDFIFO_PTR=0x%08x (WR=%u RD=%u) schedq w0=0x%08x (en=%u bbhq=%u)\n",
+			 q, readl(dqm + 0x1fbcu + q * 32u),
+			 readl(dqm + 0xfb4u + q * 8u),
+			 readl(dqm + 0xfb8u + q * 8u),
+			 p, p & 0xfu, (p >> 8) & 0xfu, w0,
+			 ((w0 & 0xffu) >> 4) & 1u, (w0 >> 8) & 0x3u);
+	}
 }
 
 static const struct bcm6858_ds_layout *bcm6858_stage3_detect(struct bcm6858_xrdp *priv)
@@ -3099,7 +3245,7 @@ static void bcm6858_m9w10_stats(struct bcm6858_xrdp *priv, const char *tag)
 	u32 nw = q >> 5;
 
 	dev_info(priv->dev,
-		 "M9W10 STAT[%s] push=%u pop=%u q%u PDFPTR=%08x TV=%u/%u DQMS=%08x hd=%u tl=%u NOTEMPTY=%08x POPRDY=%08x UPD0=%08x c0[WK=%08x PC=%08x] wedge=%lu stall=%u frozen=%d ka_sent=%lu\n",
+		 "M9W10 STAT[%s] push=%u pop=%u q%u PDFPTR=%08x TV=%u/%u DQMS=%08x hd=%u tl=%u NOTEMPTY=%08x POPRDY=%08x UPD0=%08x c0[WK=%08x PC=%08x] wedge=%lu stall=%u frozen=%d ka_sent=%lu rxvp=%lu/%lu\n",
 		 tag, readl(dqm + 0x1c), readl(dqm + 0x20), q,
 		 readl(qm + 0x6000 + q * 4),
 		 readl(qm + 0x2000 + q * 8), readl(qm + 0x2000 + q * 8 + 4),
@@ -3109,7 +3255,7 @@ static void bcm6858_m9w10_stats(struct bcm6858_xrdp *priv, const char *tag)
 		 readl(qm + 0x6500),
 		 readl(r0 + RNR_REG_CPU_WAKEUP), readl(r0 + RNR_REG_PC_STS),
 		 priv->kaw_wedges, priv->kaw_stall, priv->kaw_frozen ? 1 : 0,
-		 priv->ka_sent);
+		 priv->ka_sent, priv->rxvp_ok, priv->rxvp_unknown);
 }
 
 static void bcm6858_m9w10_qm_health(struct bcm6858_xrdp *priv, const char *tag)
@@ -3616,6 +3762,321 @@ static bool bcm6858_c0_top1b(struct bcm6858_xrdp *priv, const char *tag)
 	return ok;
 }
 
+/* ------------------------------------------------------------------------- */
+/* m9w26: read-only multiport A-group dump (docs/plans/m9-multiport-recon.md  */
+/* §3 A组).  Reads only: LPORT/QEGPHY/MAB/XLMAC registers, MDIO C22 reads     */
+/* (arms LPORT_MDIO_CMD exactly like the existing probe mdio_scan; no PHY    */
+/* reg is written), core1 RX flow table bytes, BBH_RX0..3 / BBH_TX1..3        */
+/* registers and QM/DQM/DS_TM state.  No configuration register is written.  */
+/* ------------------------------------------------------------------------- */
+#define BCM6858_BBH_RX_BASE_OFF		0xd02000u	/* 0x82d02000 - 0x82000000 */
+#define BCM6858_BBH_RX_STRIDE		0x4000u
+
+static void bcm6858_m9w26_mpa_dump(struct bcm6858_xrdp *priv, const char *tag)
+{
+	struct device *dev = priv->dev;
+	void __iomem *lc = priv->lport + LPORT_CTRL_OFFSET;
+	void __iomem *mab = priv->lport + LPORT_MAB_OFFSET;
+	void __iomem *m1 = bcm6858_rnr_mem_base(priv, 0, 1);
+	void __iomem *m0 = bcm6858_rnr_mem_base(priv, 0, 0);
+	void __iomem *qm = priv->xrdp + XRDP_OFF_QM;
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	static const u32 flows[] = { 287, 289, 291, 293, 295 };
+	static const int mdio_addrs[] = { 1, 2, 3, 4 };
+	u32 v, w;
+	int i, port;
+
+	/* ---- A1: LPORT control / reset-related registers (read-only) ---- */
+	v = readl(lc + 0x00);
+	dev_info(dev,
+		 "M9MP[%s] A1: LPORT_CNTRL=0x%08x (P4_MODE=%u GPORT_SEL_4=%u GPORT_SEL_0..3=0x%x; GPORT_SEL_1=%u GPORT_SEL_2=%u GPORT_SEL_3=%u)\n",
+		 tag, v, (v >> 9) & 1u, (v >> 4) & 1u, v & 0xfu,
+		 (v >> 1) & 1u, (v >> 2) & 1u, (v >> 3) & 1u);
+	dev_info(dev,
+		 "M9MP[%s] A1: LPORT_REVISION=0x%08x QEGPHY_REVISION=0x%08x MAB_CNTRL=0x%08x (GMII_RX_RST=0x%x GMII_TX_RST=0x%x) MAB_TX_WRR=0x%08x MAB_STATUS=0x%08x\n",
+		 tag, readl(lc + 0x04), readl(lc + 0x08),
+		 readl(mab + 0x00), readl(mab + 0x00) & 0xfu,
+		 (readl(mab + 0x00) >> 8) & 0xfu, readl(mab + 0x04),
+		 readl(mab + 0x10));
+
+	/* ---- A2: QEGPHY power / PLL ------------------------------------- */
+	v = readl(lc + 0x44);
+	w = readl(lc + 0x48);
+	dev_info(dev,
+		 "M9MP[%s] A2: QEGPHY_TEST_CNTRL=0x%08x QEGPHY_CNTRL=0x%08x [PHY_PHYAD=%u EXT_PWR_DOWN=0x%x PHY_RESET=%u CK25_EN=%u IDDQ_GLOBAL=%u FORCE_DLL_EN=%u IDDQ_BIAS=%u]\n",
+		 tag, readl(lc + 0x40), v, (v >> 12) & 0x1fu, (v >> 1) & 0xfu,
+		 (v >> 8) & 1u, (v >> 7) & 1u, (v >> 6) & 1u, (v >> 5) & 1u,
+		 v & 1u);
+	dev_info(dev,
+		 "M9MP[%s] A2: QEGPHY_STATUS=0x%08x [PLL_LOCK=%u RCLK_LOCK=0x%x] port_power: port0=%s port1=%s port2=%s port3=%s\n",
+		 tag, w, (w >> 8) & 1u, (w >> 9) & 0xfu,
+		 (v & BIT(1)) ? "OFF" : "ON", (v & BIT(2)) ? "OFF" : "ON",
+		 (v & BIT(3)) ? "OFF" : "ON", (v & BIT(4)) ? "OFF" : "ON");
+
+	/* ---- A3: MDIO addr 1..4 ID/BMCR/BMSR(x2)/ANAR/ANLPAR/1000BASE-T --- */
+	for (i = 0; i < ARRAY_SIZE(mdio_addrs); i++) {
+		int a = mdio_addrs[i];
+		u16 id1 = 0, id2 = 0, bmcr = 0, bmsr = 0, bmsr2 = 0;
+		u16 anar = 0, anlpar = 0, st1000 = 0;
+		int e[8];
+
+		mutex_lock(&priv->mdio_lock);
+		e[0] = bcm6858_mdio_c22_read_locked(priv, a, 2, &id1);
+		e[1] = bcm6858_mdio_c22_read_locked(priv, a, 3, &id2);
+		e[2] = bcm6858_mdio_c22_read_locked(priv, a, 0, &bmcr);
+		e[3] = bcm6858_mdio_c22_read_locked(priv, a, 1, &bmsr);
+		e[4] = bcm6858_mdio_c22_read_locked(priv, a, 1, &bmsr2);
+		e[5] = bcm6858_mdio_c22_read_locked(priv, a, 4, &anar);
+		e[6] = bcm6858_mdio_c22_read_locked(priv, a, 5, &anlpar);
+		e[7] = bcm6858_mdio_c22_read_locked(priv, a, 9, &st1000);
+		mutex_unlock(&priv->mdio_lock);
+		if (e[0] || e[1]) {
+			dev_warn(dev,
+				 "M9MP[%s] A3: mdio addr%d id err=%d/%d (bmcr err=%d bmsr err=%d/%d)\n",
+				 tag, a, e[0], e[1], e[2], e[3], e[4]);
+			continue;
+		}
+		dev_info(dev,
+			 "M9MP[%s] A3: mdio addr%d id=0x%04x%04x bmcr=0x%04x bmsr=0x%04x bmsr2=0x%04x anar=0x%04x anlpar=0x%04x stat1000=0x%04x (LSTATUS=%u ANEG=%u LPA1000=%u; errs=%d,%d,%d,%d,%d,%d)\n",
+			 tag, a, id1, id2, bmcr, bmsr, bmsr2, anar, anlpar,
+			 st1000, (bmsr2 >> 2) & 1u, (bmsr2 >> 5) & 1u,
+			 (st1000 >> 11) & 1u, e[2], e[3], e[4], e[5], e[6], e[7]);
+	}
+
+	/* ---- A4: XLMAC port1/2/3 (before any port2/3 config) ---- */
+	for (port = 1; port <= 3; port++) {
+		void __iomem *x = bcm6858_xlmac_base(priv, port);
+		u64 sa_tx = bcm6858_xlmac_rd64(priv, port, XLMAC_REG_TX_MAC_SA);
+		u64 sa_rx = bcm6858_xlmac_rd64(priv, port, XLMAC_REG_RX_MAC_SA);
+
+		dev_info(dev,
+			 "M9MP[%s] A4: xlmac port%u @lport+0x%03x CTRL=0x%08x MODE=0x%08x TX_CTRL=0x%08x RX_CTRL=0x%08x RX_MAX=0x%08x PAUSE=0x%08x EEE=0x%08x TX_SA=%012llx RX_SA=%012llx\n",
+			 tag, port, (port & 3u) * 0x400u,
+			 readl(x + XLMAC_REG_CTRL), readl(x + XLMAC_REG_MODE),
+			 readl(x + XLMAC_REG_TX_CTRL),
+			 readl(x + XLMAC_REG_RX_CTRL),
+			 readl(x + XLMAC_REG_RX_MAX_SIZE),
+			 readl(x + XLMAC_REG_PAUSE_CTRL),
+			 readl(x + XLMAC_REG_EEE_CTRL),
+			 (unsigned long long)sa_tx, (unsigned long long)sa_rx);
+	}
+	{
+		void __iomem *conf = priv->lport + LPORT_XLMAC_CONF_OFFSET;
+
+		dev_info(dev,
+			 "M9MP[%s] A4: XLMAC_CONF(id0 @lport+0x5000) 0x00..0x20: %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+			 tag, readl(conf + 0x00), readl(conf + 0x04),
+			 readl(conf + 0x08), readl(conf + 0x0c),
+			 readl(conf + 0x10), readl(conf + 0x14),
+			 readl(conf + 0x18), readl(conf + 0x1c),
+			 readl(conf + 0x20));
+	}
+
+	/* ---- A5: core1 RX flow table (flow n at m1 + 2*n) ---- */
+	for (i = 0; i < ARRAY_SIZE(flows); i++) {
+		u32 off = flows[i] * 2u;
+		u8 b0 = readb(m1 + off), b1 = readb(m1 + off + 1);
+		u16 be16 = ((u16)b0 << 8) | b1;
+
+		dev_info(dev,
+			 "M9MP[%s] A5: flow%u off=m1+0x%03x raw=%02x %02x be16=0x%04x vport=%u counter_lo=0x%02x\n",
+			 tag, flows[i], off, b0, b1, be16, (be16 >> 11) & 0x1fu,
+			 be16 & 0xffu);
+	}
+
+	/* ---- A6: BBH_RX0..3 + BBH_TX1..3 read-only registers ---- */
+	for (i = 0; i < 4; i++) {
+		void __iomem *rx = priv->xrdp + BCM6858_BBH_RX_BASE_OFF +
+				   (size_t)i * BCM6858_BBH_RX_STRIDE;
+
+		dev_info(dev,
+			 "M9MP[%s] A6: BBH_RX%u BBCFG=0x%08x DISPVIQ=0x%08x ENABLE=0x%08x SBPMCFG=0x%08x MACMODE=0x%08x RXRSTRST=0x%08x RXDBGSEL=0x%08x NONETH=0x%08x PERFLOWTH=0x%08x\n",
+			 tag, i, readl(rx + 0x00), readl(rx + 0x04),
+			 readl(rx + 0x3c), readl(rx + 0x64), readl(rx + 0x60),
+			 readl(rx + 0x68), readl(rx + 0x6c), readl(rx + 0x74),
+			 readl(rx + 0x48));
+	}
+	for (i = 1; i <= 3; i++) {
+		void __iomem *tx = bcm6858_bbh_tx_inst(priv, i);
+
+		if (!tx)
+			continue;
+		dev_info(dev,
+			 "M9MP[%s] A6: BBH_TX%u BBCFG=0x%08x DDRCFG=0x%08x SBPMCFG=0x%08x PDBASE=0x%08x PDSIZE=0x%08x\n",
+			 tag, i, readl(tx + 0x00), readl(tx + 0x0c),
+			 readl(tx + 0x28), readl(tx + 0x400),
+			 readl(tx + 0x450));
+	}
+
+	/* ---- A7: q161/162/163 (QM per-queue + DQM + DS_TM tables) ---- */
+	dev_info(dev,
+		 "M9MP[%s] A7: QM g0 RNRC=0x%08x QCFG=0x%08x PDFIFO_CFG=0x%08x UPDFIFO_CFG=0x%08x\n",
+		 tag, readl(qm + 0x300), readl(qm + 0x304),
+		 readl(qm + 0x308), readl(qm + 0x30c));
+	{
+		u32 wd = 161u / 32u;
+
+		dev_info(dev,
+			 "M9MP[%s] A7: QM words[%u] (q160..191) FULL=0x%08x NOTEMPTY=0x%08x POPRDY=0x%08x (q161..163 mask=0x6)\n",
+			 tag, wd, readl(qm + 0x40u + wd * 4u),
+			 readl(qm + 0x70u + wd * 4u),
+			 readl(qm + 0xa0u + wd * 4u));
+	}
+	for (i = 161; i <= 163; i++) {
+		u32 q = (u32)i;
+		u32 p = readl(qm + 0x6000u + q * 4u);
+
+		dev_info(dev,
+			 "M9MP[%s] A7: q%u QCTX=0x%08x PDFIFO_PTR=0x%08x (WR=%u RD=%u) TV=0x%08x DV=0x%08x DQM: STATUS=0x%08x HEAD=0x%08x TAIL=0x%08x SZ=0x%08x CFGA=0x%08x CFGB=0x%08x\n",
+			 tag, q, readl(qm + 0x800u + q * 4u), p,
+			 p & 0xfu, (p >> 8) & 0xfu,
+			 readl(qm + 0x2000u + q * 8u),
+			 readl(qm + 0x3000u + q * 8u),
+			 readl(dqm + 0x7b4u + q * 4u),
+			 readl(dqm + 0xfb4u + q * 8u),
+			 readl(dqm + 0xfb8u + q * 8u),
+			 readl(dqm + 0x1fb4u + q * 32u),
+			 readl(dqm + 0x1fb8u + q * 32u),
+			 readl(dqm + 0x1fbcu + q * 32u));
+	}
+	for (i = 0; i < 8; i++) {
+		u32 o = 0x1800u + (u32)i * 8u;
+		u32 w0 = readl(m0 + o);
+		u32 w1 = readl(m0 + o + 4u);
+		u32 b0 = w0 & 0xffu, b1 = (w0 >> 8) & 0xffu;
+		u32 b2 = (w0 >> 16) & 0xffu, b3 = (w0 >> 24) & 0xffu;
+
+		dev_info(dev,
+			 "M9MP[%s] A7: dstm schedq[%d] w0=0x%08x w1=0x%08x en=%u prefetch=%u block_type=%u rl_en=%u bbhq=%u sched_idx=%u qbm=0x%02x rl_idx=%u quantum=%u deficit=0x%04x\n",
+			 tag, i, w0, w1, (b0 >> 4) & 1u, (b0 >> 5) & 1u,
+			 (b0 >> 6) & 1u, (b0 >> 7) & 1u, b1 & 0x3fu, b2, b3,
+			 w1 & 0xffu, (w1 >> 8) & 0xffu, (w1 >> 16) & 0xffffu);
+	}
+	for (i = 0; i < 4; i++) {
+		u32 o = 0x1e00u + (u32)i * 16u;
+
+		dev_info(dev,
+			 "M9MP[%s] A7: dstm basicsched[%d] w0..3=0x%08x 0x%08x 0x%08x 0x%08x\n",
+			 tag, i, readl(m0 + o), readl(m0 + o + 4u),
+			 readl(m0 + o + 8u), readl(m0 + o + 12u));
+	}
+	dev_info(dev,
+		 "M9MP[%s] A7: dstm bbh_tx_queue_id[0..1]=0x%08x 0x%08x first_queue_mapping(0x2a95)=0x%02x flush_cfg(0x2a26)=0x%02x 0x2a27=0x%02x action_ptr(0x2a00..)=0x%08x 0x%08x\n",
+		 tag, readl(m0 + 0x2a28u), readl(m0 + 0x2a2cu),
+		 readb(m0 + 0x2a95u), readb(m0 + 0x2a26u), readb(m0 + 0x2a27u),
+		 readl(m0 + 0x2a00u), readl(m0 + 0x2a04u));
+	dev_info(dev,
+		 "M9MP[%s] A7: dstm update_fifo_table(0x2a40..0x2a5c)=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+		 tag, readl(m0 + 0x2a40u), readl(m0 + 0x2a44u),
+		 readl(m0 + 0x2a48u), readl(m0 + 0x2a4cu),
+		 readl(m0 + 0x2a50u), readl(m0 + 0x2a54u),
+		 readl(m0 + 0x2a58u), readl(m0 + 0x2a5cu));
+}
+
+
+static int bcm6858_hw_tx_port(struct bcm6858_xrdp *priv, const u8 *frame,
+			      u32 len, const char *tag, bool verbose,
+			      unsigned int lport);
+
+/* m9w27: read (clear-on-read) the BBH_TX debug counters 0x700..0x73c. */
+static void bcm6858_m9w27_btx_counters_read(void __iomem *tx, u32 *out)
+{
+	static const u32 offs[13] = {
+		0x700, 0x704, 0x708, 0x710, 0x714, 0x718, 0x71c,
+		0x724, 0x728, 0x730, 0x734, 0x738, 0x73c,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(offs); i++)
+		out[i] = readl(tx + offs[i]);
+}
+
+/*
+ * m9w27: internal TX test entry (debugfs "mp_tx <lport 2|3> <count>").
+ * Sends <count> 60-byte test frames through hw_tx on the given logical port
+ * and prints BBH_TX<inst> debug counters, DQM global push/pop and the
+ * q161/q162/q163 DQM HEAD/TAIL and PDFIFO_PTR before and after.
+ */
+static int bcm6858_m9w27_mp_tx(struct bcm6858_xrdp *priv, unsigned int lport,
+			       unsigned int count)
+{
+	struct device *dev = priv->dev;
+	const struct bcm6858_mp_port *mp = bcm6858_mp_port_get(lport);
+	void __iomem *tx, *qm = priv->xrdp + XRDP_OFF_QM;
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	u32 db[13], da[13], pb, pa, pob, poa;
+	u32 qb[3], qa[3], hb[3], ha[3], tb[3], ta[3];
+	u8 frame[60], mac[6];
+	unsigned int i, ok = 0;
+	int rc = 0, last_rc = 0;
+
+	if (!mp || count == 0 || count > 64)
+		return -EINVAL;
+	if (!(lan_ports & BIT(mp->lport_idx))) {
+		dev_warn(dev, "m9w27 mp_tx: lport %u not enabled (lan_ports=0x%x)\n",
+			 lport, lan_ports);
+		return -EINVAL;
+	}
+	tx = bcm6858_bbh_tx_inst(priv, mp->bbh_tx_inst);
+	if (!tx)
+		return -ENODEV;
+
+	for (i = 0; i < 3; i++) {
+		u32 q = 161u + i;
+
+		qb[i] = readl(qm + 0x6000u + q * 4u);
+		hb[i] = readl(dqm + 0xfb4u + q * 8u);
+		tb[i] = readl(dqm + 0xfb8u + q * 8u);
+	}
+	pb = readl(dqm + 0x1cu);
+	pob = readl(dqm + 0x20u);
+	dev_info(dev,
+		 "m9w27 mp_tx start: lport=%u tx_inst=%u first_q=%u count=%u DQM push=%u pop=%u q161/162/163 HEAD=%u/%u/%u TAIL=%u/%u/%u PDFPTR=%08x/%08x/%08x\n",
+		 lport, mp->bbh_tx_inst, mp->first_q, count, pb, pob,
+		 hb[0], hb[1], hb[2], tb[0], tb[1], tb[2],
+		 qb[0], qb[1], qb[2]);
+	bcm6858_m9w27_btx_counters_read(tx, db);
+
+	memset(frame, 0xff, 6);
+	bcm6858_mp_mac(mac, mp->lport_idx);
+	memcpy(frame + 6, mac, 6);
+	frame[12] = 0x88;
+	frame[13] = 0xb5;
+	memcpy(frame + 14, "M9MPTX", 6);
+	frame[20] = (u8)mp->lport_idx;
+	for (i = 0; i < count; i++) {
+		frame[21] = (u8)i;
+		last_rc = bcm6858_hw_tx_port(priv, frame, sizeof(frame),
+					     "mptx", true, lport);
+		if (!last_rc)
+			ok++;
+		else
+			rc = last_rc;
+	}
+	bcm6858_m9w27_btx_counters_read(tx, da);
+	for (i = 0; i < 3; i++) {
+		u32 q = 161u + i;
+
+		qa[i] = readl(qm + 0x6000u + q * 4u);
+		ha[i] = readl(dqm + 0xfb4u + q * 8u);
+		ta[i] = readl(dqm + 0xfb8u + q * 8u);
+	}
+	pa = readl(dqm + 0x1cu);
+	poa = readl(dqm + 0x20u);
+	dev_info(dev,
+		 "m9w27 mp_tx done: lport=%u sent=%u/%u consumed_ok=%u last_rc=%d DQM push=%u(+%u) pop=%u(+%u) q161/162/163 HEAD=%u/%u/%u TAIL=%u/%u/%u PDFPTR=%08x/%08x/%08x\n",
+		 lport, ok, count, ok, last_rc, pa, pa - pb, poa, poa - pob,
+		 ha[0], ha[1], ha[2], ta[0], ta[1], ta[2],
+		 qa[0], qa[1], qa[2]);
+	dev_info(dev,
+		 "m9w27 mp_tx BBH_TX%u delta: SRAMPD=%u DDRPD=%u PDDROP=%u STSCNT=%u STSDROP=%u MSGCNT=%u MSGDROP=%u FLUSHPKTS=%u LENERR=%u SRAMPKT=%u DDRPKT=%u SRAMBYTE=%u DDRBYTE=%u\n",
+		 mp->bbh_tx_inst, da[0] - db[0], da[1] - db[1], da[2] - db[2],
+		 da[3] - db[3], da[4] - db[4], da[5] - db[5], da[6] - db[6],
+		 da[7] - db[7], da[8] - db[8], da[9] - db[9], da[10] - db[10],
+		 da[11] - db[11], da[12] - db[12]);
+	return rc;
+}
+
 static ssize_t bcm6858_rx_state_write(struct file *file, const char __user *ubuf,
 				      size_t len, loff_t *ppos)
 {
@@ -3631,6 +4092,16 @@ static ssize_t bcm6858_rx_state_write(struct file *file, const char __user *ubuf
 	if (copy_from_user(buf, ubuf, len))
 		return -EFAULT;
 	buf[len] = '\0';
+	if (!strncmp(buf, "mp_tx", 5)) {
+		unsigned int p = 0, cnt = 0;
+
+		if (sscanf(buf + 5, "%u %u", &p, &cnt) != 2)
+			return -EINVAL;
+		dev_info(priv->dev, "m9w27[cmd] mp_tx port=%u count=%u rc=%d\n",
+			 p, cnt, bcm6858_m9w27_mp_tx(priv, p, cnt));
+		wmb();
+		return len;
+	}
 	n = sscanf(buf, "%15s %x %x %x", cmd, &a, &b, &c);
 	if (n < 1)
 		return -EINVAL;
@@ -3764,6 +4235,8 @@ static ssize_t bcm6858_rx_state_write(struct file *file, const char __user *ubuf
 		bcm6858_m9w10_dstm(priv, "wdump");
 		bcm6858_m9z5_dump(priv, "wdump");
 		bcm6858_btx_dump(priv, "wdump");
+	} else if (!strcmp(cmd, "mpa")) {
+		bcm6858_m9w26_mpa_dump(priv, "cmd");
 	} else {
 		return -EINVAL;
 	}
@@ -3845,25 +4318,30 @@ static inline struct bcm6858_xrdp *bcm6858_net_priv(struct net_device *ndev)
  * (core2 MEM + 0x1380, old 8-slot descriptor ring, BBH_TX1 SRAM PD path).
  * Modeled line-for-line on bcm6858_stage3_send_arp() (m9v, verified 8/8).
  */
-static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
-			 const char *tag, bool verbose)
+static int bcm6858_hw_tx_port(struct bcm6858_xrdp *priv, const u8 *frame,
+			      u32 len, const char *tag, bool verbose,
+			      unsigned int lport)
 {
 	struct device *dev = priv->dev;
 	void __iomem *fpm = priv->xrdp + XRDP_OFF_FPM;
-	void __iomem *tx = bcm6858_bbh_tx_inst(priv, BCM6858_STAGE3_LAN_PORT);
+	const struct bcm6858_mp_port *mp = bcm6858_mp_port_get(lport);
+	void __iomem *tx;
 	void __iomem *mem2 = bcm6858_rnr_mem_base(priv, 0, 2);
 	void __iomem *ring = mem2 + 0x1380;
 	void __iomem *r2 = bcm6858_rnr_reg_base(priv, 0, 2);
 	u32 raw = 0, idx = 0, bn = 0, abs0, abs1, w0, w1, flen, dv, poll;
-	u32 p0 = 0, ser = 0;
+	u32 p0 = 0, ser = 0, first_q;
 	u64 paddr;
 	u8 *p;
 	unsigned int slot = 0, attempt, skips = 0;
 	int consumed = 0, woken = 0, rc = 0, fpm_tok = 0;
 
+	if (!mp)
+		return -EINVAL;
+	tx = bcm6858_bbh_tx_inst(priv, mp->bbh_tx_inst);
+	first_q = mp->first_q;
 	if (!tx || !frame || len < 14 || len > BCM6858_TX_FRAME_MAX)
 		return -EINVAL;
-
 	flen = len < 60 ? 60 : len;
 	spin_lock(&priv->tx_lock);
 	/* FPM pool4 fallback only when the per-slot DDR buffers are absent */
@@ -3927,7 +4405,7 @@ static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
 
 		abs0 = (u32)(paddr & 0x3ffffULL);
 		abs1 = (u32)((paddr >> 18) & 0x3fffffULL);
-		w0 = BIT(31) | ((BCM6858_STAGE3_FIRST_Q & 0x1ffu) << 22) |
+		w0 = BIT(31) | ((first_q & 0x1ffu) << 22) |
 		     (abs1 & 0x3fffffu);
 		w1 = ((abs0 & 0x3ffffu) << 14) | (flen & 0x3fffu);
 		/*
@@ -4004,6 +4482,13 @@ out_unlock:
 	return rc;
 }
 
+static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
+			 const char *tag, bool verbose)
+{
+	return bcm6858_hw_tx_port(priv, frame, len, tag, verbose,
+				  bcm6858_mp_txlport());
+}
+
 /*
  * m9y: consume pending descriptors from CFE ring0 (core1 MEM 0x3000) and
  * recycle their host buffers to the feed ring (core1 MEM 0x0ce0).
@@ -4044,7 +4529,7 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 
 	while (r0ri != r0wi && got < max) {
 		u8 b[16];
-		u32 lo, plen, off;
+		u32 lo, plen, off, vp, lan, dflow;
 		u64 ptr;
 		int j;
 
@@ -4065,6 +4550,11 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 		ptr = (u64)lo | ((u64)b[4] << 32);
 		plen = ((((u32)b[6] << 8) | b[7]) >> 2) & 0x3fff;
 		off = ((u32)(b[10] & 0x1f) << 2) | (b[11] >> 6);
+		/* m9w27: RX descriptor port fields for vp demux verification */
+		vp = ((u32)b[8] >> 1) & 0x1fu;
+		lan = (u32)b[8] >> 7;
+		dflow = ((((u32)b[8] << 24) | ((u32)b[9] << 16) |
+			  ((u32)b[10] << 8) | b[11]) >> 13) & 0xfffu;
 		if ((b[5] & 1) && plen >= 14 &&
 		    plen <= BCM6858_RX_BUF_LIMIT &&
 		    off + plen <= BCM6858_RX_BUF_LIMIT &&
@@ -4090,6 +4580,21 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 					memcpy_fromio(pkt, priv->rdd + pbase,
 						      plen);
 					ethtype = ((u16)pkt[12] << 8) | pkt[13];
+					if (vp >= 1u && vp <= 3u &&
+					    (lan_ports & BIT(vp)))
+						priv->rxvp_ok++;
+					else
+						priv->rxvp_unknown++;
+					if (priv->rxvp_logged < 16u) {
+						priv->rxvp_logged++;
+						dev_info(priv->dev,
+							 "m9w27 RXVP[%lu]: b8=%02x b9=%02x b10=%02x b11=%02x vp=%u lan=%u flow=%u plen=%u ridx=%u\n",
+							 priv->rxvp_logged,
+							 b[8], b[9], b[10],
+							 b[11], vp, lan,
+							 dflow, plen,
+							 (unsigned int)r0ri);
+					}
 					skb->protocol = eth_type_trans(skb, ndev);
 					if (unlikely(skb->pkt_type == PACKET_OTHERHOST)) {
 						dev_kfree_skb_any(skb);
@@ -4406,6 +4911,7 @@ static int bcm6858_netdev_init(struct bcm6858_xrdp *priv)
 	bcm6858_c0_snapshot(priv, "boot");
 	bcm6858_c0_prewarm(priv, "boot");
 	bcm6858_c0_aux(priv, "boot");
+	bcm6858_m9w26_mpa_dump(priv, "boot");
 	rc = register_netdev(ndev);
 	if (rc) {
 		dev_err(priv->dev, "m9y register_netdev failed: %d\n", rc);
@@ -4604,8 +5110,9 @@ static void bcm6858_stage3(struct bcm6858_xrdp *priv)
 			 "Stage3: keeping CFE DS tables and QM runner groups untouched (stage3_tbl=0)\n");
 	}
 
-	memcpy(priv->st3_mac, bcm6858_stage3_mac, 6);
-	bcm6858_stage3_lport(priv, priv->st3_mac);
+	bcm6858_mp_mac(priv->st3_mac, bcm6858_mp_txlport());
+	bcm6858_stage3_lports(priv);
+	bcm6858_stage3_tbl_check(priv);
 
 	bcm6858_stage3_ring_dump(priv, "pre-ARP");
 	bcm6858_s2_6b_cnt(dev, "Stage3 pre-ARP", qm, BCM6858_STAGE3_Q);
@@ -5373,7 +5880,8 @@ static int bcm6858_xrdp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	priv->dev = dev;
-	priv->last_link = -1;
+	priv->last_link[0] = priv->last_link[1] = -1;
+	priv->last_link[2] = priv->last_link[3] = -1;
 	mutex_init(&priv->mdio_lock);
 	platform_set_drvdata(pdev, priv);
 
