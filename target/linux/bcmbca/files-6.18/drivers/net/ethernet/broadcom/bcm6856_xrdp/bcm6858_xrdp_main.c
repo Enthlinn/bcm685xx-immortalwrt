@@ -4722,24 +4722,33 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 						skb->protocol =
 							eth_type_trans(skb,
 								       tdev);
-						if (unlikely(skb->pkt_type ==
-							     PACKET_OTHERHOST)) {
-							dev_kfree_skb_any(skb);
-						} else {
-							tdev->stats.rx_packets++;
-							tdev->stats.rx_bytes +=
-								plen;
-							if (priv->rx_log < 32u) {
-								priv->rx_log++;
-								dev_info(priv->dev,
-									 "m9y RX[%u]: ridx=%u plen=%u type=0x%04x dev=%s\n",
-									 priv->rx_log,
-									 r0ri, plen,
-									 ethtype,
-									 tdev->name);
-							}
-							netif_rx(skb);
+						/* m9w29: do not drop PACKET_OTHERHOST
+						 * here.  A unicast frame addressed
+						 * to the bridge MAC (lowest port
+						 * MAC) that arrives on another
+						 * port gets pkt_type OTHERHOST
+						 * from eth_type_trans(); the
+						 * bridge rx_handler reclassifies
+						 * it to PACKET_HOST when the
+						 * destination equals
+						 * br->dev->dev_addr.  Dropping it
+						 * in the driver broke every
+						 * unicast frame (ICMP replies,
+						 * ARP replies, ...) on any port
+						 * that does not own the bridge
+						 * MAC. */
+						tdev->stats.rx_packets++;
+						tdev->stats.rx_bytes += plen;
+						if (priv->rx_log < 32u) {
+							priv->rx_log++;
+							dev_info(priv->dev,
+								 "m9y RX[%u]: ridx=%u plen=%u type=0x%04x dev=%s\n",
+								 priv->rx_log,
+								 r0ri, plen,
+								 ethtype,
+								 tdev->name);
 						}
+						netif_rx(skb);
 					} else {
 						tdev->stats.rx_dropped++;
 					}
