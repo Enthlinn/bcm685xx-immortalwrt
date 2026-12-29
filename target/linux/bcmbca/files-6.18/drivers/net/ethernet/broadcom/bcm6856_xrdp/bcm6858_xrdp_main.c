@@ -2501,6 +2501,21 @@ static void bcm6858_stage3_arp_work(struct work_struct *work)
 #define BCM6858_CFE_RDD_PHYS		0x01000000ull
 #define BCM6858_CFE_RDD_SIZE		0x03000000ull
 
+/*
+ * m9w15: frame-size limits (large-frame support, up to 1500/1518 B).
+ *  - TX: CFE's old CPU_TX ring (rdd_cpu_tx_ring.c) sets
+ *    RDD_CPU_TX_MAX_BUF_SIZE = 2048 and rejects length >= 2048, and gives
+ *    every ring slot its own 2048 B DDR buffer.  Our per-slot buffers are
+ *    2048 B DDR allocations (tx_buf[]) and the descriptor's packet_length
+ *    field is 14 bits wide.  Nothing in the ring or in BBH_TX caps a frame
+ *    at 512 B: the old cap was a leftover from the FPM pool4 (256 B) era.
+ *  - RX: the CFE-stock feed-ring host buffers are 0x6c0 (1728) B apart
+ *    (e.g. 0x12778c0, 0x1277f80, 0x1278640; stride 0x6c0), so the stock
+ *    runner firmware can deliver frames up to 1728 B into ring0.
+ */
+#define BCM6858_TX_FRAME_MAX		2047u
+#define BCM6858_RX_BUF_LIMIT		1728u
+
 static void bcm6858_rxprobe_desc(struct device *dev, const char *tag,
 				 const char *name, void __iomem *base)
 {
@@ -3830,7 +3845,7 @@ static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
 	unsigned int slot = 0, attempt, skips = 0;
 	int consumed = 0, woken = 0, rc = 0, fpm_tok = 0;
 
-	if (!tx || !frame || len < 14 || len > 512)
+	if (!tx || !frame || len < 14 || len > BCM6858_TX_FRAME_MAX)
 		return -EINVAL;
 
 	flen = len < 60 ? 60 : len;
@@ -4025,9 +4040,11 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 		ptr = (u64)lo | ((u64)b[4] << 32);
 		plen = ((((u32)b[6] << 8) | b[7]) >> 2) & 0x3fff;
 		off = ((u32)(b[10] & 0x1f) << 2) | (b[11] >> 6);
-		if ((b[5] & 1) && plen >= 14 && plen <= 512 &&
-		    off + plen <= 512 &&
-		    ptr >= r0off && ptr + 512 <= r0off + BCM6858_CFE_RDD_SIZE) {
+		if ((b[5] & 1) && plen >= 14 &&
+		    plen <= BCM6858_RX_BUF_LIMIT &&
+		    off + plen <= BCM6858_RX_BUF_LIMIT &&
+		    ptr >= r0off &&
+		    ptr + BCM6858_RX_BUF_LIMIT <= r0off + BCM6858_CFE_RDD_SIZE) {
 			u64 pbase = ptr - r0off + off;
 
 			if (fwi != (u16)(r0ri % fnum) && priv->rx_warns < 16u) {
@@ -4067,7 +4084,7 @@ static int bcm6858_rx_consume(struct bcm6858_xrdp *priv, bool deliver, int max)
 					ndev->stats.rx_dropped++;
 				}
 			}
-			/* Recycle the 512B host buffer into the feed ring */
+			/* Recycle the 1728B host buffer slot into the feed ring */
 			if (priv->rx_hold_n < ARRAY_SIZE(priv->rx_hold)) {
 				memcpy(priv->rx_hold[priv->rx_hold_n],
 				       b, 5);
@@ -4221,13 +4238,13 @@ static netdev_tx_t bcm6858_net_xmit(struct sk_buff *skb, struct net_device *ndev
 	struct bcm6858_xrdp *priv = bcm6858_net_priv(ndev);
 	int rc;
 
-	if (skb->len < 14 || skb->len > 512) {
+	if (skb->len < 14 || skb->len > BCM6858_TX_FRAME_MAX) {
 		ndev->stats.tx_dropped++;
 		if (priv->tx_drop_log < 8u) {
 			priv->tx_drop_log++;
 			dev_info(priv->dev,
-				 "m9y xmit drop: len=%u (>512 or <14)\n",
-				 skb->len);
+				 "m9y xmit drop: len=%u (>%u or <14)\n",
+				 skb->len, BCM6858_TX_FRAME_MAX);
 		}
 		dev_kfree_skb_any(skb);
 		return NETDEV_TX_OK;
