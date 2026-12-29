@@ -307,6 +307,17 @@ struct bcm6858_xrdp {
 	unsigned int kaw_stall;
 	unsigned long kaw_wedges;
 	bool kaw_frozen;
+	/* m9w11: core0 fix-1 (EN=0->EN=1 + wake) attempts */
+	unsigned int kaw_fix1;
+	/* m9w12: core0 boot snapshot (CNTXT + DS_TM tables) for restore */
+	bool c0snap_valid;
+	u32 snap_cntxt[6][9];	/* threads 1,2,4,5,7,10: r8..r16 (host order) */
+	u32 snap_mem[160];	/* raw words of bcm6858_snap_regions[] */
+	unsigned long kaw_restores;
+	/* m9w13: Top1a/Top1b recovery experiments */
+	unsigned int w13_t1a;
+	unsigned int w13_t1b;
+	unsigned int w13_recov;
 	spinlock_t tx_lock;
 	unsigned int tx_next_slot;
 	u8 *tx_buf[8];		/* m9w9: CFE-style per-slot DDR TX buffers */
@@ -3152,6 +3163,428 @@ static void bcm6858_m9w10_dstm(struct bcm6858_xrdp *priv, const char *tag)
 	bcm6858_m9w10_dstm_line(priv, tag, 0x2c00, 16);	/* bbh tx queue tbl */
 }
 
+/* ------------------------------------------------------------------------- */
+/* m9w11: core0 state dump (EN=0 real-read) + fix-1 (EN=0 -> EN=1 + wake)    */
+/* ------------------------------------------------------------------------- */
+
+static int bcm6858_c0_halt(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *regs = bcm6858_rnr_reg_base(priv, 0, 0);
+	u32 g = readl(regs + RNR_REG_GLOBAL_CTRL);
+	u32 v;
+	int i;
+
+	dev_info(priv->dev,
+		 "m9w11[%s] C0 HALT: GCTRL=%08x PC_STS=%08x PROF=%08x WAKE=%08x\n",
+		 tag, g, readl(regs + RNR_REG_PC_STS),
+		 readl(regs + RNR_REG_PROFILING_STS),
+		 readl(regs + RNR_REG_CPU_WAKEUP));
+	if (g & 1u) {
+		writel(g & ~1u, regs + RNR_REG_GLOBAL_CTRL);
+		wmb();
+		udelay(100);
+	}
+	v = readl(regs + RNR_REG_PROFILING_STS);
+	for (i = 0; i < 2000; i++) {
+		if (v & BIT(13))
+			break;
+		udelay(1);
+		v = readl(regs + RNR_REG_PROFILING_STS);
+	}
+	dev_info(priv->dev,
+		 "m9w11[%s] C0 halted: GCTRL=%08x PROF=%08x IDLE=%u THR=%u (waited %u us)\n",
+		 tag, readl(regs + RNR_REG_GLOBAL_CTRL), v, (v >> 13) & 1u,
+		 (v >> 14) & 0xfu, i);
+	return (v & BIT(13)) ? 0 : -ETIMEDOUT;
+}
+
+static void bcm6858_c0_dump(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *mem = bcm6858_rnr_mem_base(priv, 0, 0);
+	void __iomem *cntxt = mem + RNR_CNTXT_OFFSET;
+	static const unsigned int thr[] = { 1, 2, 4, 5, 7, 10 };
+	unsigned int i;
+	char line[256];
+	int pos, ok = 1;
+
+	for (i = 0; i < ARRAY_SIZE(thr); i++) {
+		void __iomem *t = cntxt + thr[i] * 0x80;
+
+		dev_info(priv->dev,
+			 "m9w11[%s] CNTXT t%u r8..r16: %08x %08x %08x %08x %08x %08x %08x %08x | %08x\n",
+			 tag, thr[i],
+			 bcm6858_be32_read(t + 0x00), bcm6858_be32_read(t + 0x04),
+			 bcm6858_be32_read(t + 0x08), bcm6858_be32_read(t + 0x10),
+			 bcm6858_be32_read(t + 0x14), bcm6858_be32_read(t + 0x18),
+			 bcm6858_be32_read(t + 0x20), bcm6858_be32_read(t + 0x24),
+			 bcm6858_be32_read(t + 0x28));
+	}
+	/* expected CFE image_0_context_set values for r16 (bytePC<<16) */
+	if (bcm6858_be32_read(cntxt + 1 * 0x80 + 0x28) != 0x05480000u)
+		ok = 0;
+	if (bcm6858_be32_read(cntxt + 2 * 0x80 + 0x28) != 0x045c0000u)
+		ok = 0;
+	for (i = 4; i <= 10; i++)
+		if (bcm6858_be32_read(cntxt + i * 0x80 + 0x28) != 0x01780000u)
+			ok = 0;
+	dev_info(priv->dev,
+		 "m9w11[%s] CNTXT chk: t1=%08x t2=%08x t4=%08x t5=%08x t10=%08x (exp 05480000/045c0000/01780000/01780000/01780000) -> %s\n",
+		 tag,
+		 bcm6858_be32_read(cntxt + 1 * 0x80 + 0x28),
+		 bcm6858_be32_read(cntxt + 2 * 0x80 + 0x28),
+		 bcm6858_be32_read(cntxt + 4 * 0x80 + 0x28),
+		 bcm6858_be32_read(cntxt + 5 * 0x80 + 0x28),
+		 bcm6858_be32_read(cntxt + 10 * 0x80 + 0x28),
+		 ok ? "PASS" : "DIFF");
+
+	pos = 0;
+	for (i = 0; i < 8; i++)
+		pos += scnprintf(line + pos, sizeof(line) - pos, " %08x",
+				  readl(mem + 0x2a60 + i * 4));
+	dev_info(priv->dev, "m9w11[%s] MEM 2a60..2a7c:%s\n", tag, line);
+	pos = 0;
+	for (i = 0; i < 8; i++)
+		pos += scnprintf(line + pos, sizeof(line) - pos, " %08x",
+				  readl(mem + 0x2a40 + i * 4));
+	dev_info(priv->dev, "m9w11[%s] MEM 2a40..2a5c:%s\n", tag, line);
+	dev_info(priv->dev,
+		 "m9w11[%s] MEM q161: 1808=%08x | 2a24=%08x 2a28=%08x 2a2c=%08x | 2c00..2c0c=%08x %08x %08x %08x\n",
+		 tag, readl(mem + 0x1808), readl(mem + 0x2a24),
+		 readl(mem + 0x2a28), readl(mem + 0x2a2c), readl(mem + 0x2c00),
+		 readl(mem + 0x2c04), readl(mem + 0x2c08), readl(mem + 0x2c0c));
+}
+
+static int bcm6858_c0_fix1(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *regs = bcm6858_rnr_reg_base(priv, 0, 0);
+	static const unsigned int tasks[] = { 0, 1, 2, 4, 5 };
+	u32 g, v;
+	unsigned int i;
+	int rc;
+
+	rc = bcm6858_c0_halt(priv, tag);
+	if (rc) {
+		dev_err(priv->dev, "m9w11[%s] fix1: halt timed out, abort\n", tag);
+		return rc;
+	}
+	bcm6858_c0_dump(priv, tag);
+	g = readl(regs + RNR_REG_GLOBAL_CTRL);
+	dev_info(priv->dev, "m9w11[%s] fix1: GCTRL %08x -> %08x\n",
+		 tag, g, g | 1u);
+	writel(g | 1u, regs + RNR_REG_GLOBAL_CTRL);
+	wmb();
+	udelay(100);
+	for (i = 0; i < ARRAY_SIZE(tasks); i++) {
+		v = readl(regs + RNR_REG_CPU_WAKEUP);
+		writel((v & ~0xfu) | (tasks[i] & 0xfu),
+		       regs + RNR_REG_CPU_WAKEUP);
+		wmb();
+		udelay(50);
+		dev_info(priv->dev,
+			 "m9w11[%s] fix1: wake %u WAKE=%08x PROF=%08x PC_STS=%08x\n",
+			 tag, tasks[i], readl(regs + RNR_REG_CPU_WAKEUP),
+			 readl(regs + RNR_REG_PROFILING_STS),
+			 readl(regs + RNR_REG_PC_STS));
+	}
+	udelay(2000);
+	v = readl(regs + RNR_REG_PROFILING_STS);
+	dev_info(priv->dev,
+		 "m9w11[%s] fix1 done: GCTRL=%08x PROF=%08x IDLE=%u THR=%u PC_STS=%08x\n",
+		 tag, readl(regs + RNR_REG_GLOBAL_CTRL), v, (v >> 13) & 1u,
+		 (v >> 14) & 0xfu, readl(regs + RNR_REG_PC_STS));
+	bcm6858_m9w10_stats(priv, "postfix1");
+	return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* m9w12: core0 boot snapshot + restore (fix-2), pre-TX health check (fix-3) */
+/* ------------------------------------------------------------------------- */
+
+static const struct {
+	u32 off;
+	u16 n;
+} bcm6858_snap_regions[] = {
+	{ 0x1800, 16 },	/* DS_TM scheduling queue descriptors (q160..167) */
+	{ 0x1d40, 16 },	/* BBH TX egress counters table */
+	{ 0x1e00, 16 },	/* basic scheduler DS table */
+	{ 0x2a24, 3 },	/* action ptr tail / timer / flush cfg */
+	{ 0x2a40, 16 },	/* update FIFO table + flush dispatch */
+	{ 0x2a60, 64 },	/* global regs .. FPM_GLOBAL_CFG .. */
+	{ 0x2c00, 16 },	/* BBH queue table */
+};
+static const unsigned int bcm6858_snap_thr[6] = { 1, 2, 4, 5, 7, 10 };
+
+static void bcm6858_c0_snapshot(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *mem = bcm6858_rnr_mem_base(priv, 0, 0);
+	void __iomem *cntxt = mem + RNR_CNTXT_OFFSET;
+	void __iomem *regs = bcm6858_rnr_reg_base(priv, 0, 0);
+	u32 g = readl(regs + RNR_REG_GLOBAL_CTRL);
+	unsigned int i, j, k = 0;
+
+	if (bcm6858_c0_halt(priv, tag))
+		return;
+	for (i = 0; i < 6; i++) {
+		void __iomem *t = cntxt + bcm6858_snap_thr[i] * 0x80;
+
+		priv->snap_cntxt[i][0] = bcm6858_be32_read(t + 0x00);
+		priv->snap_cntxt[i][1] = bcm6858_be32_read(t + 0x04);
+		priv->snap_cntxt[i][2] = bcm6858_be32_read(t + 0x08);
+		priv->snap_cntxt[i][3] = bcm6858_be32_read(t + 0x10);
+		priv->snap_cntxt[i][4] = bcm6858_be32_read(t + 0x14);
+		priv->snap_cntxt[i][5] = bcm6858_be32_read(t + 0x18);
+		priv->snap_cntxt[i][6] = bcm6858_be32_read(t + 0x20);
+		priv->snap_cntxt[i][7] = bcm6858_be32_read(t + 0x24);
+		priv->snap_cntxt[i][8] = bcm6858_be32_read(t + 0x28);
+	}
+	for (i = 0; i < ARRAY_SIZE(bcm6858_snap_regions); i++)
+		for (j = 0; j < bcm6858_snap_regions[i].n; j++)
+			priv->snap_mem[k++] =
+				readl(mem + bcm6858_snap_regions[i].off + j * 4);
+	priv->c0snap_valid = true;
+	writel(g | 1u, regs + RNR_REG_GLOBAL_CTRL);
+	wmb();
+	dev_info(priv->dev,
+		 "m9w12[%s] snapshot ok: %u mem words, t1 r16=%08x t2=%08x t5=%08x 1808=%08x\n",
+		 tag, k, priv->snap_cntxt[0][8], priv->snap_cntxt[1][8],
+		 priv->snap_cntxt[3][8], readl(mem + 0x1808));
+	{
+		u32 prof = readl(regs + RNR_REG_PROFILING_STS);
+		u32 v1808 = readl(mem + 0x1808);
+		u32 v2a28 = readl(mem + 0x2a28);
+		u32 v2a94 = readl(mem + 0x2a94);
+
+		dev_info(priv->dev,
+			 "m9w13[%s] snapshot cond: PROF=%08x(exp 16000) 1808=%08x(exp 01010110) 2a28=%08x(exp ~0) 2a94=%08x -> %s\n",
+			 tag, prof, v1808, v2a28, v2a94,
+			 ((prof & 0x3c000u) == 0x14000u && v1808 == 0x01010110u &&
+			  v2a28 == 0u) ? "PASS" : "DIFF");
+	}
+}
+
+static int bcm6858_c0_restore(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *mem = bcm6858_rnr_mem_base(priv, 0, 0);
+	void __iomem *cntxt = mem + RNR_CNTXT_OFFSET;
+	void __iomem *regs = bcm6858_rnr_reg_base(priv, 0, 0);
+	static const unsigned int tasks[] = { 0, 1, 2, 4, 5 };
+	unsigned int i, j, k = 0;
+	u32 g, v;
+	int rc;
+
+	if (!priv->c0snap_valid) {
+		dev_warn(priv->dev, "m9w12[%s] restore: no snapshot\n", tag);
+		return -EINVAL;
+	}
+	rc = bcm6858_c0_halt(priv, tag);
+	if (rc) {
+		dev_err(priv->dev, "m9w12[%s] restore: halt timed out\n", tag);
+		return rc;
+	}
+	for (i = 0; i < 6; i++) {
+		void __iomem *t = cntxt + bcm6858_snap_thr[i] * 0x80;
+
+		bcm6858_be32_write(priv->snap_cntxt[i][0], t + 0x00);
+		bcm6858_be32_write(priv->snap_cntxt[i][1], t + 0x04);
+		bcm6858_be32_write(priv->snap_cntxt[i][2], t + 0x08);
+		bcm6858_be32_write(priv->snap_cntxt[i][3], t + 0x10);
+		bcm6858_be32_write(priv->snap_cntxt[i][4], t + 0x14);
+		bcm6858_be32_write(priv->snap_cntxt[i][5], t + 0x18);
+		bcm6858_be32_write(priv->snap_cntxt[i][6], t + 0x20);
+		bcm6858_be32_write(priv->snap_cntxt[i][7], t + 0x24);
+		bcm6858_be32_write(priv->snap_cntxt[i][8], t + 0x28);
+	}
+	for (i = 0; i < ARRAY_SIZE(bcm6858_snap_regions); i++)
+		for (j = 0; j < bcm6858_snap_regions[i].n; j++)
+			writel(priv->snap_mem[k++],
+			       mem + bcm6858_snap_regions[i].off + j * 4);
+	wmb();
+	priv->kaw_restores++;
+	g = readl(regs + RNR_REG_GLOBAL_CTRL);
+	writel(g | 1u, regs + RNR_REG_GLOBAL_CTRL);
+	wmb();
+	udelay(100);
+	for (i = 0; i < ARRAY_SIZE(tasks); i++) {
+		v = readl(regs + RNR_REG_CPU_WAKEUP);
+		writel((v & ~0xfu) | (tasks[i] & 0xfu),
+		       regs + RNR_REG_CPU_WAKEUP);
+		wmb();
+		udelay(50);
+	}
+	udelay(2000);
+	v = readl(regs + RNR_REG_PROFILING_STS);
+	dev_info(priv->dev,
+		 "m9w12[%s] restore done (#%lu): GCTRL=%08x PROF=%08x IDLE=%u THR=%u PC=%08x\n",
+		 tag, priv->kaw_restores,
+		 readl(regs + RNR_REG_GLOBAL_CTRL), v, (v >> 13) & 1u,
+		 (v >> 14) & 0xfu, readl(regs + RNR_REG_PC_STS));
+	bcm6858_m9w10_stats(priv, "postrestore");
+	return 0;
+}
+
+static void bcm6858_c0_prewarm(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *regs = bcm6858_rnr_reg_base(priv, 0, 0);
+	void __iomem *mem = bcm6858_rnr_mem_base(priv, 0, 0);
+	u32 prof = 0, pc = 0;
+	unsigned int i;
+
+	for (i = 0; i < 200; i++) {	/* up to 20 ms */
+		prof = readl(regs + RNR_REG_PROFILING_STS);
+		pc = readl(regs + RNR_REG_PC_STS);
+		if ((prof & BIT(13)) && ((prof >> 14) & 0xfu) == 5u &&
+		    pc == 0x115u)
+			break;
+		udelay(100);
+	}
+	dev_info(priv->dev,
+		 "m9w12[%s] prewarm: PROF=%08x IDLE=%u THR=%u PC=%08x 1808=%08x 2a28=%08x wait=%u %s\n",
+		 tag, prof, (prof >> 13) & 1u, (prof >> 14) & 0xfu, pc,
+		 readl(mem + 0x1808), readl(mem + 0x2a28), i * 100,
+		 i < 200 ? "PASS" : "TIMEOUT");
+}
+
+/* ------------------------------------------------------------------------- */
+/* m9w13: Top1a (EN soft restart + wake 1/2/4/5) / Top1b (full restore)      */
+/* ------------------------------------------------------------------------- */
+
+static void bcm6858_c0_aux(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *r0 = bcm6858_rnr_reg_base(priv, 0, 0);
+	void __iomem *qb = priv->xrdp + XRDP_OFF_RNR_QUAD_REGS;
+	void __iomem *mem = bcm6858_rnr_mem_base(priv, 0, 0);
+	void __iomem *qm = priv->xrdp + XRDP_OFF_QM;
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+
+	dev_info(priv->dev,
+		 "m9w13[%s] AUX quad0: 0x50 BKPT_CFG=%08x 0x58 BKPT_STS=%08x 0x70 CFG=%08x 0x570 PWRSAVE=%08x 0x574 PWRSTS=%08x\n",
+		 tag, readl(qb + 0x50), readl(qb + 0x58), readl(qb + 0x70),
+		 readl(qb + 0x570), readl(qb + 0x574));
+	dev_info(priv->dev,
+		 "m9w13[%s] AUX c0: 4c SCH_CFG=%08x INT_CTRL=%08x INT_MASK=%08x GCTRL=%08x WAKE=%08x PC=%08x PROF=%08x\n",
+		 tag, readl(r0 + 0x4c), readl(r0 + RNR_REG_INT_CTRL),
+		 readl(r0 + RNR_REG_INT_MASK), readl(r0 + RNR_REG_GLOBAL_CTRL),
+		 readl(r0 + RNR_REG_CPU_WAKEUP), readl(r0 + RNR_REG_PC_STS),
+		 readl(r0 + RNR_REG_PROFILING_STS));
+	dev_info(priv->dev,
+		 "m9w13[%s] AUX mem: 1808=%08x 2a24=%08x 2a28=%08x 2a2c=%08x 2a40=%08x 2a80=%08x 2a84=%08x 2a94=%08x 2a98=%08x 2c00=%08x\n",
+		 tag, readl(mem + 0x1808), readl(mem + 0x2a24),
+		 readl(mem + 0x2a28), readl(mem + 0x2a2c), readl(mem + 0x2a40),
+		 readl(mem + 0x2a80), readl(mem + 0x2a84), readl(mem + 0x2a94),
+		 readl(mem + 0x2a98), readl(mem + 0x2c00));
+	dev_info(priv->dev,
+		 "m9w13[%s] AUX q: UPD0=%08x PDFPTR161=%08x DQM161: push=%u pop=%u hd=%u tl=%u NE2=%08x PRDY2=%08x\n",
+		 tag, readl(qm + 0x6500), readl(qm + 0x6000 + 4 * 161),
+		 readl(dqm + 0x1c), readl(dqm + 0x20),
+		 readl(dqm + 0xfb4 + 161 * 8), readl(dqm + 0xfb8 + 161 * 8),
+		 readl(qm + 0x70 + 5 * 4), readl(qm + 0xa0 + 5 * 4));
+}
+
+static bool bcm6858_w13_pop_watch(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *dqm = priv->xrdp + BCM6858_DQM_BASE_OFF;
+	u32 push0 = readl(dqm + 0x1c);
+	u32 pop0 = readl(dqm + 0x20);
+	u32 push, pop;
+	unsigned int i;
+
+	for (i = 0; i < 20; i++) {
+		msleep(250);
+		push = readl(dqm + 0x1c);
+		pop = readl(dqm + 0x20);
+		if (pop != pop0) {
+			dev_info(priv->dev,
+				 "m9w13[%s] POP WATCH: RECOVERED at +%u ms push=%u pop=%u (was %u/%u)\n",
+				 tag, (i + 1) * 250, push, pop, push0, pop0);
+			return true;
+		}
+	}
+	push = readl(dqm + 0x1c);
+	pop = readl(dqm + 0x20);
+	dev_info(priv->dev,
+		 "m9w13[%s] POP WATCH: NO POP after 5s push=%u pop=%u (was %u/%u)\n",
+		 tag, push, pop, push0, pop0);
+	return false;
+}
+
+static bool bcm6858_c0_top1a(struct bcm6858_xrdp *priv, const char *tag)
+{
+	void __iomem *regs = bcm6858_rnr_reg_base(priv, 0, 0);
+	static const unsigned int tasks[] = { 1, 2, 4, 5 };
+	u32 v;
+	int i;
+	bool ok;
+
+	priv->w13_t1a++;
+	dev_info(priv->dev,
+		 "m9w13[%s] TOP1a start: GCTRL=%08x PROF=%08x PC=%08x WAKE=%08x\n",
+		 tag, readl(regs + RNR_REG_GLOBAL_CTRL),
+		 readl(regs + RNR_REG_PROFILING_STS), readl(regs + RNR_REG_PC_STS),
+		 readl(regs + RNR_REG_CPU_WAKEUP));
+	writel(0x01ffe700u, regs + RNR_REG_GLOBAL_CTRL);
+	wmb();
+	udelay(20);
+	v = readl(regs + RNR_REG_PROFILING_STS);
+	for (i = 0; i < 50000; i++) {
+		if (v & BIT(13))
+			break;
+		udelay(1);
+		v = readl(regs + RNR_REG_PROFILING_STS);
+	}
+	dev_info(priv->dev,
+		 "m9w13[%s] TOP1a halted: PROF=%08x IDLE=%u THR=%u wait=%u us\n",
+		 tag, v, (v >> 13) & 1u, (v >> 14) & 0xfu, i);
+	writel(0x01ffe701u, regs + RNR_REG_GLOBAL_CTRL);
+	wmb();
+	udelay(100);
+	for (i = 0; i < ARRAY_SIZE(tasks); i++) {
+		v = readl(regs + RNR_REG_CPU_WAKEUP);
+		writel((v & ~0xfu) | tasks[i], regs + RNR_REG_CPU_WAKEUP);
+		wmb();
+		udelay(1000);
+		dev_info(priv->dev,
+			 "m9w13[%s] TOP1a wake %u: WAKE=%08x PROF=%08x PC=%08x\n",
+			 tag, tasks[i], readl(regs + RNR_REG_CPU_WAKEUP),
+			 readl(regs + RNR_REG_PROFILING_STS),
+			 readl(regs + RNR_REG_PC_STS));
+	}
+	ok = bcm6858_w13_pop_watch(priv, tag);
+	if (ok) {
+		priv->w13_recov++;
+		priv->kaw_frozen = false;
+		priv->kaw_stall = 0;
+	}
+	dev_info(priv->dev, "m9w13[%s] TOP1a result: %s\n", tag,
+		 ok ? "RECOVERED" : "NO_RECOVERY");
+	return ok;
+}
+
+static bool bcm6858_c0_top1b(struct bcm6858_xrdp *priv, const char *tag)
+{
+	bool ok;
+	int rc;
+
+	priv->w13_t1b++;
+	dev_info(priv->dev,
+		 "m9w13[%s] TOP1b start (halt + full CNTXT/MEM restore + EN + wake)\n",
+		 tag);
+	rc = bcm6858_c0_restore(priv, tag);
+	if (rc) {
+		dev_info(priv->dev, "m9w13[%s] TOP1b restore failed rc=%d\n",
+			 tag, rc);
+		return false;
+	}
+	ok = bcm6858_w13_pop_watch(priv, tag);
+	if (ok) {
+		priv->w13_recov++;
+		priv->kaw_frozen = false;
+		priv->kaw_stall = 0;
+	}
+	dev_info(priv->dev, "m9w13[%s] TOP1b result: %s\n", tag,
+		 ok ? "RECOVERED" : "NO_RECOVERY");
+	return ok;
+}
+
 static ssize_t bcm6858_rx_state_write(struct file *file, const char __user *ubuf,
 				      size_t len, loff_t *ppos)
 {
@@ -3218,6 +3651,80 @@ static ssize_t bcm6858_rx_state_write(struct file *file, const char __user *ubuf
 		dev_info(priv->dev,
 			 "M9Z7 WR btxrst: txrstcmd 0x%08x -> 0x%08x (bits=0x%x)\n",
 			 v, readl(tx + 0xb0), bits);
+	} else if (!strcmp(cmd, "c0dump")) {
+		void __iomem *r = bcm6858_rnr_reg_base(priv, 0, 0);
+
+		if (!bcm6858_c0_halt(priv, "cmd")) {
+			bcm6858_c0_dump(priv, "cmd");
+			v = readl(r + RNR_REG_GLOBAL_CTRL);
+			writel(v | 1u, r + RNR_REG_GLOBAL_CTRL);
+			wmb();
+			dev_info(priv->dev,
+				 "m9w11[cmd] c0dump re-enabled: GCTRL=%08x\n",
+				 readl(r + RNR_REG_GLOBAL_CTRL));
+		}
+	} else if (!strcmp(cmd, "c0fix1")) {
+		bcm6858_c0_fix1(priv, "cmd");
+	} else if (!strcmp(cmd, "c0snap")) {
+		bcm6858_c0_snapshot(priv, "cmd");
+	} else if (!strcmp(cmd, "c0restore")) {
+		bcm6858_c0_restore(priv, "cmd");
+	} else if (!strcmp(cmd, "fix")) {
+		bool ok;
+
+		bcm6858_c0_aux(priv, "pre-fix");
+		ok = bcm6858_c0_top1a(priv, "cmd");
+		if (!ok)
+			ok = bcm6858_c0_top1b(priv, "cmd");
+		bcm6858_c0_aux(priv, "post-fix");
+		dev_info(priv->dev,
+			 "m9w13[cmd] FIX %s (t1a=%u t1b=%u recov=%u frozen=%d)\n",
+			 ok ? "RECOVERED" : "FAILED", priv->w13_t1a,
+			 priv->w13_t1b, priv->w13_recov,
+			 priv->kaw_frozen ? 1 : 0);
+	} else if (!strcmp(cmd, "top1a")) {
+		bcm6858_c0_top1a(priv, "cmd");
+	} else if (!strcmp(cmd, "top1b")) {
+		bcm6858_c0_top1b(priv, "cmd");
+	} else if (!strcmp(cmd, "en")) {
+		void __iomem *r = bcm6858_rnr_reg_base(priv, 0, 0);
+		u32 u;
+		int i;
+
+		writel(0x01ffe700u, r + RNR_REG_GLOBAL_CTRL);
+		wmb();
+		udelay(20);
+		u = readl(r + RNR_REG_PROFILING_STS);
+		for (i = 0; i < 50000; i++) {
+			if (u & BIT(13))
+				break;
+			udelay(1);
+			u = readl(r + RNR_REG_PROFILING_STS);
+		}
+		writel(0x01ffe701u, r + RNR_REG_GLOBAL_CTRL);
+		wmb();
+		dev_info(priv->dev,
+			 "m9w13[cmd] en: EN 0->1 done PROF=%08x IDLE=%u THR=%u wait=%d us\n",
+			 u, (u >> 13) & 1u, (u >> 14) & 0xfu, i);
+	} else if (!strcmp(cmd, "wake")) {
+		void __iomem *r = bcm6858_rnr_reg_base(priv, 0, 0);
+		static const unsigned int tasks[] = { 1, 2, 4, 5 };
+		u32 u;
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(tasks); i++) {
+			u = readl(r + RNR_REG_CPU_WAKEUP);
+			writel((u & ~0xfu) | tasks[i], r + RNR_REG_CPU_WAKEUP);
+			wmb();
+			udelay(1000);
+			dev_info(priv->dev,
+				 "m9w13[cmd] wake %u -> WAKE=%08x PROF=%08x PC=%08x\n",
+				 tasks[i], readl(r + RNR_REG_CPU_WAKEUP),
+				 readl(r + RNR_REG_PROFILING_STS),
+				 readl(r + RNR_REG_PC_STS));
+		}
+	} else if (!strcmp(cmd, "aux")) {
+		bcm6858_c0_aux(priv, "cmd");
 	} else if (!strcmp(cmd, "stats")) {
 		bcm6858_m9w10_stats(priv, "cmd");
 	} else if (!strcmp(cmd, "wdump")) {
@@ -3317,6 +3824,7 @@ static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
 	void __iomem *ring = mem2 + 0x1380;
 	void __iomem *r2 = bcm6858_rnr_reg_base(priv, 0, 2);
 	u32 raw = 0, idx = 0, bn = 0, abs0, abs1, w0, w1, flen, dv, poll;
+	u32 p0 = 0, ser = 0;
 	u64 paddr;
 	u8 *p;
 	unsigned int slot = 0, attempt, skips = 0;
@@ -3372,6 +3880,20 @@ static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
 			memset(p + len, 0, flen - len);
 		dcache_clean_poc((unsigned long)p, (unsigned long)(p + flen));
 
+		/* m9w12 fix-3: keep at most one TX descriptor in flight.
+		 * Wait until the DQM queue (all queues) is drained before
+		 * submitting the next descriptor. */
+		for (poll = 0; poll < 4000; poll++) {
+			void __iomem *dq = priv->xrdp + BCM6858_DQM_BASE_OFF;
+
+			if (readl(dq + 0x20) == readl(dq + 0x1c))
+				break;
+			udelay(5);
+		}
+		if (poll >= 4000)
+			ser++;
+		p0 = readl(priv->xrdp + BCM6858_DQM_BASE_OFF + 0x1c);
+
 		abs0 = (u32)(paddr & 0x3ffffULL);
 		abs1 = (u32)((paddr >> 18) & 0x3fffffULL);
 		w0 = BIT(31) | ((BCM6858_STAGE3_FIRST_Q & 0x1ffu) << 22) |
@@ -3415,15 +3937,27 @@ static int bcm6858_hw_tx(struct bcm6858_xrdp *priv, const u8 *frame, u32 len,
 			}
 		}
 	}
+	if (consumed) {
+		/* m9w12 fix-3: wait until the DQM pop for this frame happened */
+		for (poll = 0; poll < 4000; poll++) {
+			u32 pv = readl(priv->xrdp + BCM6858_DQM_BASE_OFF + 0x20);
+
+			if ((s32)(pv - (p0 + 1u)) >= 0)
+				break;
+			udelay(5);
+		}
+		if (poll >= 4000)
+			ser++;
+	}
 	if (consumed)
 		priv->tx_next_slot = (slot + 1) & 7u;
 	if (verbose || !consumed ||
 	    (priv->tx_log < 48u && !(tag[0] == 'k' && consumed))) {
 		priv->tx_log++;
 		dev_info(dev,
-			 "m9y TX[%s] len=%u slot=%u consumed=%d next=%u woken=%d skip=%u att=%u j=%lu\n",
+			 "m9y TX[%s] len=%u slot=%u consumed=%d next=%u woken=%d skip=%u att=%u ser=%u j=%lu\n",
 			 tag, flen, slot, consumed, priv->tx_next_slot & 7u,
-			 woken, skips, attempt, jiffies);
+			 woken, skips, attempt, ser, jiffies);
 	}
 	if (!consumed)
 		rc = -EIO;
@@ -3590,6 +4124,7 @@ static int bcm6858_net_open(struct net_device *ndev)
 {
 	struct bcm6858_xrdp *priv = bcm6858_net_priv(ndev);
 
+	bcm6858_c0_prewarm(priv, "open");
 	netif_carrier_on(ndev);
 	netif_start_queue(ndev);
 	schedule_delayed_work(&priv->rx_poll_work, 0);
@@ -3650,10 +4185,13 @@ static void bcm6858_ka_work_fn(struct work_struct *work)
 				"m9w10 WEDGE: push=%u pop=%u stall=%u\n",
 				push, pop, priv->kaw_stall);
 			bcm6858_m9w10_stats(priv, "wedge");
+			bcm6858_c0_aux(priv, "wedge");
 			bcm6858_m9w10_qm_health(priv, "wedge");
 			bcm6858_m9w10_dstm(priv, "wedge");
 			bcm6858_m9z5_dump(priv, "m9w10");
 			bcm6858_btx_dump(priv, "m9w10");
+			/* m9w13: no automatic fix; keep the wedge state intact so
+			 * the controlled Top1a/Top1b debugfs experiment can run. */
 		}
 	} else if (pop != priv->kaw_pop) {
 		priv->kaw_frozen = false;
@@ -3775,6 +4313,11 @@ static int bcm6858_netdev_init(struct bcm6858_xrdp *priv)
 	}
 	INIT_DELAYED_WORK(&priv->rx_poll_work, bcm6858_net_rx_poll_work);
 	INIT_DELAYED_WORK(&priv->ka_work, bcm6858_ka_work_fn);
+	/* m9w12 fix-2/fix-3: boot snapshot of core0 context + DS_TM tables
+	 * (taken before any TX can happen) and pre-TX health check. */
+	bcm6858_c0_snapshot(priv, "boot");
+	bcm6858_c0_prewarm(priv, "boot");
+	bcm6858_c0_aux(priv, "boot");
 	rc = register_netdev(ndev);
 	if (rc) {
 		dev_err(priv->dev, "m9y register_netdev failed: %d\n", rc);
