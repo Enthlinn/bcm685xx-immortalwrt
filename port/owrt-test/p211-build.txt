@@ -1,0 +1,45 @@
+==== p211 build record (pure diagnostics: read-only debugfs bbh_cnt) ====
+date: 2026-12-31 19:50:13 +0800
+source: port/xrdp/xrdp_m3_probe_main.c sha256=25e909798e13c151bd36cb0e373a9d21fea4ce9185a21d3ad138e63c26637adf
+changes: version m3-2026-12-31-p211; add xrdp_m3_bbh_cnt_format(), xrdp_m3_dbg_bbh_cnt_read(), xrdp_m3_dbg_bbh_cnt_fops and debugfs bbh_cnt (0444); I/O is ag_drv_bbh_tx_debug_counters_get((uint8_t)i,&c) for i=0..4; no behavioral changes
+lport_cnt: SKIPPED - no linked XLMAC/lport TX packet counter getter in the module: ag_drv_lport_xlmac_* only exposes fifo/intr/lss/ecc status; bcm6858_lport_mib_ag.c exists in vendor with ag_drv_lport_mib_gtxpkt_get(port_id,..) but nm shows 0 ag_drv_lport symbols in the ko; adding lport_mib_ag.c would change module objects and is unnecessary for this pure diagnostic. No lport_cnt debugfs file added.
+kernel build: make -C .../linux-6.18.69 M=port/xrdp MO=port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules (log port/owrt-test/logs/p211-m3-build.log)
+build rc: 0; main.c warnings: 0; log total warnings: 3 (2 vendor include warnings + modpost missing MODULE_DESCRIPTION)
+unstripped ko: port/xrdp/m3-build/xrdp_m3_probe.ko 7137864 B md5=bdd171818a2ab86f32d5e54a0a98bd56 sha256=7f8f37f341cb2db2488727827bea2cb6b2f539a0eb1c09bbcb3cc6fa3a48ab4d
+strip: aarch64-openwrt-linux-musl-strip --strip-debug
+stripped ko: port/xrdp/xrdp_m3_probe.p211.ko 1786032 B md5=8cc55ade231e6394cd1453414284cd90 sha256=8fa6098e9bc280aad08d34d279082f9788eae8ca672469178da6b4879d3c9bc9
+nm -u count: 154
+modinfo vermagic: 6.18.69 SMP mod_unload aarch64; new parm: none beyond p210 (e5_3tup stays)
+new symbols in ko: xrdp_m3_dbg_bbh_cnt_fops, xrdp_m3_dbg_bbh_cnt_read (format helper inlined)
+new debugfs file: bbh_cnt (0444, read-only); format string verified in ko:
+  xrdp_m3: bbh_cnt[%u] rc=%d srampd=%u srampkt=%u ddrpd=%u ddrpkt=%u pddrop=%u stscnt=%u stsdrop=%u msgcnt=%u msgdrop=%u getnextnull=%u lenerr=%u aggrlenerr=%u flshpkts=%u
+  (AG block ids 0..4; note block4=lport0, block0=lport4 as in xrdp_m3_diag_bbh_tx)
+version string in ko: m3-2026-12-31-p210 count=0; m3-2026-12-31-p211 count=1
+all p210 params/commands retained; overlay params identical to p210 (sha256 97d69dabb4c2503fe30b1e5a15c04359efe9be6cb1d223bf4204ec08286306bd)
+
+==== base k618p210.elf: 43425800 B md5=ce1305c895b0d4129902b6e6e1f49049 sha256=8f84bdfd9526f0635ff236adb067a93afc1280446203a5c2f23abf45e6a2adcf
+     entries=801 real=800 raw=28891276 padded=28891648 slack=2678788
+==== p211: overlay p211_overlay/etc/modules.d/60-xrdp-m3 1372 B sha256=97d69dabb4c2503fe30b1e5a15c04359efe9be6cb1d223bf4204ec08286306bd
+     input xrdp xrdp_m3_probe.p211.ko 1786032 B sha256=8fa6098e9bc280aad08d34d279082f9788eae8ca672469178da6b4879d3c9bc9
+     OUT k618p211.elf: 43425800 B md5=dc31111d6d67870908a8e7ec3329e9c3 sha256=fa89d51bcec47308747ddb7028f51a2b1edeee200495089e0b0f616037ca3067
+     OUT k618p211.dtb: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+     entries=801 real=800 raw=28892828 padded=28893184 slack=2677252
+     replaced etc/modules.d/60-xrdp-m3: 1372 -> 1372 sha256=97d69dabb4c2503fe30b1e5a15c04359efe9be6cb1d223bf4204ec08286306bd
+     embedded lib/modules/6.18.69/xrdp_m3_probe.ko: 1786032 B sha256=8fa6098e9bc280aad08d34d279082f9788eae8ca672469178da6b4879d3c9bc9
+     raw/padded/slack: raw=28892828 padded=28893184 slack=2677252
+
+out sha256:
+fa89d51bcec47308747ddb7028f51a2b1edeee200495089e0b0f616037ca3067  port/owrt-test/k618p211.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  port/owrt-test/k618p211.dtb
+fa89d51bcec47308747ddb7028f51a2b1edeee200495089e0b0f616037ca3067  /mnt/c/tftproot/k618p211.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  /mnt/c/tftproot/k618p211.dtb
+fa89d51bcec47308747ddb7028f51a2b1edeee200495089e0b0f616037ca3067  root@192.168.6.2:/tmp/tftp/k618p211.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  root@192.168.6.2:/tmp/tftp/k618p211.dtb
+
+out md5:
+dc31111d6d67870908a8e7ec3329e9c3  port/owrt-test/k618p211.elf
+3e9ecab17c3cfdecfec12f151f0342bc  port/owrt-test/k618p211.dtb
+
+base/previous unchanged verify:
+8f84bdfd9526f0635ff236adb067a93afc1280446203a5c2f23abf45e6a2adcf  k618p210.elf
+f3afd7045397118cf18a76cf68bd7bb8855cd907cf1f593b20d61d874178128a  xrdp_m3_probe.p210.ko

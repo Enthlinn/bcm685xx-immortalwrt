@@ -1,0 +1,32 @@
+==== p212 build record (pure overlay A/B suite; no code change) ====
+date: 2026-12-31 20:33:20 +0800
+base: port/owrt-test/k618p211.elf 43425800 B md5=dc31111d6d67870908a8e7ec3329e9c3 sha256=fa89d51bcec47308747ddb7028f51a2b1edeee200495089e0b0f616037ca3067
+base dtb: sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5 (copy per variant)
+embedded xrdp_m3_probe.p211.ko: 1786032 B sha256=8fa6098e9bc280aad08d34d279082f9788eae8ca672469178da6b4879d3c9bc9 (same for all 4)
+no driver/ko rebuild; p211 ko/binaries unchanged; only etc/modules.d/60-xrdp-m3 replaced (comments inherited from p210 overlay, only parameter line differs)
+base entries=801 real=800 raw=28892828 padded=28893184 slack=2677252 (all variants same)
+script: port/owrt-test/p212_build.py; log: port/owrt-test/logs/p212-build.log; overlays: p212_overlay_{d0,d1,b,c}
+
+variant changes vs p210/p211 param line:
+- p212d0: e5_to_lan=0 e5_tx_flow=0   (ctx[342]=0 -> TX_FLOW[0] valid/qptr=32)
+- p212d1: e5_to_lan=0 e5_tx_flow=2   (0x0200 clears bits9..30 -> 0; control)
+- p212b : e5_actions=2               (POLICER action bit, action dispatch 0x173c)
+- p212c : e5_actions=8               (SPDSVC action bit, action dispatch 0x2944)
+
+artifacts (all 43,425,800 B ELF, 7,661 B DTB, slack=2,677,252):
+p212d0 overlay 1371 B sha256=53e472b09865035679a7bb42e0667b66d1c4dfc056c19fe38e9021c6363a06a2
+  k618p212d0.elf md5=cbe0078b9668dd4cb6ea07c1096d0dc2 sha256=cd6263c5a0ad4c2e9f783d045ed0ccd8fd27ca7c6101b48b7499405e568f9538
+p212d1 overlay 1371 B sha256=fd9a00b279954062ed19230a07cf11727875e913b90f6b638cb9494bc310cd4f
+  k618p212d1.elf md5=88e96c414d4d22ecfaaa66971df2360f sha256=7c92d63e2ba213de046e37a8512bc4034030f00bdb5340a6add5e1cf23535913
+p212b overlay 1372 B sha256=7e5a1c668f9f845235b254bf777c9b0dd389c60b93f570a6db94377ec8d49342
+  k618p212b.elf md5=1315bf19868f4bff12643a6eab3984df sha256=40e5039dc7819c6523128cec27a94d5c5cc2b2320daa7ddf436e1dbf80bc9237
+p212c overlay 1372 B sha256=ea7220130d78a4023f2307190f7d1619af22637dcada74f6abd638cacdee16d6
+  k618p212c.elf md5=090b7b5f7e3655fafc4673a5b1864f91 sha256=66d7c8f48ce92439dc8841669f2b22400dd7cd43471588e29e393c73db5232fe
+all 4 DTB: md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+
+copies verified sha256 equal:
+/mnt/c/tftproot/k618p212{d0,d1,b,c}.{elf,dtb}
+root@192.168.6.2:/tmp/tftp/k618p212{d0,d1,b,c}.{elf,dtb}
+base k618p211.elf/dtb sha unchanged.
+
+read-only ctx[342]/results debugfs: skipped (no low-cost path; requires driver change / header read of packet context, task is overlay-only).

@@ -1,0 +1,91 @@
+p215 build record (2027-01-01, M2/E5 H-B/H-C/H-E/H-F)
+=====================================================
+Source: /home/enthlinn/BGW320/port/xrdp/xrdp_m3_probe_main.c
+  version: m3-2026-12-31-p215 (XRD_M3_VERSION line 106)
+  main.c sha256: 0c4bf6315f58d69d2dc627854d392c9c5aeaf9d3b7225212a184a27b781170de
+  p214 base binary was NOT used as source; p215 edits on top of p214 main.c (in place, not committed).
+
+Kernel module build (p215, full compile):
+  export PATH=/home/enthlinn/BGW320/immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin:$PATH
+  K=/home/enthlinn/BGW320/immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69
+  make -C $K M=/home/enthlinn/BGW320/port/xrdp MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules
+  log: logs/p215-m3-build.log sha256 f19cca6678209ce0dd6681928d3fa9f59b826317e094fbb94bab410db15ea53b
+  RC=0; main.c warning=0 (only pre-existing vendor warnings + modpost MODULE_DESCRIPTION); no error
+  nm -u: 154 symbols (same p213/p214 baseline count; no new unresolved)
+  unstripped: port/xrdp/m3-build/xrdp_m3_probe.ko 7153536 B
+    md5 28a3a3309f80b98a14efe19cfde267a8
+    sha256 83ba361dcb41b67f536fe927176f55a3787f6443b43a52c12df72d93a7cbb181
+
+Strip:
+  cp port/xrdp/m3-build/xrdp_m3_probe.ko port/xrdp/xrdp_m3_probe.p215.ko
+  aarch64-openwrt-linux-musl-strip --strip-debug port/xrdp/xrdp_m3_probe.p215.ko
+  stripped p215 ko: port/xrdp/xrdp_m3_probe.p215.ko 1793016 B
+    md5 9b29a6b01d852eb81f1fb49b272056c6
+    sha256 5b9f70fdeac04957630450b89114edd795d69d1317ea00510d5b6e2b958d5db9
+
+p215 changes (line numbers in main.c after final edit):
+  - version: 106 -> m3-2026-12-31-p215
+  - params: 477 e5_redirect_mode (int, default -1; -1 none, 0 rollback, 1/2 test; 0644),
+            480 e5_ssid (int, default 0, 0..15; 0644)
+  - e5_l2_hdr_size validation extended 14..30 -> 14..74 (reserved bits held 0): line 3730;
+    validation error text line 3733 includes redirect_mode/ssid ranges
+  - compose result: 2999 fc.ssid=(u8)(e5_ssid&0xf)
+  - addfwd log: 3108 adds flow58=m2_natc.res[4+58], flow59=m2_natc.res[4+59],
+    tx_flow_idx=(flow58 & 0xff | ((flow59 & 1) << 8)) & 0x1ff, ssid, and actual formula
+    instead of old assumed 0x100|tx_vport (real observed p213 values were 0x102, not 0x1, due to
+    endianness/formula); keep old fields order before flow58? (existing fields preserved, appended after tx_flow)
+  - helper xrdp_m3_p215_set_redirect_mode() line 3322: cores 4/5/6, checks base>=ctx.xrdp_virt,
+    logs "p215 redirect_mode: core=%u addr=0x1bf9 mode=%d before=%02x %02x %02x after=%02x %02x %02x"
+    (0x1bf8,0x1bf9,0x1bfa), writeb 0x1bf9=mode, wmb, readback, -EIO on mismatch
+  - rnr_dmem fixed window line 3409 adds {0x23a0,0x18}; header line updated
+  - debugfs write handler xrdp_m3_dbg_redirect_mode_write() line 3889 (0200; echo 0/1/2; locks m2_lock)
+  - debugfs registration redirect_mode 0200 line 4922
+  - stage3 call after p214 fill: lines 13666-13667 if (e5_redirect_mode >= 0) set...
+  - m2_fc cfg log adds e5_redirect_mode/e5_ssid; rnr_dmem read prints new window.
+  - no changes to p203/p204/p209/p210/p211/p212/p213/p214 tag names; p215 only.
+
+Overlays (port/owrt-test/p215*_overlay/etc/modules.d/60-xrdp-m3; trailing space on param line intentional):
+  p215B1  sha256 9320d9893a33d45cab1f80e5143946bcfb65fbd52028ac97367c18825bcd91d7
+     p214A + e5_l2_hdr_size=74 (H-B; raw l2_size=60)
+  p215C1  sha256 459339b0e34019eb3a9cc755922eb45978a92c49bfbc23f2ac701cf83140a362
+     p214A + e5_redirect_mode=1 (H-C; DMEM 0x1bf9=1 cores 4/5/6)
+  p215C2  sha256 55ed665502975f2dfab8957cbd6203dbd157a7d2e89516356e18f4481a94d1f7
+     p214A + e5_redirect_mode=2
+  p215F   sha256 7a2418c709c6d82d554cfbed8094bb423e5fbdb1d136a21465fd08211a269b37
+     p214F (to_lan=0, tx_flow=2, actions=0x2000, fill_txf1=0) + new rnr_dmem 0x23a0 window
+  p215HF  sha256 1930d52743440fe34ece3234fda7f6e00fdc4f702c15a9fbdef392cba312e6d9
+     p214A + e5_tx_flow=1 (H-F; log formula gives idx 0x101, baseline TX_FLOW[0x101] valid/qptr0)
+  p215Q   sha256 47278f91251b63baee1840a4b4ffa1e1cecc52b2c1608447193fb7a1fbc22115
+     p214A + e5_tc=1 + e5_ssid=1 (H-F extra existing/new result fields)
+  All six append e5_redirect_mode=-1 e5_ssid=0 baseline except C1/C2=1/2, Q ssid=1.
+
+Repack (repack_m3.py helper imported by p215_build.py):
+  script: port/owrt-test/p215_build.py (base k618p213.elf, base embedded ko p213, base 60-xrdp-m3 p213,
+          base DTB k618p213.dtb sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5)
+  base k618p213.elf: 43425800 B sha256 0de8816b291789c933ce3159f2f7ae7492fd656bfc0b0fe0ec277809dbe2feb5
+    entries=801 real=800 raw=28895364 padded=28895744 slack=2674692
+  log: logs/p215-repack.log sha256 001036b310b2f8bbd22a6af9c710daf56eaaeaf4723e39dd639754ac5d3e434e
+  Result ITER (all ELF size 43425800 B, all DTB 7661 B sha256 910816d4...29c5):
+    variant  ELF md5                           ELF sha256                                                       raw/padded/slack
+    B1       56586ad979d6af9408c0eb7a8d7e353c  3b194e442b3ac0604214009c2cb19e8ba1b4f271ae8c33ab4d6d7ccc4c001c87 28899948/28900352/2670084
+    C1       4ff2cacb6d08b9b69ce04f2be74788b9  4f209bcc5d5425a46dd83e047638c96960225ff8347ef2cb7fa4c13c62c37692 28900012/28900352/2670084
+    C2       28f2e34cd1e37b2d75f55a8cfa55fe93  5db312992524c6085055571f2c129649ffa9476bc467d90caf72ca1e4a34d36b 28900012/28900352/2670084
+    F        4170c2cf9a24a7e7972c6b289e5d6a4a  9f9dc9583117c65ae233c6d707c544e22017294dc8a4e06f2d82de7b7416eee2 28899988/28900352/2670084
+    HF       97bf3fe0729fd74b6ddd659bc21836b1  f176786fe48654223c96a5ba84eb39a6a865da5f2c58639f6cf786979bdd794f 28900040/28900352/2670084
+    Q        9b02b7f6327ff99b27991813477fb668  ccb81657b0d13a6e87ec670f5c4536737153109d666a9ba8700e690ca3a6d14a 28900020/28900352/2670084
+  Embedded readback: every ELF embeds lib/modules/6.18.69/xrdp_m3_probe.ko 1793016 B
+    sha256 5b9f70fdeac04957630450b89114edd795d69d1317ea00510d5b6e2b958d5db9 (== stripped ko);
+    embedded 60-xrdp-m3 sha256 == overlay sha; entries=801 real=800 preserved; 02_network p190 unchanged.
+  embedded DTB readback: each k618p215*.dtb sha256 910816d4...29c5 (= p213.dtb).
+  integrity: p215_build.py re-checks all EXPECT earlier artifacts and p213.elf base before/after.
+
+Distribution:
+  local tftproot: /mnt/c/tftproot/k618p215{B1,C1,C2,F,HF,Q}.{elf,dtb} all 12 files copied;
+    cmp local vs tftproot OK for every ELF/DTB; md5/sha identical to above.
+  router 192.168.6.2:/tmp/tftp/: pruned own older p214A/B/C/D elf+dtb (board p214 done) to free tmpfs;
+    uploaded all 12 p215 ELF+DTB; remote md5sums match local exactly; tmpfs after: 1.5G used, 178M avail.
+  did NOT commit, did NOT write eMMC, did NOT touch board/串口/TFTP boot/eMMC. p213.elf untouched.
+
+Verification:
+  BUILD_RC=0, main.c warning=0, unresolved=154 (same p214), embedded ko readback sha == stripped ko,
+  embedded overlay readback == overlay bytes, base entries retained, all 6 dtb sha == base DTB.

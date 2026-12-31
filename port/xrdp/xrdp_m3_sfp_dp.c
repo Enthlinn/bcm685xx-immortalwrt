@@ -110,6 +110,7 @@
 extern void rdp_recycle_buf_to_feed(void *pdata);
 extern uint32_t data_path_init_fiber(int wan_bbh);
 extern unsigned long BBH_RX_ADDRS[];
+extern bool xrdp_m3_m2_flow0_flow_mode(void);
 
 int sfp_dp;
 module_param(sfp_dp, int, 0444);
@@ -753,8 +754,11 @@ static int sfp_dp_flow_vport_init(void)
 	dctx.trap_reason = rdpa_cpu_rx_reason_flow;
 	dctx.policer = -1;
 	dctx.cntr_id = cntr;
+	if (xrdp_m3_m2_flow0_flow_mode())
+		dctx.forw_mode = rdpa_forwarding_mode_flow;
 	rdd_rx_default_flow_cfg(0, 16, &dctx);
-	pr_info("xrdp_m3: sfp_dp: flow0 -> vport0, def_flow ctx_index=16 action=host cntr=%u\n",
+	pr_info("xrdp_m3: sfp_dp: flow0 -> vport0, def_flow ctx_index=16 action=host forw_mode=%s cntr=%u\n",
+		dctx.forw_mode == rdpa_forwarding_mode_flow ? "flow" : "pkt",
 		cntr);
 
 	/* vport 0: SA/DA lookup on, miss=ACTION_TRAP, bridge method 0. */

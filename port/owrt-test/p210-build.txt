@@ -1,0 +1,49 @@
+==== p210 build record (M2/E5 H1/H2 guards: TX_FLOW fill/dump + three_tuple_enable) ====
+date: 2026-12-31 19:22:37 +0800
+source: port/xrdp/xrdp_m3_probe_main.c sha256=212861e1fee3a10ffa0c00a0d50496e0d0df2927d6fd79840b824fca24872792
+kernel build: make -C .../linux-6.18.69 M=port/xrdp MO=port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules (log port/owrt-test/logs/p210-m3-build.log)
+build rc: 0; main.c warnings: 0; log total warnings: 2 (vendor/modpost only)
+unstripped ko: port/xrdp/m3-build/xrdp_m3_probe.ko 7134216 B md5=2059888380062280b878d61f28c98d4e sha256=b73d4e42e0822bdbf387039af0badd8bca9d7263d578c683c280109743305046
+strip: aarch64-openwrt-linux-musl-strip --strip-debug
+stripped ko: port/xrdp/xrdp_m3_probe.p210.ko 1784480 B md5=39d4e18ccdbc4bc61b3185c775c24493 sha256=f3afd7045397118cf18a76cf68bd7bb8855cd907cf1f593b20d61d874178128a
+nm -u count: 154
+modinfo vermagic: 6.18.69 SMP mod_unload aarch64
+modinfo new parm: e5_3tup:int (0644 default 1); module params total: 126
+new symbols in ko: xrdp_m3_dbg_txflow_dump_fops, xrdp_m3_dbg_txflow_fill_fops, xrdp_m3_dbg_txflow_dump_read, xrdp_m3_dbg_txflow_fill_write (apply_3tup/txflow_format inlined); debugfs txflow_fill(0200)/txflow_dump(0444)
+new debugfs file strings present: txflow_fill, txflow_dump, valid_count, skipped_reserved; version string m3-2026-12-31-p210
+E5 defaults unchanged: e5_enable=0 default off; overlay enables e5_enable=1 ffc=1 def_flow_mode=1 def_flow_sel=0 def_flow_extra=0 m2_flow_sel_mask=0 tx_qos_map=1 e5_dir=1 e5_3tup=1
+
+==== base k618p209.elf: 43425800 B md5=e5e14feb606ff706a9e442dab8a94a72 sha256=1de82e752591d360f4aa0c8ac94601cfe5015cda5e5e789fa903fe3d521e1a3c
+     entries=801 real=800 raw=28885272 padded=28885504 slack=2684932
+==== p210: overlay p210_overlay/etc/modules.d/60-xrdp-m3 1372 B sha256=97d69dabb4c2503fe30b1e5a15c04359efe9be6cb1d223bf4204ec08286306bd
+       xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1 sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=1 arl_age_sec=300 bridge_iso_map=0x3f def_flow_mode=1 def_flow_sel=0 def_flow_extra=0 m2_flow_sel_mask=0 ffc=1 tx_qos_map=1 e5_enable=1 e5_ttl=0 e5_l2_dst_mac=00:e0:1a:5c:24:a6 e5_l2_src_mac=20:78:52:c9:7d:3c e5_phy_egress=0 e5_tx_flow=-1 e5_to_lan=1 e5_actions=0 e5_fwd_action=0 e5_qos_method=0 e5_tc=0 e5_l2_offset=18 e5_l2_hdr_size=14 e5_l2_tags=-1 e5_dir=1 e5_3tup=1
+     input xrdp xrdp_m3_probe.p210.ko 1784480 B sha256=f3afd7045397118cf18a76cf68bd7bb8855cd907cf1f593b20d61d874178128a
+     OUT k618p210.elf: 43425800 B md5=ce1305c895b0d4129902b6e6e1f49049 sha256=8f84bdfd9526f0635ff236adb067a93afc1280446203a5c2f23abf45e6a2adcf
+     OUT k618p210.dtb: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+     entries=801 real=800 raw=28891276 padded=28891648 slack=2678788
+     replaced etc/modules.d/60-xrdp-m3: 1182 -> 1372 sha256=97d69dabb4c2503fe30b1e5a15c04359efe9be6cb1d223bf4204ec08286306bd
+     embedded lib/modules/6.18.69/xrdp_m3_probe.ko: 1784480 B sha256=f3afd7045397118cf18a76cf68bd7bb8855cd907cf1f593b20d61d874178128a
+     raw/padded/slack: raw=28891276 padded=28891648 slack=2678788
+
+p210_build.py OK: k618p210 ELF+DTB (base p209 untouched)
+
+out sha256:
+8f84bdfd9526f0635ff236adb067a93afc1280446203a5c2f23abf45e6a2adcf  port/owrt-test/k618p210.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  port/owrt-test/k618p210.dtb
+8f84bdfd9526f0635ff236adb067a93afc1280446203a5c2f23abf45e6a2adcf  /mnt/c/tftproot/k618p210.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  /mnt/c/tftproot/k618p210.dtb
+out md5:
+ce1305c895b0d4129902b6e6e1f49049  port/owrt-test/k618p210.elf
+3e9ecab17c3cfdecfec12f151f0342bc  port/owrt-test/k618p210.dtb
+
+router /tmp/tftp:
+8f84bdfd9526f0635ff236adb067a93afc1280446203a5c2f23abf45e6a2adcf  k618p210.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  k618p210.dtb
+ce1305c895b0d4129902b6e6e1f49049  k618p210.elf
+3e9ecab17c3cfdecfec12f151f0342bc  k618p210.dtb
+-rw-r--r--    1 root     root          7661 Dec 31 19:21 k618p210.dtb
+-rw-r--r--    1 root     root      43425800 Dec 31 19:21 k618p210.elf
+
+base/previous unchanged verify:
+1de82e752591d360f4aa0c8ac94601cfe5015cda5e5e789fa903fe3d521e1a3c  k618p209.elf
+7b9aaa052ce1b05eb9f95bfd03fa00f0329ff9800c227d34f9af9fd750b20f7d  xrdp_m3_probe.p209.ko

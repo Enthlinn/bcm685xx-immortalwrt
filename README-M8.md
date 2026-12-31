@@ -4,7 +4,9 @@
 
 > 板级操作（CFE + TFTP 内存启动、串口、HA 智能插座、测试台）不在仓库内；全程**零 eMMC 写入**，实验结束 HA off。
 
-## 当前状态（截至 2026-12-31，镜像 p201）
+## 当前状态（截至 2027-01-01，镜像 p201 基线 + 硬件加速 p203–p216）
+
+- **硬件加速（p203–p216）**：**M1 ARL 学习/老化/station move/SFP vport0 学习已通过**（p203/p203a）；**LAN 跨 vport L2 硬件直转已通过**（p204e2/`ffc=1` 安全；p206 `bridge_iso_map=0x3f` + `tx_qos_map=1` 修复 DS QOS mapper 后，if14↔if20、if12↔if20 四方向各 5/5、入口 CPU 计数不增）；**M2 NATC flow offload（p207–p216）** 命中已通但硬件出口未通，根因收敛到 fw4 `results[2][15:8]==1` 闸门，暂停。完整报告/板测/镜像 md5 见 `docs/plans/M8-hwaccel-WRAPUP.md`；遗留：SFP vport0 L2 直转、未知 DA/FDB 同步、吞吐/CPU 占比量化。
 
 - **LAN/WAN0-RJ45 以太口**：已打通（`m3lan0/1/4` netdev ↔ lport port0/1/4 ↔ XLMAC / BBH_TX/RX ↔ QM/DS 表 ↔ RNR/XRDP host ring ↔ FPM 回收）。
   - bench 端口口径：外壳 LAN4=lport port1、LAN3=port2、LAN2=port3；外壳 LAN1(5G)=port4（XFI/BCM54991L，未做）；WAN0-RJ45=lport port0（`m3lan0`，通用 LAN/WAN 口，可入 `br-lan` 或当 WAN）。
@@ -39,12 +41,14 @@ SOURCE-PREP.md          项目准备/审计/事件总记录
 ## 构建方式
 
 - 驱动为外部内核模块，构建依靠 ImmortalWrt 6.18 构建树（`KDIR=immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69`）与 `vendor/broadcom-sdk`（未随本仓归档）。
-- 镜像打包：`port/owrt-test/p201_build.py` 以 `k618p190.elf` 为基础镜像，替换 `lib/modules/6.18.69/` 下的 `xrdp_m3_probe.ko`、`bcm_support_probe.ko`、`bcm_lport_phys.ko` 与 `etc/modules.d/60-xrdp-m3`（overlay）。ELF 镜像体积较大，不随本仓存放。
+- 镜像打包：p201 基线用 `port/owrt-test/p201_build.py`（base `k618p190.elf`）；硬件加速线用 `p203_build.py`…`p216_build.py` + 各自 `pNNN_overlay/`（p216 以 `k618p213.elf` 为 base，复用 `repack_m3.py`，替换 `xrdp_m3_probe.ko` 与 `etc/modules.d/60-xrdp-m3`，不改 DTB）。ELF 镜像体积较大，不随本仓存放。
 - 各阶段命令与参数见 `docs/plans/M8-sfp-sfp3-p201-code.md`、`docs/plans/M8-WRAPUP.md`、`docs/plans/M8-harness.md`。
 
 ## 关键文档
 
 - `docs/plans/M8-WRAPUP.md` — M8 总览与镜像/状态表
+- `docs/plans/M8-hwaccel-WRAPUP.md` — 硬件加速 p203–p216 收口报告（M1/L2 bridge/M2 NATC、板测证据、镜像 md5、遗留风险）
+- `docs/plans/M8-hwaccel-e5-rootcause.md` — M2/E5 NATC 命中无出口的固件级根因分析（fw4 结果闸门）
 - `docs/plans/M8-sfp-sfp2d-results.md` — p198 SFP AE10 link 打通
 - `docs/plans/M8-sfp-sfp3-p200-code.md` / `M8-sfp-sfp3-p200-results.md` — p200 RX 打通（XIF LLID/EPN 修正）
 - `docs/plans/M8-sfp-sfp3-p201-code.md` / `M8-sfp-sfp3-p201-results.md` — p201 TX US 路径 + 双向 ping + br-lan 桥接

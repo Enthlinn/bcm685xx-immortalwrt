@@ -1,0 +1,46 @@
+==== p209 build record (M2/E5 p209: NATC DS/US direction + SFP flow0 forw_mode) ====
+date: 2026-12-31 18:22:20 +0800
+source: port/xrdp/xrdp_m3_probe_main.c sha256=1c37eb0b1eb7e1f971147ae80bfef8131273a5ada89b614d97efe7913f47ec79
+        port/xrdp/xrdp_m3_sfp_dp.c  sha256=da0e996d93f49984888670d8398ae2cfaa1dd4e8024d4761e67a915d9773d96c
+kernel build: make -C .../linux-6.18.69 M=port/xrdp MO=port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules (log port/owrt-test/logs/p209-m3-build.log)
+build rc: 0; main.c warnings: 0; sfp_dp.c warnings: 0; log total warnings: 3 (vendor headers only)
+unstripped ko: port/xrdp/m3-build/xrdp_m3_probe.ko 7121464 B sha256=e66d31b3a503f89cb40dc444bfa6daccee393045615457ce0f29f14b96af58af
+strip: aarch64-openwrt-linux-musl-strip --strip-debug
+stripped ko: port/xrdp/xrdp_m3_probe.p209.ko 1778664 B md5=9c3b9a621b7950fba38bd29245c2ded5 sha256=7b9aaa052ce1b05eb9f95bfd03fa00f0329ff9800c227d34f9af9fd750b20f7d
+nm -u count: 154
+modinfo vermagic: 6.18.69 SMP mod_unload aarch64
+modinfo new parms: def_flow_extra:uint e5_dir:int
+module params total: 125
+
+==== base k618p208.elf: 43425800 B md5=464dd1ce378766dc4c99c0bb4e6b3ea2 sha256=3cd78c7c0e1cfda18873c6745297fcbd9940f20f9800b1b66ad8eef0549d6b7b
+     entries=801 real=800 raw=28883144 padded=28883456 slack=2686980
+==== p209: overlay p209_overlay/etc/modules.d/60-xrdp-m3 1182 B sha256=ebbef5078958786d2cd076676b4a4401fcdb73092f8ec95a26167566f0bf8b90
+       xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1 sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=1 arl_age_sec=300 bridge_iso_map=0x3f def_flow_mode=1 def_flow_sel=0 def_flow_extra=0 m2_flow_sel_mask=0 ffc=1 tx_qos_map=1 e5_enable=1 e5_ttl=0 e5_l2_dst_mac=00:e0:1a:5c:24:a6 e5_l2_src_mac=20:78:52:c9:7d:3c e5_phy_egress=0 e5_tx_flow=-1 e5_to_lan=1 e5_actions=0 e5_fwd_action=0 e5_qos_method=0 e5_tc=0 e5_l2_offset=18 e5_l2_hdr_size=14 e5_l2_tags=-1 e5_dir=1
+     input xrdp xrdp_m3_probe.p209.ko 1778664 B sha256=7b9aaa052ce1b05eb9f95bfd03fa00f0329ff9800c227d34f9af9fd750b20f7d
+     OUT k618p209.elf: 43425800 B md5=e5e14feb606ff706a9e442dab8a94a72 sha256=1de82e752591d360f4aa0c8ac94601cfe5015cda5e5e789fa903fe3d521e1a3c
+     OUT k618p209.dtb: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+     entries=801 real=800 raw=28885272 padded=28885504 slack=2684932
+     replaced etc/modules.d/60-xrdp-m3: 1151 -> 1182 sha256=ebbef5078958786d2cd076676b4a4401fcdb73092f8ec95a26167566f0bf8b90
+     embedded lib/modules/6.18.69/xrdp_m3_probe.ko: 1778664 B sha256=7b9aaa052ce1b05eb9f95bfd03fa00f0329ff9800c227d34f9af9fd750b20f7d
+     raw/padded/slack: raw=28885272 padded=28885504 slack=2684932
+
+p209_build.py OK: k618p209 ELF+DTB (base p208 untouched)
+
+out sha256:
+1de82e752591d360f4aa0c8ac94601cfe5015cda5e5e789fa903fe3d521e1a3c  port/owrt-test/k618p209.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  port/owrt-test/k618p209.dtb
+1de82e752591d360f4aa0c8ac94601cfe5015cda5e5e789fa903fe3d521e1a3c  /mnt/c/tftproot/k618p209.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  /mnt/c/tftproot/k618p209.dtb
+out md5:
+e5e14feb606ff706a9e442dab8a94a72  port/owrt-test/k618p209.elf
+3e9ecab17c3cfdecfec12f151f0342bc  port/owrt-test/k618p209.dtb
+
+router /tmp/tftp:
+1de82e752591d360f4aa0c8ac94601cfe5015cda5e5e789fa903fe3d521e1a3c  k618p209.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  k618p209.dtb
+-rw-r--r--    1 root     root          7661 Dec 31 18:22 k618p209.dtb
+-rw-r--r--    1 root     root      43425800 Dec 31 18:22 k618p209.elf
+
+base/previous unchanged verify:
+3cd78c7c0e1cfda18873c6745297fcbd9940f20f9800b1b66ad8eef0549d6b7b  k618p208.elf
+98bb7acea8bba6d36cdcbb1d1182bd5c03e68bfcafef0f6284484997493e2b29  xrdp_m3_probe.p208.ko

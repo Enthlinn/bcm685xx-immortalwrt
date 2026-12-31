@@ -1,0 +1,54 @@
+==== p214 build record (E5 single-variable matrix A/C/D/F/F2/B; new e5_fill_txf1 knob) ====
+date: 2026-12-31 21:38:59 +0800
+source: port/xrdp/xrdp_m3_probe_main.c sha256=e82e084b593cfb324a46f3aa726413ba7ad2e6bc826afbae7c449ef397b66178
+changes in main.c:
+  106: version m3-2026-12-31-p214
+  474-476: new module param e5_fill_txf1 (int default 0, 0644)
+  13355-13370: xrdp_m3_p214_fill_txf1(): write TX_FLOW[1] qptr=1 + VALID=1, readback, log `xrdp_m3: p214 txflow prefill: e5_fill_txf1=%d idx=1 valid=%u qptr=%u raw=%#x`; touches only idx1 (0/0x100/0x101/0x102/0x105 preserved)
+  13551-13552: at stage3 after xrdp_m3_apply_3tup(): if (e5_fill_txf1) xrdp_m3_p214_fill_txf1()
+  base/overlay otherwise identical to p213/p210; no data-path code changes; E5 default still off unless e5_enable=1
+kernel build: make -C .../linux-6.18.69 M=port/xrdp MO=port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules > logs/p214-m3-build.log
+build rc: 0; main.c warnings: 0 (log: 2 vendor include warnings + modpost missing MODULE_DESCRIPTION)
+unstripped ko: port/xrdp/m3-build/xrdp_m3_probe.ko 7144640 B md5=06c06a822402fa8aa4f0e0da1f58cf6e sha256=a883eda62da26a62505e75c1dc570526023c7c939da69a84af009d5252985df2
+strip: aarch64-openwrt-linux-musl-strip --strip-debug
+stripped ko: port/xrdp/xrdp_m3_probe.p214.ko 1789072 B md5=9e92298f0b635832eb7200b58ce23864 sha256=a3380389d3c3bbbc5a71227c55f1fcfce370a12c298b31b258787fc949fb679a
+nm -u count: 154
+strings: m3-2026-12-31-p214 present; `p214 txflow prefill` present; modinfo has parm e5_fill_txf1:int
+TX_FLOW idx formula (rootcause §13): idx = (to_lan | (tc<<4) | (egress_cpu_vport<<7) | ((tx_flow&1)<<8)) & 0x1ff
+  A: to_lan=1 tx_flow=2 actions=0 e5_fill_txf1=1 -> idx=1 (prefill raw 0x81)
+  C: to_lan=1 tx_flow=3 actions=0 -> idx=0x101 (baseline raw 0x80 valid qptr0)
+  D: to_lan=0 tx_flow=2 actions=4 -> idx=0; rdpa TTL -> RDD bit2 -> action table entry2=0x0b80
+  F: to_lan=0 tx_flow=2 actions=0x2000 -> idx=0; rdpa SPDSVC -> RDD bit3 -> entry3=0x12b0; 0x266c bit3 -> 0x2944
+  F2 optional: to_lan=0 tx_flow=2 actions=0x200 e5_dir=0 -> idx=0; dslite DS -> RDD bit13 DEFAULT -> entry13=0x1038
+  B: to_lan=0 tx_flow=3 actions=0 -> idx=0x100 (TX_FLOW[0x100]=0x40 INVALID; negative control)
+
+==== base k618p213.elf: 43425800 B md5=b48c64ace415346f9cea6aad607c5a20 sha256=0de8816b291789c933ce3159f2f7ae7492fd656bfc0b0fe0ec277809dbe2feb5
+     entries=801 real=800 raw=28895364 padded=28895744 slack=2674692
+     base embedded p213 ko sha256=1186ce45fb7235b2fee4aba0aceb48d90759103d102b6fc300df49b30d2bb075
+     base 60-xrdp-m3 sha256=97d69dabb4c2503fe30b1e5a15c04359efe9be6cb1d223bf4204ec08286306bd (== p213_overlay)
+
+p214A overlay 1612 B sha256=22f381abb9e806d8d73f35a06ff9dc2ed43dc43966715564c16967421cf4a086
+p214C overlay 1586 B sha256=7f65b7d681c71c05a36302c7d57a42bdca400e404691c466e8dbd4991d4a7f2c
+p214D overlay 1621 B sha256=5df737af4385592ca5ccd3efd92e14786ea9b68ddd14e98758e895366d00107f
+p214F overlay 1668 B sha256=c66ef6f8cbe64288fa6aa6ddd2a1c34464e7ab374d8b06ddd87207fe6efbd570
+p214F2 overlay 1672 B sha256=60b528518dd0bdce3637ce1c76db71abe3f493f726175e39885dc37bf04121a2
+p214B overlay 1614 B sha256=fbf998813395d27889ffbe398400b6528d8fd0c88a52b84c9dc66138d29cec37
+
+all variants embedded lib/modules/6.18.69/xrdp_m3_probe.ko: 1789072 B sha256=a3380389d3c3bbbc5a71227c55f1fcfce370a12c298b31b258787fc949fb679a
+all DTB 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+all ELF: 43425800 B entries=801 real=800 raw=28896xxx padded=28896256 slack=2674180
+
+A: raw=28896108 md5=951a8ff8c626da283cc23452040cf21c sha256=b05cdcbf4bb6091f463356c6479bb8dc33b33cf43e66e223525e0ef212d4b3af
+C: raw=28896084 md5=a0098a06228db6acc54f30544cbd34a9 sha256=65a1ed29ec946d142e4698f0d704c8d6adcf0afddd578f63b9b877ec4e9b2171
+D: raw=28896120 md5=54e243898854962aac890d06d69ef8f7 sha256=88e725aa93f1c238b6247007088fb349048299878809b3ece37bdcf068be418c
+F: raw=28896164 md5=4ec0bb7c6f8cadc6a0cdfd25a922916f sha256=0bac661b6f9ac0aa768c0a353940ce64d98cb22f6b00c3e11f502e78f108176e
+F2: raw=28896168 md5=e2f44eccf8d9a5f9d21f8a673e54c1c3 sha256=9f5ce75de485dc80713fb1adfc634c9a09865e0241007ecbb61be9a5fbc05d94
+B: raw=28896112 md5=c33d8e43f43caab05403c2f3136753f5 sha256=424f5f381dd72066032a518e14b067234372253830e59bf97d33e804b8cf2b80
+
+copy verification:
+  /mnt/c/tftproot/k618p214{A,C,D,F,F2,B}.elf/.dtb: cmp identical to port/owrt-test
+  192.168.6.2:/tmp/tftp/: pruned old own p206-p211, p212b/c/d1 (tmpfs was 100% full), then uploaded all 6 ELF+DTB;
+  sha256 verified for A/C/D/F/F2/B ELF; tmpfs 84% after upload.
+base p213 untouched: k618p213.elf sha256=0de8816b...2feb5; p213 ko sha=1186ce45...075.
+docs: docs/plans/M8-hwaccel-p214-results.md; docs/plans/M8-hwaccel-p213-results.md endianness corrected (action table big-endian u16).
+not on board, no commit, no eMMC writes.

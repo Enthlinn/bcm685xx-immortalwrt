@@ -1,0 +1,51 @@
+p216 build record (2027-01-01, M2/E5 P216-1/2/3)
+=================================================
+Source: /home/enthlinn/BGW320/port/xrdp/xrdp_m3_probe_main.c
+  version: m3-2026-12-31-p216 (XRD_M3_VERSION line 106)
+  main.c sha256: b27408d619868315ea1bb83be863c1f4e3484bf9b9b281f644369d928d8017c0
+
+Kernel module build (p216, full compile):
+  export PATH=/home/enthlinn/BGW320/immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin:$PATH
+  K=/home/enthlinn/BGW320/immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69
+  make -C $K M=/home/enthlinn/BGW320/port/xrdp MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules
+  log: logs/p216-m3-build.log sha256 f19cca6678209ce0dd6681928d3fa9f59b826317e094fbb94bab410db15ea53b
+  RC=0; main.c warning=0/error=0 (only vendor warnings + modpost MODULE_DESCRIPTION)
+  nm -u: 154 symbols (same p213/p214/p215 baseline)
+  unstripped: port/xrdp/m3-build/xrdp_m3_probe.ko 7169664 B
+    md5 0ebbc83101629d623ba922fc056aff7b
+    sha256 d9f80c6c29bf5a285a438101d6652f5a3c1074e70c995f4d2cc3772590bb222d
+
+Strip:
+  cp port/xrdp/m3-build/xrdp_m3_probe.ko port/xrdp/xrdp_m3_probe.p216.ko
+  aarch64-openwrt-linux-musl-strip --strip-debug port/xrdp/xrdp_m3_probe.p216.ko
+  stripped p216 ko: port/xrdp/xrdp_m3_probe.p216.ko 1799656 B
+    md5 53ed63fd61450fedee0720d35bd75e99
+    sha256 86f8aabf5071c8394503b1964d6886b792a27ced5ea5227552c3ba6824dd24a6
+
+p216 changes (line numbers in main.c after final edit):
+  - version: 106 -> m3-2026-12-31-p216
+  - param: 487 e5_queue (int, default -1, range -1..0x1ff; 0644)
+  - compose: 3000 fc.traffic_class=(u8)((e5_queue>=0?e5_queue:e5_tc)&0xff)
+  - addfwd log: 3117/3141 appends e5_queue_req/queue_byte24(res[4+24])/flow_tc(flow58>>4&7)
+  - read_state decoded: 3197 appends queue_byte24/flow58/flow59/flow_tc
+  - parser validation: 3748 e5_queue -1|0..0x1ff
+  - e5_dump_pb: 3938-4142 (packet buffer snapshot cores 4/5/6, 8x512B, W0..W3@+320..335,
+    results[0..7]@+352..383, flow bytes@+384..443); debugfs registration 5148 (0644)
+  - logs: m2_fc cfg 2779 appends e5_queue; DIAG M2 10895 appends e5_queue; m2 loaded 14360 appends e5_queue.
+
+p216 repack (base k618p213.elf sha256 0de8816b...feb5; DTB k618p213.dtb sha256 910816d4...29c5):
+  python3 port/owrt-test/p216_build.py (log logs/p216-repack.log; refuses overwrite; readback verifies
+  retained entries, embedded p216 ko sha 86f8aabf..., 60-xrdp-m3 and 02_network; base untouched)
+  p216_build.py sha256: 703fe9bad6224108f90b4e5d7e8de0ff8892635a1198ec9080de0a2e792a10f0
+  All variants embed identical stripped xrdp_m3_probe.p216.ko; DTB all = k618p213.dtb.
+
+  tag      overlay sha256 (60-xrdp-m3)                ELF md5                           ELF sha256                                                        raw/padded/slack
+  p216A    2dc803391fdebf8d0af88149a04476e8abb933453ea46e72c4a4ac3e61eebdea  35c39e578a398aaf01c8e4fd586c09e4  e6b4a2c669bce23d5135f99ac52afdf69b4292c0b9d4fb50f22cdd399b67ea16  28906144/28906496/2663940
+  p216Q0c  0c8d7158d34c8c2b79fb4a866093a6fbd148cb7089bfa89e63b70b85172c8b7e  b8b2a028ff0db74e2d8aa1aa558b87bb  5d2ab72f579e597005c551bfb82ccd5bc6ac3ac49797364446a53444e511a50e  28906140/28906496/2663940
+  p216Q1   86da6d725951a44444d00208eb158b4d905e311f57db342cc452b546555378b5  ab23222339956cecb8bbec06d7bff10e  cbbc57cb1552228f83383eea0bce4144813d644a3e3e48ba51be71096098b6ad  28906116/28906496/2663940
+  p216Q2   e9252fd242e1650b7a2bd0a30811656ec0c8cd104ede46f9406dbfe0fb52dc29  04c896e1e71e10dddac5cbb40c2c5621  abc8248c56696a6bbeeec10919667dd1b2c5fe3f131ab382fc35f9cb25685d4c  28906112/28906496/2663940
+  p216SPD  541226a2fcc298169c9a6849f53eedb870b666581755019ca7fe5ef6ef0f5841  4d8f66b68b4011362ad4a94423743b85  3be54f02c53a6aae7064c755aa0ae207b4005ed0ce26bef6623209ffb35a5eb8  28906192/28906496/2663940
+  p216P    2b88ef3ee0d8d01cb7f49d8761a82a3f4f02af61d8b119acd7a8ca05fd3acd8b  0d357701a3c8c25009452a5f49724857  0e83cca60d5811d3e9a704bd9063adbc96ba403b92805ed668256a32535a1c4f  28906172/28906496/2663940
+  All ELF size 43425800 B; DTB size 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5.
+  Embedded ko readback: all 1799656 B sha256 86f8aabf5071c8394503b1964d6886b792a27ced5ea5227552c3ba6824dd24a6.
+  Copied to /mnt/c/tftproot/ and router 192.168.6.2:/tmp/tftp/ (old p212/p214/p215 pruned on router).

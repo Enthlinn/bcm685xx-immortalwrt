@@ -432,9 +432,14 @@ void xrdp_m3_netdev_rx_one(unsigned int ring_id,
 
 	if (!info)
 		return;
+	/*
+	 * p203 M1: learn SA before the SFP demux can consume vport0 frames;
+	 * the hook only enqueues (mac, vid, vport) and never touches ARL in
+	 * RX context.  xrdp_m3_arl_learn_rx() validates data/size bounds.
+	 */
+	xrdp_m3_netdev_arl_hook(info);
 	if (xrdp_m3_sfp_rx_demux(ring_id, info, from_napi))
 		return;
-	xrdp_m3_netdev_arl_hook(info);
 	if (!info->data) {
 		atomic64_inc(&nd_raw_rx_bad);
 		return;

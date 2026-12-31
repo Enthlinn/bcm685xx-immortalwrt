@@ -1,0 +1,7 @@
+# BGW320-505 M8 p209 (p208 E5 knobs + NATC table direction ds/us + SFP flow0 forw_mode=flow)
+# addfwd [ds|us] ... selects table 0 (DS) or 1 (US); default token/dir e5_dir=1 (us, old behavior).
+# def_flow_mode=1 def_flow_sel=0 now also puts SFP flow0/vport0 (ctx_index 16) in forw_mode=flow
+# (def_flow_extra bit0 can select flow0 explicitly when def_flow_sel!=0); all 5 LAN flows also flow mode.
+# Rollback: e5_enable=0 (and/or ffc=0) returns to p206 L2-only behavior; def_flow_mode=0 = pkt mode.
+bcm_lport_phys
+xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1 sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=1 arl_age_sec=300 bridge_iso_map=0x3f def_flow_mode=1 def_flow_sel=0 def_flow_extra=0 m2_flow_sel_mask=0 ffc=1 tx_qos_map=1 e5_enable=1 e5_ttl=0 e5_l2_dst_mac=00:e0:1a:5c:24:a6 e5_l2_src_mac=20:78:52:c9:7d:3c e5_phy_egress=0 e5_tx_flow=-1 e5_to_lan=1 e5_actions=0 e5_fwd_action=0 e5_qos_method=0 e5_tc=0 e5_l2_offset=18 e5_l2_hdr_size=14 e5_l2_tags=-1 e5_dir=1

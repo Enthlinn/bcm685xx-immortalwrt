@@ -1,0 +1,8 @@
+# BGW320-505 M8 p215 variant p215HF -- H-F: p214A + e5_tx_flow=1 (to_lan=1; formula idx=byte58 bit0 | (tx_flow&1)<<8 = 0x101, baseline VALID qptr0)
+# Base: k618p213.elf + p215 ko (p214 E5 + p215 H-B/H-C/H-E/H-F knobs). Only listed variable differs from p214A/p214F.
+# H-B: e5_l2_hdr_size 14..74 now accepted (74 -> raw l2_size=60).
+# H-C: e5_redirect_mode (-1 default, 0 rollback, 1/2) writes runner DMEM 0x1bf9 on cores 4,5,6 (also debugfs redirect_mode).
+# H-F: addfwd log now prints flow58/flow59/tx_flow_idx(actual formula) and ssid; e5_ssid 0..15 new knob (e5_tc sets queue byte at flow offset 24).
+# Wait >=360s after sending packets before reading m2_natc hit/bytes (counter update latency 8-15s, observed up to ~300s).
+# p214A keeps e5_fill_txf1=1 (only writes TX_FLOW[1]); requested flow uses idx 0x101. addfwd log prints flow58=0x1 flow59=0x1 tx_flow_idx=0x101.
+xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1 sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=1 arl_age_sec=300 bridge_iso_map=0x3f def_flow_mode=1 def_flow_sel=0 def_flow_extra=0 m2_flow_sel_mask=0 ffc=1 tx_qos_map=1 e5_enable=1 e5_ttl=0 e5_l2_dst_mac=00:e0:1a:5c:24:a6 e5_l2_src_mac=20:78:52:c9:7d:3c e5_phy_egress=0 e5_tx_flow=1 e5_to_lan=1 e5_actions=0 e5_fwd_action=0 e5_qos_method=0 e5_tc=0 e5_l2_offset=18 e5_l2_hdr_size=14 e5_l2_tags=-1 e5_dir=1 e5_3tup=1 e5_fill_txf1=1 e5_redirect_mode=-1 e5_ssid=0 

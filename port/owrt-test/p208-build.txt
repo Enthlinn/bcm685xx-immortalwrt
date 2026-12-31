@@ -1,0 +1,44 @@
+==== p208 build record (M2/E5 p208: phy_egress=eth_lan + E5 knobs) ====
+date: 2026-12-31 14:55:59 +0800
+source: port/xrdp/xrdp_m3_probe_main.c sha256=0bb39bce2948e8dda299627aa1872fc29ab5d137ffcb0e64c855b896c615e76a
+kernel build: make -C .../linux-6.18.69 M=port/xrdp MO=port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules (log port/owrt-test/logs/p208-m3-build.log)
+build rc: 0; main.c warnings: 0; log total warnings: 197
+unstripped ko: port/xrdp/m3-build/xrdp_m3_probe.ko 7118072 B sha256=87bf56eb71b93996f0eb7030abb9ab182c9c78ca34573cfbb94a9e0ab73d9aa6
+strip: aarch64-openwrt-linux-musl-strip --strip-debug
+stripped ko: port/xrdp/xrdp_m3_probe.p208.ko 1776568 B md5=7c8053ed5c3118bed33ba550c3b04a65 sha256=98bb7acea8bba6d36cdcbb1d1182bd5c03e68bfcafef0f6284484997493e2b29
+nm -u count: 154
+modinfo vermagic: 6.18.69 SMP mod_unload aarch64
+modinfo parms (E5): e5_enable: (int) e5_ttl: (int) e5_l2_dst_mac: (charp) e5_l2_src_mac: (charp) e5_phy_egress: (int) e5_tx_flow: (int) e5_to_lan: (int) e5_actions: (int) e5_fwd_action: (int) e5_qos_method: (int) e5_tc: (int) e5_l2_offset: (int) e5_l2_hdr_size: (int) e5_l2_tags: (int) 
+
+==== base k618p207.elf: 43425800 B sha256=aa03d8134ec92108b19897939f9fb6ac4de9cf1c49c8fe05ffe02bfbf0712093
+     entries=801 real=800 raw=28877588 padded=28877824 slack=2692612
+==== p208: overlay p208_overlay/etc/modules.d/60-xrdp-m3 1151 B sha256=2594967a9ba79284345363aed9019e004c9d68ab2bae07da4614340bb30d8e09
+       xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1 sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=1 arl_age_sec=300 bridge_iso_map=0x3f def_flow_mode=1 def_flow_sel=0 m2_flow_sel_mask=0 ffc=1 tx_qos_map=1 e5_enable=1 e5_ttl=0 e5_l2_dst_mac=00:e0:1a:5c:24:a6 e5_l2_src_mac=20:78:52:c9:7d:3c e5_phy_egress=0 e5_tx_flow=-1 e5_to_lan=1 e5_actions=0 e5_fwd_action=0 e5_qos_method=0 e5_tc=0 e5_l2_offset=18 e5_l2_hdr_size=14 e5_l2_tags=-1
+     input xrdp xrdp_m3_probe.p208.ko 1776568 B sha256=98bb7acea8bba6d36cdcbb1d1182bd5c03e68bfcafef0f6284484997493e2b29
+     OUT k618p208.elf: 43425800 B md5=464dd1ce378766dc4c99c0bb4e6b3ea2 sha256=3cd78c7c0e1cfda18873c6745297fcbd9940f20f9800b1b66ad8eef0549d6b7b
+     OUT k618p208.dtb: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+     entries=801 real=800 raw=28883144 padded=28883456 slack=2686980
+     replaced etc/modules.d/60-xrdp-m3: 977 -> 1151 sha256=2594967a9ba79284345363aed9019e004c9d68ab2bae07da4614340bb30d8e09
+     embedded lib/modules/6.18.69/xrdp_m3_probe.ko: 1776568 B sha256=98bb7acea8bba6d36cdcbb1d1182bd5c03e68bfcafef0f6284484997493e2b29
+     raw/padded/slack: raw=28883144 padded=28883456 slack=2686980
+
+p208_build.py OK: k618p208 ELF+DTB (base p207 untouched)
+
+out sha256:
+3cd78c7c0e1cfda18873c6745297fcbd9940f20f9800b1b66ad8eef0549d6b7b  port/owrt-test/k618p208.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  port/owrt-test/k618p208.dtb
+3cd78c7c0e1cfda18873c6745297fcbd9940f20f9800b1b66ad8eef0549d6b7b  /mnt/c/tftproot/k618p208.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  /mnt/c/tftproot/k618p208.dtb
+out md5:
+464dd1ce378766dc4c99c0bb4e6b3ea2  port/owrt-test/k618p208.elf
+3e9ecab17c3cfdecfec12f151f0342bc  port/owrt-test/k618p208.dtb
+
+router /tmp/tftp:
+3cd78c7c0e1cfda18873c6745297fcbd9940f20f9800b1b66ad8eef0549d6b7b  k618p208.elf
+910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  k618p208.dtb
+-rw-r--r--    1 root     root          7661 Dec 31 14:54 k618p208.dtb
+-rw-r--r--    1 root     root      43425800 Dec 31 14:54 k618p208.elf
+
+base/previous unchanged verify:
+aa03d8134ec92108b19897939f9fb6ac4de9cf1c49c8fe05ffe02bfbf0712093  k618p207.elf
+0b3b2812d66a911099f7951728d15e1c7bf554d0e6b2d42ed6ef989625b60a6b  xrdp_m3_probe.p207.ko
