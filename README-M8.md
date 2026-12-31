@@ -6,7 +6,7 @@
 
 ## 当前状态（截至 2027-01-01，镜像 p201 基线 + 硬件加速 p203–p216）
 
-- **硬件加速（p203–p216）**：**M1 ARL 学习/老化/station move/SFP vport0 学习已通过**（p203/p203a）；**LAN 跨 vport L2 硬件直转已通过**（p204e2/`ffc=1` 安全；p206 `bridge_iso_map=0x3f` + `tx_qos_map=1` 修复 DS QOS mapper 后，if14↔if20、if12↔if20 四方向各 5/5、入口 CPU 计数不增）；**M2 NATC flow offload（p207–p216）** 命中已通但硬件出口未通，根因收敛到 fw4 `results[2][15:8]==1` 闸门，暂停。完整报告/板测/镜像 md5 见 `docs/plans/M8-hwaccel-WRAPUP.md`；遗留：SFP vport0 L2 直转、未知 DA/FDB 同步、吞吐/CPU 占比量化。
+- **硬件加速（p203–p216）**：**M1 ARL 学习/老化/station move/SFP vport0 学习已通过**（p203/p203a）；**LAN 跨 vport L2 硬件直转已通过**（p204e2/`ffc=1` 安全；p206 `bridge_iso_map=0x3f` + `tx_qos_map=1` 修复 DS QOS mapper 后，if14↔if20、if12↔if20 四方向各 5/5、入口 CPU 计数不增；**吞吐 909–917 Mbps（线速 ~948–956 Mbps）、CPU idle 99.5%/softirq 0%/IRQ36 仅背景、netdev 0**；CPU 桥接对照 p206c0 839–903 Mbps、~0.5 核、IRQ36 ~3.7k/s）；**M2 NATC flow offload（p207–p216）** 命中已通但硬件出口未通，根因收敛到 fw4 `results[2][15:8]==1` 闸门，暂停。完整报告/板测/镜像 md5 见 `docs/plans/M8-hwaccel-WRAPUP.md` 与 `M8-hwaccel-perf-results.md`；遗留：SFP vport0 L2 直转、未知 DA/FDB 同步、多口/2.5G/10G 量化。
 
 - **LAN/WAN0-RJ45 以太口**：已打通（`m3lan0/1/4` netdev ↔ lport port0/1/4 ↔ XLMAC / BBH_TX/RX ↔ QM/DS 表 ↔ RNR/XRDP host ring ↔ FPM 回收）。
   - bench 端口口径：外壳 LAN4=lport port1、LAN3=port2、LAN2=port3；外壳 LAN1(5G)=port4（XFI/BCM54991L，未做）；WAN0-RJ45=lport port0（`m3lan0`，通用 LAN/WAN 口，可入 `br-lan` 或当 WAN）。
@@ -48,6 +48,7 @@ SOURCE-PREP.md          项目准备/审计/事件总记录
 
 - `docs/plans/M8-WRAPUP.md` — M8 总览与镜像/状态表
 - `docs/plans/M8-hwaccel-WRAPUP.md` — 硬件加速 p203–p216 收口报告（M1/L2 bridge/M2 NATC、板测证据、镜像 md5、遗留风险）
+- `docs/plans/M8-hwaccel-perf-results.md` — p206 / p206c0 L2 硬件桥吞吐与 CPU 绕过量化（方法、全表、未知 DA、局限）
 - `docs/plans/M8-hwaccel-e5-rootcause.md` — M2/E5 NATC 命中无出口的固件级根因分析（fw4 结果闸门）
 - `docs/plans/M8-sfp-sfp2d-results.md` — p198 SFP AE10 link 打通
 - `docs/plans/M8-sfp-sfp3-p200-code.md` / `M8-sfp-sfp3-p200-results.md` — p200 RX 打通（XIF LLID/EPN 修正）

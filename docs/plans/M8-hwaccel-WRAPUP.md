@@ -10,11 +10,12 @@
 
 - **已落地并板测通过**：
   1. **M1 ARL 软件学习/老化/station move/SFP vport0 学习**（p203、p203a，`arl_learn=1 arl_age_sec=300`；p203a 用 30 s 验证老化删除/活跃保持/重学；静态项 pinned 保护代码保留，但板测未加静态项，`static_kept` 未实测）。
-  2. **L2 硬件桥直转**：`bridge_iso_map=0x3f`（bridge hash `port_isolation_map` + vport `egress_isolation_map`）+ p206 修复 **DS TX QOS mapper**（`tx_qos_map=1`，为 LAN DS `TX_FLOW_TABLE[0x100|vport]` 分配 qos table、建立 TC/PBIT→QM queue 映射）后，p206 四方向 `if14↔if20`、`if12↔if20` 目标 pktmon 各 5/5 命中，入口 netdev/CPU reason 不随数据帧增长，`Rx#=0`，`various[80/81]=0`。
+  2. **L2 硬件桥直转**：`bridge_iso_map=0x3f`（bridge hash `port_isolation_map` + vport `egress_isolation_map`）+ p206 修复 **DS TX QOS mapper**（`tx_qos_map=1`，为 LAN DS `TX_FLOW_TABLE[0x100|vport]` 分配 qos table、建立 TC/PBIT→QM queue 映射）后，p206 四方向 `if14↔if20`、`if12↔if20` 目标 pktmon 各 5/5 命中，入口 netdev/CPU reason 不随数据帧增长，`Rx#=0`，`various[80/81]=0`。**吞吐/CPU 绕过量化（2027-01-01）**：硬件路径 909–917 Mbps（pps 77.2–77.9k，线速约 948–956 Mbps），CPU idle 99.5%、softirq 0%、IRQ36 仅背景（+1~5/32s）、netdev 0；对照 CPU 桥接（p206c0 `arl_learn=0`）839–903 Mbps、idle 86–88%、softirq ~7.1%、IRQ36 ~3.7k/s、约 0.5 核。
   3. **E1 `ffc=1` 安全性**：p204e2 在 cores 4..15 共 12 核写入 `SYS_CONF byte4=0x80`，读回一致，0 Oops。
   4. **NATC flow-cache 命中**：p204e2/p207c/p209–p216 均能 `addfwd` 并命中（`hit=30 bytes=1920`，DS 表；US 表 p208 也命中）；计数更新有 **8–15 s（最长 ~300 s）延迟**，早先"立即读 hit=0"结论已更正。
+- **L2 吞吐量化（p206 / p206c0，2027-01-01）**：硬件 L2 桥（p206，`bridge_iso_map=0x3f arl_learn=1`，ARL 4 项）30 s 1472B UDP 三连 **909.36 / 909.86 / 916.84 Mbps**（均值 912.02，pps 77,221–77,857，线速约 **947.7–955.6 Mbps**），host `srcTx=dstRx` 0 丢包；板端 `m3lan0/1/4 rx=0`、`br-lan rx=0`、`m2_fc` 仅背景 +4~8、IRQ36 仅 +1~5/32.5s、`softirq=0.00%`、CPU idle **99.48–99.56%**（=空载 99.56%）。CPU 桥接对照（p206c0 overlay-only `arl_learn=0`，ARL 空）：**839.51 / 902.19 / 903.07 Mbps**（后两次 ~903），CPU idle **86.34–87.60%**、softirq **6.81–7.38%**、sys 5.38–6.13%、busy ~13%（约 **0.5 核**）、IRQ36 **~3,441–3,726/s**（约 21 包/中断）、每包约 6.8 µs 单核；未知 DA 仅 `m3lan0 rx`/`reason[17]`（5 帧，r16 不变，pktmon if20=0 为 NIC MAC 过滤，未观察到 CPU 泛洪）。详见 `docs/plans/M8-hwaccel-perf-results.md`。
 - **已收敛但暂停**：NATC 命中后 **无硬件出口/L2 重写帧**。p211–p216 排除了 queue（8-bit 截断与 0/1/2/12）、TX_FLOW valid 预填（H1/H2）、SPDSVC 分支（p216SPD）、pkt mode（p216P）、TC/flows、l2_hdr_size、redirect_mode、TX_FLOW 索引等；根因收敛到 fw4 公共尾闸门 `results[2][15:8]==1`（0x2674）——NATC 命中只写 `results[2]=0x80000000`，fw4 内未见写 `0x00000100` / cmd=1 发帧路径，`0x278c` 后续无可见出口。按 U-A 记录，**M2/E5 暂停**，留作后续固件级/其他出帧入口研究。
-- **未完成/风险**：SFP vport0 的 L2 硬件直转未通（p206 只打通 LAN vport1/2/5，bridge hash 只有 vport1..5 五条、**无 vport0**）；未知 DA/FDB 同步未实现（仅学习已知 SA/DA 路径，未知 DA 仍 trap 到 CPU）；吞吐/CPU 占比量化仅 p206 替代法 board→Win 77.5 Mbps（无直接可比脚本），需 board-b1/后续补测。
+- **未完成/风险**：SFP vport0 的 L2 硬件直转未通（p206 只打通 LAN vport1/2/5，bridge hash 只有 vport1..5 五条、**无 vport0**）；未知 DA/FDB 同步未实现（仅学习已知 SA/DA 路径，未知 DA 仍 trap 到 CPU，仅 `m3lan0 rx`/reason17）；吞吐/CPU 占比量化已量化（见 `M8-hwaccel-perf-results.md`：硬件路径 909–917 Mbps / idle 99.5% / IRQ36 仅背景 vs CPU 桥 839–903 Mbps / idle 86–88% / ~0.5 核），仍缺多口并发、2.5G/10G 量化与真实 `bridge_iso_map=0` 可控软件桥对照。
 
 ## 1. 背景与设计基座
 
@@ -119,6 +120,7 @@
 | **p214** | E5 单变量矩阵（TX_FLOW idx/actions） | 6 变体全 hit=30、0 出口/无 trap；动作码映射确认 | A/B/C/D/F/F2 全 hit=30 bytes=1920；action 8 未映射→0，2=POLICER、4=TTL、0x20=NAT、0x2000=SPDSVC→RDD bit3；0x200=NAT default 仅 DS | `M8-hwaccel-p214-results.md`；`logs/p214-*` |
 | **p215** | H-B/C/E/F 单变量 | 6 变体全 hit=30、0 出口、无 trap；根因修正 | l2=74/redirect_mode 1,2/SPDSVC/tx_flow=1/tc1 ssid1 全无出口；固件 `0x2e8c` 误认作废；`0x2674` 闸门 `results[2][15:8]==1` 定位；NATC hit 只写 0x80000000 | `M8-hwaccel-p215-results.md`；`M8-hwaccel-e5-rootcause.md §17`；`logs/p215-*` |
 | **p216** | P216-1 queue / P216-2 现场 dump / P216-3 公共尾 | 全部无出口；确认 U-A | 6 变体 A/Q0c/Q1/Q2/SPD/P 均 hit=30 bytes=1920、0 出口、0 重写、0 BBH +30；`e5_queue=0x10c` 截断为 `0x0c`、decoded tc=12；Q1/Q2 tc=1/2；SPD actions=0x2000、P pkt mode 均不改变；`e5_dump_pb` 只扫到背景缓冲（res2=0x29010000/0x80），未见 0x80000000/0x100；0 M3 Oops | `M8-hwaccel-p216-results.md`；`logs/p216-*` |
+| **p206 / p206c0** | L2 硬件桥吞吐与 CPU 绕过量化（2027-01-01） | **通过：硬件路径接近线速且 CPU/IRQ/netdev 完全绕过；CPU 路径 ~0.5 核** | 硬件三连 909.36/909.86/916.84 Mbps（pps 77.2–77.9k，线速 948–956 Mbps），idle 99.48–99.56%、softirq 0%、IRQ36 +1~5/32.5s、netdev rx=0、0 丢包；CPU 桥（p206c0 `arl_learn=0`）839.51/902.19/903.07 Mbps（后两次 ~903），idle 86.34–87.60%、softirq 6.81–7.38%、IRQ36 ~3.4–3.7k/s、~0.5 核；未知 DA 仅 `m3lan0 rx`/reason17（r16 不变）；0 Oops，HA off W=0 | `M8-hwaccel-perf-results.md`；`M8-b1-results.md §8.19`；`logs/hwperf-*` |
 
 **板测元结论**：
 - p206 之前 E3b 失败由两层问题叠成：缺 vport 隔离 map（p204/p205 部分修复）与 **DS TX QOS mapper 未初始化**（p206 真正修复）。
@@ -242,7 +244,7 @@
    - 修复 `m2_natc` 的 `del`/同 key 重加只删最近一条的已知限制；复核 `queue_byte24=224` debug 字段偏移（p216 文档 §7.3 第 4 点）。
 2. **SFP vport0 L2 硬件直转未通**：p206 只验证 LAN vport1/2/5（bridge hash 只有 vport1..5 五条，无 vport0）；`M8-hwaccel-p205-results.md` V0 确认缺 vport0 项。需补 vport0 bridge hash + 隔离 map + US/DS 路径验证（p209 已使 SFP flow0 `forw_mode=flow`，但未完成桥接）。
 3. **未知 DA/FDB 同步**：M1 只学习 SA + 配套 da_fwd ARL；未知 DA 仍 trap 到 CPU 做软件桥/ARP；未实现 FDB 同步到 ARL / 泛洪控制。ARP 广播在 p205 期间观察到动态 `.77` 需要静态邻居（桥泛洪/ARP trap 行为待定）。
-4. **吞吐/CPU 占比量化**：p206 仅替代法 board→Win 77.5 Mbps（无 `p187_perf`/p202 吞吐脚本，背景 WiFi 泛洪大）；需 board-b1 在安静环境补跑 iperf/pktgen 与 CPU 占比（含硬件 FWD 后 CPU 空闲对比）。
+4. **吞吐/CPU 占比量化**：**已量化（2027-01-01，见 `M8-hwaccel-perf-results.md`）**：硬件路径 909–917 Mbps（pps 77.2–77.9k，线速 ~948–956 Mbps）、CPU idle 99.5%/softirq 0%/IRQ36 仅背景、netdev 0；CPU 桥接（p206c0）839–903 Mbps、idle 86–88%、softirq ~7.1%、IRQ36 ~3.7k/s、~0.5 核；未知 DA 仅 `m3lan0 rx`/reason17。剩余：多口并发（port0/1/2/4/SFP）、2.5G/10G 场景、真实 `bridge_iso_map=0` 可控软件桥对照，以及温度/功耗（当前 `temp=NA`）。
 5. **计量与日志**：HA metering W 在 p204/p205/p207/p208/p215/p216 多轮不归零（6–13 mA），entity/siblings/ping 已 off，属台架问题待查；dmesg marker 被启动日志覆盖（可提高 loglevel/提前打印或依赖 ko md5）。
 6. **运行期配置**：`arl_learn=1` 默认关闭，生产镜像需在 overlay 显式开启（p203/p203a/p204+ overlay 已带 `arl_learn=1 arl_age_sec=300`）；`bridge_iso_map=0x3f`、`tx_qos_map=1` 为 L2 直转必需；E5 参数必须保持默认关闭，避免影响 L2 路径。
 
@@ -260,6 +262,7 @@
 | `docs/plans/M8-hwaccel-e3b-results.md`、`M8-hwaccel-e3b2-results.md`、`M8-hwaccel-e3b3-results.md`、`p205-results.md`、`p206-results.md` | E3b p204/p204b0/p205 诊断、p206 QOS 修复与通过 |
 | `docs/plans/M8-hwaccel-e5-results.md`、`M8-hwaccel-e5-rootcause.md` | E5 p207–p216 全记录与固件反汇编根因（U-A） |
 | `docs/plans/M8-hwaccel-p209-results.md` … `p216-results.md` | p209–p216 各轮板测（DS/US、txflow、DMEM、单变量矩阵、e5_dump_pb） |
+| `docs/plans/M8-hwaccel-perf-results.md` | p206 / p206c0 L2 硬件桥吞吐与 CPU 绕过量化（方法、全表、未知 DA、局限） |
 | `docs/plans/M8-b1-results.md` | M8 板测总表（§4 含 p201–p216；§8.7–8.13 索引） |
 | `docs/plans/M8-WRAPUP.md` | M8 总收尾入口（状态/表格/续做提示） |
 | `docs/plans/M8-dp3b-design.md`、`M8-dp4-results.md`、`M8-sfp-*.md` | 前置：ARL/静态组播、DP4 TX/FPM、SFP+ AE10 |

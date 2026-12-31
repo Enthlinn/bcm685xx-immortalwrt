@@ -1293,3 +1293,119 @@ pd 位于 +320..335 = `RDD_PROCESSING_RX_DESCRIPTOR_DTS`（`rdd_data_structures_
 - `port/rdpa-core/rdd/rdd_ip_class.c`（compose 132-251 / 364）、`rdd_ip_class_ex.c:377-425,594-620`
 - `vendor/crysister/bcm685xx-packages/bcm6856-rnr-offload/runner/rnr_natc_fastpath.S`、`rnr_host_bridge.S`（BB 语义对照）
 - 闭合站点的 fw4 反汇编：0x0398–0x03e8、0x04a0–0x04c0、0x0504–0x0524、0x06f0–0x0738、0x07d0–0x083c
+
+## 18. 定向问答：`bclr` 语义、`r21` 指向、hit/miss 分支与 gate 条件（2027-01-01）
+
+> 证据：`/tmp/fw4.new.dis`（同 `/tmp/fw4.dis`）、`port/rdpa-core/rdd/rdd_data_structures_auto.h`、
+> `vendor/crysister/bcm685xx-packages/bcm6856-rnr-offload/runner/rnr_natc_fastpath.S`（6856 同指令集 clean-room 参考）、
+> `port/owrt-test/logs/p213-dmem.txt`。只追加本节。
+
+### 18.1 `bclr rA,bit,+off` / `bset rA,bit,+off` 语义（= bit 测试分支，**不修改 rA**）
+
+**结论**：`bclr rA,bit,off`：若 rA 的该位为 **0** 则分支；`bset rA,bit,off`：若该位为 **1** 则分支。
+目标字节地址 = 本指令地址 + off*4（实测：0x2a20+17*4=0x2a64；0x2a8c-26*4=0x2a24）。
+0x0A 编码中 `inv`（bit21）区分 bset/bclr；`rnr-asm.py` 对这个分支助记符与 6856 源码用法一致。
+
+**证明（fw4 内自洽的一对）**：
+- `0x2a18 ld.w r20,[r21]` → `0x2a20 bclr r20,30,+17` → **0x2a64**；若未分支直落 **0x2a24**。
+- `0x2a64..0x2a8c` 是“第二次查找”：把 `[r14+4]` 改成 `0x8028`（0x2a70–0x2a74）、再 `0x2a78 natc_lkp.sync`、再 `0x2a84 ld.w r20,[r21]`、
+  `0x2a8c bset r20,30,-26` → **0x2a24**；若未分支直落 **0x2a90**（cache-fill/miss 初始化）。
+- 两次判断是对同一结果字 bit30 的互斥处理：第一次“bit30 为零 → 去 0x2a64（再查/补表）”，第二次“bit30 为一 → 回 0x2a24（命中收尾）”。
+  不可能反过来（否则 0x2a8c 的 bset 会把 0x2a90 变成“命中收尾”，逻辑颠倒）。
+
+**6856 同指令集对照（独立证据，`rnr_natc_fastpath.S`）**：
+- IPv4：`:681 natc_lkp.sync r14,r13; :686 ld.w r8,[FP_NATC_OUT+0]; :688 bset.0 r8,30,fp_v4_hit_ok; :689 jmp.0 fp_miss_slow`。
+- IPv6：`:1107 ld.w r8,[FP_NATC_OUT+0]; :1109 bclr.0 r8,30,fp_v6_miss_slow`（bit30=0 → miss）。
+→ `bset` 在 bit=1 时跳“hit_ok”，`bclr` 在 bit=0 时跳“miss_slow”。与上述一致。
+
+### 18.2 `r21` 指向哪里；bit30 由谁置位
+
+**r21 = packet buffer + 0x180 = 384 = `contexts_list[0]`**（`RDD_PACKET_BUFFER_DTS:5857-5916`）。
+- 依据：`0x29cc ld.h r20,[r19+2]`；`r19` 在 0x29b4 入口时 = **0x1be8 = `NAT_CACHE_CFG_ENTRY`**（0x18b4 延迟槽 `movi r19,0x1be8`）。
+  p213 的 dmem 实测该 8 字节为 `01 68 01 80 00 b8 04 00`：
+  - `+0 = 0x0168 (360)` → `r15`（0x29b8 `ld.h r15,[r19+0]`）→ 后文 `st.w r8,[r16+r15]` 写的就是 **`results[2]`**（`RDD_PACKET_BUFFER` 384−32=352 起为 classification_results，+8=360）；
+  - `+2 = 0x0180 (384)` → **r21**（0x29cc 载入；0x29dc `adds r21,r20,r16`）；
+  - `+4 = 0x00b8 (184)` → r14 = 请求/键区（`0x29c4`；随后 0x29d8–0x2a08 写 20B 查询描述符 + 16B key）；
+  - `+6 = 0x0004`（本路径未用）。
+- `0x2a0c natc_lkp.sync r14, r21`：r14=查找请求（key 在 packet+184），r21=结果/上下文输出地址（packet+384）。
+  引擎把查到的 64B 结果写到 **r21**，即 `contexts_list[0..63]`，其中字0 = `RDD_FLOW_CACHE_CONTEXT_ENTRY_DTS.natc_control`
+  （`rdd_data_structures_auto.h:9834-9839`），位域按 `RDD_NATC_CONTROL_ENTRY_DTS`（`:13117-13141`）：**bit31 done、bit30 natc_hit、bit29 cache_hit**、has_iter、hash_val。
+  这也与后续 fw4 的读取偏移完全吻合：`[406]=r21+22`=actions、`[408]=+24`=queue、`[442]=+58`=to_lan/tx_flow。
+- **bit30 由查找引擎（硬件）写入**，不是 host 写表项能控制的值：6856 源码 `FP_NATC_OUT` 注释即 `4 B ctrl + 24 B res`，且 `natc_lkp.sync` 后立即
+  `ld.w r8,[FP_NATC_OUT+0]; bset r8,30`；`RDD_NATC_CONTROL_ENTRY` 字段名 `natc_hit`。
+  host 侧的 64B 行 = `natc_result_entry_t{natc_control(4B 包装, 实测=命中计数 30=0x1e000000 大端); flow_cache_context}`；
+  包装字与输出区 `[r21]` 不是同一个字（输出区是 flow context 的 word0），**因此 host 改表项 word0（包装）不影响 `[r21]` bit30**。
+
+### 18.3 按代码推演：p216 的命中包走了哪支；gate 何时能过
+
+1) **走了 0x2a24 直落分支**（不是 0x2a64）：p209–p216 各轮 `hit=30/bytes=1920`（命中计数/64B 字节），说明表项在
+   `natc_lkp.sync` 中确实**命中** → 输出 `[r21]` 的 `natc_control` bit30=1 → `0x2a20 bclr` **不跳** → 0x2a24。
+   若 bit30=0（未命中），应走 0x2a64；但那样 `hit` 不会增长。因此“未命中”与“hit=30”不能同时成立。
+2) 0x2a24 → `0x2a28 movi.hi.z r8,0x8000` → `0x2a2c st.w r8,[r16+r15]` → **`results[2]=0x80000000`**
+   → 0x2a30–0x2a54（`[r16+161]`+0xa8/0xac 的两次 `op=0xeb`，未定义指令）→ `0x2a60 jmp.0 0x29c0`。
+   - **U-18a**：`jmp.0 0x29c0` 回跳时 r19 已在 0x29d0 被改（1-bit ext 后 `shli 27`，值为 0 或 0x08000000），
+     回 0x29c0 后 `ld.h r14,[r19+4]` 不再是 0x1be8 模板 —— 除非 `op=0xeb` 是控制流/恢复指令，否则这是不可持续循环。
+     这条回边与 `op=0xeb` 的真实语义是本节最大未知；也提示 “hit=30” 可能是**单包循环触发多次查表**（若实验只发 1 个包）。
+     需从 p209–p216 日志确认发包数：若 1 包 → hit 计数由循环产生，0x2a24 分支真的执行且回跳；若 30 包 → 每包 1 次查表。
+3) 反正最终回到主分派（0x1dc0）：`results[2]=0x80000000` 有 bit31=1 → 走 flow 分派 0x1dcc–0x1e2c → `jmp.0 0x266c`；
+   `0x2674 ext r8,r30,8,8,0` 取 `[15:8]`=0 → `cmpi 1` 不等 → `0x2680 ext r20,r30,8,0,0`（=0）→ `0x2684 jmp.1 0x2380` → 0x2380 段 → 公共尾 0x263c（cmd=9 + ctx_sleep + cmd=8 reorder）。
+   **观察结果“r56=0（未 trap）、无出口帧”与此路径完全一致**。
+4) **gate（0x267c 跳 0x278c）通过的条件 = `results[2][15:8]==1`**；fw4 内写这个值的只有 **miss/cache-fill 路径**：
+   - `0x2b10 movi r8,0x0129` → `0x2b14 st.w r8,[r16+r15]` → results[2]=0x0129（[15:8]=1）；
+   - `0x2b74 movi r14,0x010c` → `0x2b7c st.w r14,[r16+r15]` → results[2]=0x010c（[15:8]=1）。
+   （另有 `0x2c60/0x2c64` 写 `0x80000000` 到 `[r16+r18]`，r18=1 处为 gate 外的分支，U。）
+5) 因此：**“flow 命中 → gate 过”从代码上不成立**（命中写 0x80000000，[15:8]=0，必走 0x2380；gate 过的 0x278c 是 miss/rule-based 路径的出口）。
+   - host 不能直接构造“让 0x2a64 成立（bit30=0）”的命中条目：bit30 是查找引擎输出位；即使 host 预写表项 flow context word0
+     的 bit30，命中时也由引擎覆盖；反之把表项 word0 的 bit30 写成 1 也不会让 0x2a64 成立（只会仍是 0x2a24）。
+   - 想要 **0x2a64 分支成立（→ miss 路径 → 0x0129/0x010c → gate 过）**，等价于让这次查表 **未命中**：删除该 NATC 行、或改 key 字段使
+     其不匹配、或把该行标记失效（如驱动 `entry_delete`/换 key）。这是 p217 可以做的“**负对照/正路径验证**”实验，但代价是不再使用 flow 结果。
+
+### 18.4 `[0x23b8]` 是什么（DMEM 全局）
+
+- fw4 中 `0x23b8` **只读一次**（`0x2a64 ld.w r18,[0x23b8]`），全 fw4 无写点；`0x23b0` 仅在 0x2998/0x29ac 读写、`0x23b4` 在 0x299c 写。
+  host 侧（`port/`、`port/xrdp`）无任何引用；不是 `RDD_*` 自动生成表项（头文件无 23b8 地址）。
+  → 它是固件 DMEM 的一个 32 位全局量（**推测为“二次查找/多级查找开关或阈值”**，U），启动时由固件镜像/其他固件（fw0 等）初始化或保持 0。
+- 作用：仅在第一查未命中（0x2a64）时读取：
+  - `r18==0` → `0x2a6c cbz.2 r18,+0x2a90` → 直接 0x2a90（cache-fill 初始化）→ 后续 0x2a90..0x2b0c → 0x2b10/0x2b14 写 0x0129；
+  - `r18!=0` → 0x2a70 设 `[r14+4]=0x8028` → 0x2a78 第二次 `natc_lkp.sync` → 0x2a8c `bset r20,30,→0x2a24`（二查命中回到 0x2a24，仍写 0x80000000！）；二查未命中落 0x2a90。
+  → 无论 0x23b8 为 0 或非 0，**未命中后最终都到 0x2a90 → 0x2b10（0x0129）**；但若非 0 且二查命中，会走 0x2a24（0x80000000）。
+  M8 中该值未知（U，可用 `rnr_dmem` 读 0x23b8；按 p213 已读 0x1bf8:3 等窗口的惯例加一字节窗口即可）。
+- host 可通过 `rnr_dmem` 类调试写 0x23b8=0/非0 做对照，但只影响 miss 分支。
+
+### 18.5 结论与 p217 实验建议
+
+**结论**：
+- `bclr`=bit0 分支、`bset`=bit1 分支（相互印证 + 6856 对照）；
+- `[r21]`=packet+0x180=contexts_list[0]，`[r21]` word0 的 bit30=natc_hit 由查找引擎置位；
+- p209–p216 命中包走 **0x2a24**，写 `results[2]=0x80000000`，gate `[15:8]==1` 不满足 → 0x2380 → 公共尾 cmd=8；
+  能写 `[15:8]=1` 的 0x0129/0x010c 只在**未命中/rule-based**路径出现；
+- 因此“flow 命中必须经 gate 到 0x278c”的假设不成立：**命中路径本来就该走 0x2380**（若 0x2380 的 cmd=8 是正常 TX 完成握手，则问题在 cmd=8 的消费侧：
+  dispatcher/BBH 的 VIQ 目标、queue/W0、或 `W2[25:18]` tx_flow；若 0x2380 只是释放路径，则 flow cache 命中在 fw4 内没有发送出口 → 需固件/路径修改）。
+- 唯一未决：`op=0xeb` 语义与 0x2a60 回跳是否真在命中后执行（U-18a），以及 `hit=30` 是 30 包还是 1 包触发 30 次循环。
+
+**p217 建议（最小改动、可回滚；都是 host 侧）**：
+1. **P217-1 未命中正路径（关键对照）**：删除/失效当前 E5 NATC 条目（或提交一个 key 不匹配的新条目）让 lookup miss；发 1 个包。
+   判据：若 results[2] 变 0x0129/0x010c（用调试读 packet buffer 或看行为）、gate 过、出现出口帧 → 证明 0x278c 发送链通；
+   若仍无出口 → 问题在 0x278c/公共尾/dispatcher，与 flow-hit 无关。
+   同时观察 `hit` 计数是否变化（应不再增长）。
+2. **P217-2 读 `[0x23b8]` 与 `hit` 语义**：用 `rnr_dmem` 读 0x23a0..0x23bf（p215F 已有窗口扩展到 0x23b7，再加 0x23b8..0x23bf 即可）；并从 p209/p214 日志确认发包数，
+   判断 30 次是 30 包还是 1 包循环（若是 1 包循环 → 命中后确实回跳 0x29c0，说明 0x2a24 路径后回到循环且结果 0x80000000 会被再次处理，`op=0xeb` 语义必须解出）。
+3. **P217-3 命中路径“补 gate”尝试（验证 0x278c 是否才是流量出口）**：host 无法写 packet buffer 内的 results[2]（由 BBH/SBPM 缓冲承载）。
+   可行的间接试验：在 flow context 的 `natc_control`（host 可写字）写 0x40000000 等，看硬件是否原样保留；若硬件保留 host 位且不覆盖，
+   则在 compose 里写 `natc_control` 让 [r21] 带 bit31+[15:8]=1（例如 0x80000100）→ 0x1dc0 仍取比特31=1 进 flow 分派，但 0x2674 的 [15:8]=1
+   → 走 0x278c 提交路径。**（仅当引擎不覆盖该字；需板测一次确认，若被覆盖则无效。）**
+4. **P217-4 查 dispatcher/BBH 目标**：核对 `data_path_init.c` 中 `dispatcher_reorder_viq_init` / `dsptchr_ingress_queue.bbh_target_address`
+   与 `rdd_data_structures_auto.h:8880-8940` BB_ID 表：viq 0..17 全指 BBH_RX；确认 `dest=0x12|serial<<6` 的 reorder 通道是否映射到有效 TX/BBH 目标。
+   若公共尾的 cmd=8 需要额外配置（VIQ/queue 映射）才能出帧，这条能直接定位。
+5. **P217-5 若 P217-1 出帧而 flow-hit 不出**：结论=flow-hit 的 fw 处理路径设计上不经 0x278c；两条路：a) 改 fw patch（让 hit 分支写 0x0138/0x0138 类
+   gate-pass 结果，需改固件镜像，重）或 b) 改用非 flow 的 rule-based/TCAM 命中路径（由 0x2b10 之后的 rule-based 解析转发），或用 L2 ARL 硬件桥接。
+
+### 18.6 证据索引（§18 新增）
+- `/tmp/fw4.new.dis`：0x2a0c–0x2a20（sync + bclr）、0x2a24–0x2a60（0x80000000 + op 0xeb + jmp 0x29c0）、0x2a64–0x2a8c（二查 + bset）、
+  0x2a90–0x2b18（cache-fill、0x0129）、0x2b74–0x2b7c（0x010c）、0x29b4–0x29e0（NAT_CACHE_CFG 表读取）、0x29c0–0x2a08（key 构造）、0x1dc0–0x1e2c（分派）、0x2674–0x2684（gate）
+- `port/rdpa-core/rdd/rdd_data_structures_auto.h:5834-5916`（packet buffer）、`:9834-10003`（flow context，含 natc_control 位于 offset 0）、`:13117-13146`（RDD_NATC_CONTROL_ENTRY：done31/natc_hit30/cache_hit29）
+- `port/rdpa-core/rdd/rdd_tuple_lkp.c`（`rdd_nat_cache_init` 写 NAT_CACHE_CFG）；`port/owrt-test/logs/p213-dmem.txt`（0x1be8 模板 0168 0180 00b8 0400）
+- `vendor/crysister/.../runner/rnr_natc_fastpath.S:49,106,680-690,1102-1109`（FP_NATC_IN/OUT 布局、bset/bclr bit30 分支）
+- `vendor/crysister/.../runner/rnr-asm.py:440-462`（ins/ext 位宽语义）、`:87/312/1101`（jmp/jmp.0）
+- `port/xrdp/gen-src/rdp_subsystem/data_path_init.c:1308-1343,1395-1435`（dispatcher_reorder_viq_init / viq 表）
+- `port/xrdp/gen-src/rdp_subsystem/rdp_drv_dis_reor.h:62-96`、`rdp_drv_dis_reor.c:149-175`
