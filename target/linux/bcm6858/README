@@ -1,0 +1,182 @@
+BCM6858 / BCM96858 (Nokia BGW320-505) bring-up target
+=====================================================
+
+This target is the OpenWrt/ImmortalWrt side of the 6.18 mainline port.  It builds a
+raw kernel Image + board DTB and an initramfs kernel for the CFE TFTP memory-boot
+path (serial console + userspace shell).  The BCM driver stack now includes
+per-port MAC allocation from board NVRAM, eMMC SDHCI enumeration (read-only so
+far) and GPON WAN SerDes/PRBS support; nothing is written to eMMC yet.  Flash/
+upgrade images will be added once the eMMC rootfs layout is wired up.
+
+Files
+-----
+  Makefile
+      Target definition (ARCH=aarch64, BOARD=bcm6858, KERNEL_PATCHVER=6.18).
+  generic/target.mk
+      Single "generic" subtarget.
+  config-6.18
+      Sparse target kernel config merged over target/linux/generic/config-6.18.
+      Key choices: ARCH_BCMBCA=y, 4K pages, 48-bit VA, SERIAL_BCM63XX,
+      DEVTMPFS; BCM4908-only drivers are explicitly disabled.
+  image/Makefile
+      Device/nokia_bgw320-505 profile; emits the raw Image and board DTB.
+      Rootfs/initramfs packaging comes from the "ramdisk" feature.
+  patches-6.18/
+      301-arm64-don-t-issue-HVC-on-boot.patch
+          CFE does not set SCR_EL3.HCE; avoid HVC on boot (from bcm4908).
+      700-arm64-dts-bcmbca-add-bgw320-505.patch
+          1 GiB DDR, UART0 console, reserved-memory nodes and brcm,brcm-legacy
+          for the BCM6858/BGW320-505 board.
+      701-kernel-bcm-compat-fields.patch
+          BCM 4.1 driver compatibility fields in struct sk_buff / net_device
+          and skb_shared_info (needed by the out-of-tree BCM driver stack).
+      702-kernel-bcm-skb-zero-full.patch
+          Zero the whole struct sk_buff in net/core/skbuff.c so the appended
+          vendor fields (blog_p etc.) are initialized; otherwise enet_xmit
+          dereferences random slab data.
+      703-kernel-bcm-skb-recycle.patch
+          BGW skb recycle helpers and skb_clone compatibility.
+      704-kernel-bcm-skb-clone-zero.patch
+          Initialize/inherit recycle fields on skb_clone while preventing
+          clones from inheriting SKB_RECYCLE.
+      705-arm64-dts-bcmbca-bgw320-emmc.patch
+          Add the brcm,bcm63xx-sdhci node (reg 0xff858000, GIC_SPI 95, 8-bit,
+          non-removable, no-1-8-v) to bcm96858-bgw320-505.dts.
+  base-files/
+      Minimal board.d network defaults (placeholder until the BCM enet /
+      RDPA driver stack is initialized).
+
+Vendor driver package
+---------------------
+The BCM driver sources live in ../../../../port/ (support, drivers=lport/phys,
+bdmf, rdpa_gpl, rdpa-core, enet, emmc).  package/kernel/bcm6858-drivers copies
+them into its build directory and builds the seven out-of-tree modules against
+the target kernel using the SDK at ../../../../vendor/broadcom-sdk:
+
+  bcm_support_probe.ko, bdmf_probe.ko, bcm_lport_phys.ko,
+  rdpa_gpl_probe.ko, bcm_enet_probe.ko, rdpa_core_probe.ko,
+  sdhci_bcm63xx.ko
+
+The HND17 WiFi build probe lives in ../../../../port/wifi/ (see REPORT.md); its
+dhd.ko is not part of the default image yet.
+
+The package is selected by DEFAULT_PACKAGES below and auto-loads the modules
+via /etc/modules.d/40-bcm6858-drivers.  Rebuild it with:
+
+  make package/kernel/bcm6858-drivers/{clean,compile} V=s
+
+Full build
+----------
+Run a full build with:
+
+  FAKEROOTDONTTRYCHOWN=1 make -j24 V=s
+
+`FAKEROOTDONTTRYCHOWN=1` works around the build sandbox rejecting `chown(0:0)`
+with EINVAL, which upstream fakeroot only tolerates as EPERM.  The build
+produces (under bin/targets/bcm6858/generic/):
+
+  immortalwrt-bcm6858-generic-nokia_bgw320-505-kernel.bin           (raw Image)
+  immortalwrt-bcm6858-generic-nokia_bgw320-505-initramfs-kernel.bin (bootable initramfs kernel)
+  profiles.json, sha256sums, *.manifest
+
+The rootfs includes all seven BCM modules and `/etc/modules.d/40-bcm6858-drivers`.
+The modules.d order is sorted by the kernel package macros, but kmodloader
+resolves dependencies from each module's modinfo `depends` field, so loading
+does not depend on the file order.  Log: port/owrt-test/logs/full-image3.log.
+
+The in-tree kernel alone can also be built with `make target/linux/compile`.
+Note: PMBM direct access and get_rdp_freq (RDPPLL) live in
+port/support/bcm_pmc.c with bounded polling and a 400 MHz probe fallback.
+The GPL GBPM pool (port/support/bcm_gbpm.c), UBUS master/token configuration
+(port/support/bcm_ubus_credits.c), RDPA coherent DMA dummy device
+(port/support/bcm_rdp_dummy.c), PSP scratchpad store, RDPA system-object init
+(port/rdpa_gpl/bcm_rdpa_mw_sys_init.c), per-port MAC allocation
+(port/support/bcm_mac.c), eMMC SDHCI (port/emmc/sdhci-bcm63xx.c) and GPON WAN
+SerDes/PRBS (port/support/bcm_wan_serdes.c) are implemented.  Since p42,
+bcm_enet_init() calls wan_serdes_auto_init() after rdpa_init_system(); when the
+scratchpad WAN type is GPON the GPON SerDes, PON TXEN GPIO59 and PLL are
+brought up automatically at boot.  The behavior is controlled by
+/sys/module/bcm_support_probe/parameters/auto_init (default 1; set 0 to skip)
+and remains idempotent.  Manual selftest is still available through
+/sys/module/bcm_support_probe/parameters/selftest (`echo config`, `echo auto`,
+`echo prbs7|15|23|31`, `echo off`, `echo status`).
+Logs: port/owrt-test/logs/p38-build.log, p40-build.log, p41-build.log,
+p42-build.log, p42-driver.log, board-p37/p38/p39/p40/p42.log,
+board-p39-selftest.txt, board-p40-selftest.txt, board-p42-diag.txt and
+board-p42-selftest.txt.
+
+Board boot status (2026-12-22)
+------------------------------
+The 6.18.69 image boots via CFE TFTP overlay into an ImmortalWrt SNAPSHOT
+root shell on Nokia BGW320-505: four CPUs online, all seven BCM modules loaded,
+RDPA/GBPM/WAN PMC/lport/MDIO/BCM54991L initialization complete, eth0..eth4,
+bcmsw and br-lan registered.  The p36 build also brought up the network data
+path: eth1 can join br-lan, the bridge learns the host MAC, TX descriptors
+complete through QM queue 257/RNR core 2, and host-to-board TCP 22 succeeds.
+Cache maintenance for RDPA rings, coherent DMA dummy setup, and skb
+recycle/clone fixes are included.  Serial logs: board-p36.log and
+board-p36-test.log; boot helper is port/owrt-test/boot_mem.py.
+
+Later p37-p40 builds verified: per-port MACs from DT brcm_nvram (base
+20:78:52:c9:7d:37, eth0..eth4 ending 37/38/3a/3b/3c; no dev_addr_check warning),
+eMMC enumeration (ff858000.sdhci, PIO, 4FTE4R 3.64 GiB, 14 partitions plus
+boot0/boot1/rpmb; read-only first-sector test only) and GPON SerDes selftest
+(config rc=0, PLL0_LOCK=1, RX_DSC_LOCK=0x1, DSC_STATE=9, PRBS7/15/23/31 PMI
+access succeeds; with no fibre/loopback the checker stays unlocked).  On the
+test PC, p37/p36 TCP 22 failure was traced to the host HIPS (HuoRong) dropping
+inbound SYN-ACK/ICMP, not a MAC regression; end-to-end network should be retested
+with HIPS disabled or on another host.
+
+Still open: host-network retest without HIPS, HND17 WiFi PCIe/CFG80211/VFS/
+Stage-B work, and flash/eMMC image creation.
+Only TFTP memory boot is used; nothing is written to eMMC.
+See SOURCE-PREP.md §8.14-8.16 for details and logs.
+
+M2 round 1 (p41/p42, 2026-12-22)
+--------------------------------
+- Kernel config now enables CFG80211=y, PCI=y, PCI_MSI=y and PCIE_BRCMSTB=y
+  (config-6.18 regenerated with kernel_oldconfig).  p41 (p41-build.log,
+  BUILD_RC=0) contains T wiphy_register / T cfg80211_scan_done /
+  t brcm_pcie_probe and 153 cfg80211 Module.symvers exports; initramfs md5
+  3147ca9791a86c39c69bbd4b6972393a.
+- p42 adds the WAN SerDes auto-init hook (p42-driver.log DRIVER_RC=0,
+  p42-build.log BUILD_RC=0); initramfs md5
+  a68488fc255d0ff90f5fef7342f65c9a, k618p42.elf md5
+  e7cf3d4ee14b4ea217d73183267629ca, DTB md5 61d6d00910f572d75be3a7a494d337bf.
+- Board boot (board-p42.log, board-p42-diag.txt, board-p42-selftest.txt):
+  auto init logs GPON/0101 scratchpad, WAN_TOP 0x80144000, GPIO59 out=1,
+  PLL0_LOCK=1 (0xd128=0x108), RX_DSC_LOCK=0x1, DSC_STATE=9 (0xd01e=0x4800),
+  optics type 0 and "GPON SerDes ready"; echo auto returns already completed
+  (rc=0 type=1); auto_init reads 1; eMMC and per-port MACs unchanged; zero
+  WARNING/BUG/dev_addr_check.  cfg80211 regulatory init appears; no PCIe DT
+  node yet, so only PCI CLS line is printed.
+- Still open: PCIe controller/DTS (pcie-6858), HND17 WiFi Stage B/VFS/modpost
+  (wifi-hnd17), network retest on a host without HIPS, flash/eMMC image.
+
+M2 round 2 (p43/p44, 2026-12-22)
+--------------------------------
+- Added target patches 706-pci-brcmstb-bcm6858.patch,
+  707-pci-brcmstb-binding-6858.patch and 708-arm64-dts-bgw320-pcie.patch
+  (pcie0/pcie1 enabled, pcie2 disabled; GIC_SPI 60/61/62; BAR1 inbound).
+- p43 exposed a synchronous external abort at MISC_PCIE_CTRL (0x4064): CFE
+  prints "pmc_init:PMC using DQM mode", so the first PMBM-only power-up never
+  powered the core.  The fixed 706 patch uses the vendor impl1 DQM mailbox at
+  PMC 0x80200000 (queues 0x1c00/0x1c10, notEmptySts 0x1820 bit1, PowerZoneOnOff
+  opcode 23, Write/ReadBpcmReg 13/11, devAddr 0x112/0x113/0x115, BPCM words
+  16/10); PMBM is only a timeout fallback.
+- p44 build (p44-build.log, BUILD_RC=0): initramfs md5
+  a0b2b8483facaad55cd9c8dd90039980, k618p44.elf md5
+  014d1c40f5460c8efb46018a045ff469, DTB md5 ecd5d6247433eab6b9889db44f2481f9.
+- Board boot (board-p44.log, board-p44-diag.txt, board-p44-diag2.txt):
+  core0 DQM power-up zone0=0x2c001004 (pwr_on=1), link up 5.0 GT/s x1,
+  root port 0000:00:00.0 [14e4:6858] and endpoint 0000:01:00.0 [14e4:aaa4]
+  class 0x028000 (BCM43684 WiFi) enumerated with BAR0/2/4 assigned; IRQ 60
+  (brcm_76) active; core1 powers up but link is down (no endpoint); no
+  WARNING/BUG/Oops/dev_addr; eMMC and per-port MACs unchanged; board powered
+  off, zero eMMC writes.
+- WiFi HND17 probe now builds dhd.ko (6,324,640 B, vermagic 6.18.69, depends
+  bcm_support_probe) with default Stage BC 0 errors/0 unresolved modpost;
+  WFD=1 lacks 5 wfd symbols, Runner=1 lacks 27 rdpa/bdmf symbols, BLOG=1 has
+  24 errors.  Next: package dhd.ko with BCM43684 firmware/nvram and load it on
+  the board, then add UBUS token credits if DHD DMA needs them.  See
+  SOURCE-PREP.md §8.17 and port/wifi/REPORT.md.

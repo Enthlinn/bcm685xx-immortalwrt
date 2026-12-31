@@ -1,0 +1,42 @@
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -1606,6 +1606,29 @@
+ 	C(data);
+ 	C(truesize);
+ 	refcount_set(&n->users, 1);
++#ifdef __KERNEL__
++	/* BCM6858/BGW320: the 4.1 compatibility fields live after tail and
++	 * are not covered by the standard clone initialization.
++	 *
++	 * The clone shares skb->head with the original.  If the original's
++	 * data buffer is a GBPM/FPM buffer (SKB_DATA_RECYCLE), the clone
++	 * must inherit the data-recycle hook; otherwise freeing the clone
++	 * kfree()s an interior pool pointer (or a stale page after the
++	 * original recycled it).  Never inherit SKB_RECYCLE: the clone's
++	 * sk_buff header itself is a normal slab object.
++	 */
++	n->recycle_hook = skb->recycle_hook;
++	n->recycle_context = skb->recycle_context;
++	n->recycle_flags = skb->recycle_flags & ~SKB_RECYCLE;
++	n->fkbInSkb = NULL;
++	n->blog_p = NULL;
++	memset(&n->wl, 0, sizeof(n->wl));
++	n->queue = NULL;
++	n->clone_wr_head = NULL;
++	n->clone_fc_head = NULL;
++	n->pktc_flags = 0;
++	memset(n->pktc_cb, 0, sizeof(n->pktc_cb));
++#endif
+ 
+ 	atomic_inc(&(skb_shinfo(skb)->dataref));
+ 	skb->cloned = 1;
+--- a/net/core/xdp.c
++++ b/net/core/xdp.c
+@@ -855,7 +855,7 @@
+ 	if (unlikely(!skb))
+ 		return NULL;
+ 
+-	memset(skb, 0, offsetof(struct sk_buff, tail));
++	memset(skb, 0, sizeof(struct sk_buff));
+ 
+ 	return __xdp_build_skb_from_frame(xdpf, skb, dev);

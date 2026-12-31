@@ -1,0 +1,39 @@
+== TAG p182 (WF2 Phase 2 整合镜像) build record — 2026-12-30 ==
+base: /home/enthlinn/BGW320/port/owrt-test/k618p181.elf
+base sha256: b6f6146eea4554e70d84b6c76df44991742c3770e1a0f9741b53032020add4e8
+base archive: entries=798 real=797 raw=28656720 padded=28657152 slack=2913284
+new archive : entries=799 real=798 raw=28658552 padded=28658688 capacity=31570436 slack=2911748
+__initramfs_size: 28657152 -> 28658688 (offset 42147168)
+ELF size: 43425800 (prefix/payload/post-initramfs 与 p181 一致)
+ELF sha256: 9e4b14eea02fd9730d3a7c9e4789a9bf9d1584b23f6b843b720b058c808abccc
+ELF md5   : e73fbd3a9c80b75f7aa3405867184200
+DTB: /home/enthlinn/BGW320/port/owrt-test/k618p182.dtb (7661 B; = p180d/p181 loglevel=4)
+DTB sha256: 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+DTB md5   : 3e9ecab17c3cfdecfec12f151f0342bc
+removed: none
+replaced:
+  ~ etc/wifi/hostapd-5g-wpa2.conf 312 -> 717  sha256=6e7b171459f4fe321d3dcd10cef846a957395273d3e4ebdfa00e39f9b8c4a32d
+  ~ etc/wifi/hostapd-5g.conf      250 -> 406  sha256=add08dc2f79a0e8b2b6a7045a94452b38eed25cfa20419903bf38b672af42ff0
+  ~ etc/wifi/hostapd-wpa2.conf    309 -> 385  sha256=b715c2b804758b53418b60c968c162eabfb9abf1ffa06d14f3a704198d06b585
+  ~ etc/wifi/hostapd-2g.conf      303 -> 288  sha256=8dae3095423299e73ede100b5f9b2923aa471cded97545aa8f9528b3e0977fd2
+  ~ usr/sbin/wifi-autostart.sh   1327 -> 1871 sha256=10a1197d00f274f0e83466f7811880fd43c6e072e35bc33bcc28ede81158d7fa
+added:
+  + etc/wifi/hostapd-5g-ch149-ht20.conf 513 sha256=fa4521d6c13e3b66c41f05b9c3945d76109fd1d81a0a4e5003b6e1a555fb733d
+retained (key):
+  = lib/modules/6.18.69/dhd.ko 6362216 sha256=43536b941858f5a63139707efa6e7f4fcbe7f3d9fc4a48bf93b1a99dd022c986
+  = etc/rc.local 382 sha256=544673ff8d8ee78ad1b84059439ed04bf9dc427199024654ed7d14c86575c305
+  = etc/modules.d/50-dhd 49 sha256=a1bc1941d44f8b76732270fe46a0a19175d6327caf6a0317e0589ae83a0e527a
+  = lib/modules/6.18.69/xrdp_m3_probe.ko 1636240 sha256=85d7eacad80cac6bb401f7b53fb4fe14105d336e2b82e43587f5b209d99ff255
+  = lib/modules/6.18.69/gbpmdiag.ko 44640 sha256=590f1104c5cbc71f0c442e2aa495fc9fddab28c8ca7370b6d59a6b65d42dd3dc
+  = usr/sbin/start-wifi.sh 14541 sha256=6ff56e40898aed61574c8104f8ea32aa0fb89a0de0ebeaf4da194b543e422858
+  = libcrypto.so.3 4969440 / libssl.so.3 1095460 / opt/wifi/native/* / dropbear 238787 / 40-bcm6858-drivers / firmware+nvram
+
+verify:
+  p182_build.py in-memory + post-write OK (logs/p182-repack.txt sha256=9ad76b525569a2cec4ae12634921888506aa05c06d26a1efd017284b3456eace)
+  p182_verify.py: checks=85 passed=85 failed=0 OVERALL PASS (logs/p182-verify.txt sha256=8691ae02d72667414a8c8f8af789ce193bb288ca85915e7b3a3d950d92546b90)
+  wifi-userland verify.sh: PASS=243 FAIL=0 WARN=0 (logs/p182-verify-w2.log sha256=c45fecb7028f9ff8492aa642ffb6bec27cc6ec7182bee1dab0f895b3ec1a49d3)
+  scripts: p182_build.py sha256=37a440f36a8f8bbdeda0fa953d23aa5921a433a5daa47c3c165ef57e8cfea039
+           p182_verify.py sha256=14ee5639a50c833345a4faa1431ffc716c464b7124370ee880d819c8135a45d4
+board (2026-12-30, logs/): p182-serial-boot.log; p182-board-state.txt; p182-xrdp-setup.txt;
+  p182-tput-dl4.txt; p182-final-state.txt; p183-guard.log; p183b-netdev.log
+note: p181 已被 p182 取代（p181 保留为 Phase 1 历史产物，不覆盖）。

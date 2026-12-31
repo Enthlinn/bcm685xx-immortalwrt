@@ -1,0 +1,5050 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * M3 staged XRDP/RDD CPU-RX bring-up probe for BGW320-505 (BCM6858).
+ *
+ * Stages (module parameter stage=, read-only unless noted):
+ *   0 (default): read-only precheck, exactly like M1/M2.
+ *   1: software-only RU block remap; no register write.
+ *   2: BPCM power/reset + VPB credits; requires enable_writes=1.
+ *   3: M2 full bring-up (power/reset, remap, data_path_init + tokens) and
+ *      then M3 CPU-RX setup: reason->TC, TC->RXQ, VPORT->CPU_OBJ, data
+ *      ring 0 + feed ring 16, GIC IRQ mapping, RNR IER/ISR, ISR drain and
+ *      buffer recycle; ends with LPORT/EGPHY bring-up (EEE off, MTU set,
+ *      PHY link-cfg) and read-only diagnostics.  Optional CPU-TX (off by
+ *      default): tx_test>0 and/or tx_auto_reply=1 programs the DS TM queue
+ *      for tx_port and sends via an FPM buffer + QM doorbell.  Requires
+ *      enable_writes=1.
+ *   4: read-only diagnostics only (software remap + LPORT/XLMAC/XLIF/
+ *      BBH_RX/table/stats reads; no hardware writes, no enable_writes).
+ *   5: RX repair after a prior stage3 in the same boot; never on cold boot
+ *      and does not run TX setup or LPORT/PHY bring-up.  Requires
+ *      enable_writes=1.
+ *
+ * Stage 3 DOES write hardware and allocates DMA/BPM buffers and an IRQ.
+ * Hardware rollback needs reboot/power-cycle; exit masks the RNR IRQ bit
+ * and frees the IRQ but does NOT destroy the rings or undo data_path_init
+ * (single load per boot is the intended test model).  No eMMC access.
+ */
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/moduleparam.h>
+#include <linux/types.h>
+#include <linux/io.h>
+#include <linux/errno.h>
+#include <linux/string.h>
+#include <linux/delay.h>
+#include <linux/stddef.h>
+#include <linux/workqueue.h>
+#include <linux/mutex.h>
+#include <linux/jiffies.h>
+#include <linux/kstrtox.h>
+#include <linux/swab.h>
+#include <generated/utsrelease.h>
+
+#include <bcm_map_part.h>
+#include <pmc_drv.h>
+#include <clk_rst.h>
+#include <bcm_ubus4.h>
+
+#include "rdp_common.h"
+#include "ru_types.h"
+#include "rdpa_config.h"
+#include "rdp_drv_fpm.h"
+#include "xrdp_drv_rnr_quad_ag.h"
+#include <linux/interrupt.h>
+#include <linux/of.h>
+#include <linux/of_irq.h>
+#include <linux/irq.h>
+#include <linux/atomic.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include "rdp_cpu_ring.h"
+#include "rdp_mm.h"
+#include "rdp_drv_proj_cntr.h"
+#include "rdd_cpu_rx.h"
+#include "rdd_cpu_tx.h"
+#include "rdd_basic_scheduler.h"
+#include "rdd_scheduling.h"
+#include "rdp_drv_qm.h"
+#include "xrdp_drv_dqm_ag.h"
+#include "rdd_ag_cpu_rx.h"
+#include "rdd_common.h"
+#include "rdd_ag_processing.h"
+#include "rdd_bridge.h"
+#include "rdp_drv_hash.h"
+#include "xrdp_drv_ubus_slv_ag.h"
+#include "xrdp_drv_xlif_rx_if_ag.h"
+#include "rdp_drv_bbh_rx.h"
+#include "xrdp_drv_rnr_regs_ag.h"
+#include "xrdp_drv_dsptchr_ag.h"
+#include "rdd_tcam_ic.h"
+#include "rdp_drv_rnr.h"
+/* DUAL/GPL 4.1 PHY framework headers; compile-time -I from the vendor SDK only. */
+#include "bus_drv.h"
+#include "phy_drv.h"
+
+#define XRD_M3_VERSION "m3-2026-12-24-pcsample"
+
+/* BPCM layout for XRDP/QM/Runner-quads (96858, pmc/impl1/BPCM.h). */
+#define BPCM_REG_CAPABILITIES	1
+#define BPCM_REG_SR_CONTROL	10
+#define BPCM_REG_ZONE(i)	(16 + (i) * 4)
+#define BPCM_MAX_ZONES		16
+#define ZONE_CTL_DPG_CTL_EN	BIT(8)
+#define ZONE_CTL_PWR_DN_REQ	BIT(9)
+#define ZONE_CTL_PWR_UP_REQ	BIT(10)
+#define ZONE_CTL_MEM_PWR_CTL_EN	BIT(11)
+#define ZONE_CTL_BLK_RESET_ASSERT	BIT(12)
+#define ZONE_CTL_PWR_OFF_STATE	BIT(25)
+#define ZONE_CTL_PWR_ON_STATE	BIT(26)
+#define BPCM_SR_CLEAR_POLL_TRIES	10
+#define BPCM_SR_CLEAR_POLL_US		10000
+#define BPCM_SR_RELEASE_VALUE		0xffffffffu
+#define BPCM_SR_RELEASE_TRIES		100
+#define BPCM_SR_RELEASE_POLL_US		10000
+
+/* Vendor default from rdpa_system.c: runner_ext_sw_cfg.type=rdpa_brcm_none(3). */
+#define XRD_BCMSW_TAG_NONE	3
+
+/* RNR_REGS core 0 offset (same as M1 probe, RNR_REGS_AG.c). */
+#define RNR_REG_GLOBAL_CTRL	0x00
+#define RNR_REG_CPU_WAKEUP	0x04
+#define RNR_REG_INT_CTRL	0x08
+#define RNR_REG_INT_MASK	0x0c
+#define RNR_REG_GEN_CFG		0x30
+#define RNR_REG_PC_STS		0x5c
+#define RNR_REG_IDLE_CNT1	0xc8
+
+/* Default dpi_params values from the 4.1.51 6858 vendor configuration. */
+#define XRD_QM_DS_DEFAULT	96
+#define XRD_QM_US_DEFAULT	128
+#define XRD_QM_SVC_DEFAULT	0
+
+static int stage = 0;
+module_param(stage, int, 0444);
+MODULE_PARM_DESC(stage, "0=read-only precheck (default), 1=sw remap, 2=BPCM power/reset, 3=full data_path_init+RX/LPORT/PHY/diag, 4=read-only diag, 5=RX repair only (after a prior stage3)");
+
+static bool enable_writes;
+module_param(enable_writes, bool, 0444);
+MODULE_PARM_DESC(enable_writes, "Must be 1 for stage 2/3/5 hardware writes (default 0)");
+
+static int rx_budget = 64;
+module_param(rx_budget, int, 0444);
+MODULE_PARM_DESC(rx_budget, "Max packets drained per RXQ0 IRQ (default 64)");
+
+static int dump_limit = 16;
+module_param(dump_limit, int, 0444);
+MODULE_PARM_DESC(dump_limit, "Max packets whose headers are printed (default 16)");
+
+static int max_pkts;
+module_param(max_pkts, int, 0444);
+MODULE_PARM_DESC(max_pkts, "Mask RXQ0 IRQ after this many packets; 0=unlimited");
+
+static int lport_ports = 0x1;
+module_param(lport_ports, int, 0444);
+MODULE_PARM_DESC(lport_ports, "LPORT ports to bring up at stage3 end, bits 0..3 (default 0x1=port0; 0xf=ports0-3; 0=skip)");
+
+static bool phy_init = true;
+module_param(phy_init, bool, 0444);
+MODULE_PARM_DESC(phy_init, "Initialize internal EGPHY on each enabled LPORT port (default 1)");
+
+static int mtu_size = 1522;
+module_param(mtu_size, int, 0444);
+MODULE_PARM_DESC(mtu_size, "XLMAC RX_MAX_SIZE / LPORT MTU applied after mac_dev_init (64..16383, default 1522)");
+
+static bool link_cfg = true;
+module_param(link_cfg, bool, 0444);
+MODULE_PARM_DESC(link_cfg, "After PHY link-up apply set_mac_cfg_by_phy equivalent: disable/cfg_get/cfg_set(speed,duplex)/pause_set/enable (default 1)");
+
+static bool diag = true;
+module_param(diag, bool, 0444);
+MODULE_PARM_DESC(diag, "Print read-only post-bring-up diagnostics (LPORT MIB/XLIF/BBH_RX/XLMAC/vport+flow) at end of stage 3/5 (default 1)");
+
+static bool def_flow = true;
+module_param(def_flow, bool, 0444);
+MODULE_PARM_DESC(def_flow, "Program RX_DEFAULT_FLOW context for the five LAN flows: action per def_flow_action with an allocated counter (default 1; 0=leave all-drop)");
+
+static int def_flow_action = 2;
+module_param(def_flow_action, int, 0444);
+MODULE_PARM_DESC(def_flow_action, "When def_flow=1: 2=rdpa_forward_action_host (trap to CPU, default), 1=rdpa_forward_action_forward (no_fwd=0)");
+
+/* Optional CPU-TX path (M7 task-11).  Every knob is inactive by default. */
+static int tx_port;
+module_param(tx_port, int, 0444);
+MODULE_PARM_DESC(tx_port, "XRDP LAN port for CPU TX: 0..3 (default 0=port0/LAN0/vport1)");
+
+static int tx_test;
+module_param(tx_test, int, 0444);
+MODULE_PARM_DESC(tx_test, "At stage3 send this many ARP request frames after LPORT bring-up (0..100, default 0=off)");
+
+static bool tx_auto_reply;
+module_param(tx_auto_reply, bool, 0444);
+MODULE_PARM_DESC(tx_auto_reply, "Reply to ARP who-has board_ip and ICMP echo to board_ip via tx_port (default 0)");
+
+static char *board_ip = "192.168.1.254";
+module_param(board_ip, charp, 0444);
+MODULE_PARM_DESC(board_ip, "Board IPv4 address for TX test and auto-reply (default 192.168.1.254)");
+
+static char *host_ip = "192.168.1.100";
+module_param(host_ip, charp, 0444);
+MODULE_PARM_DESC(host_ip, "Host IPv4 address targeted by tx_test ARP requests (default 192.168.1.100)");
+
+static char *src_mac = "02:00:00:00:00:01";
+module_param(src_mac, charp, 0444);
+MODULE_PARM_DESC(src_mac, "Source MAC address for CPU TX frames (default 02:00:00:00:00:01)");
+
+static int tx_gap_ms = 100;
+module_param(tx_gap_ms, int, 0444);
+MODULE_PARM_DESC(tx_gap_ms, "Inter-frame delay for tx_test in ms (0..5000, default 100)");
+
+/* Live stage3 counter diagnostics (task-15); inactive by default. */
+static int diag_ms;
+module_param(diag_ms, int, 0444);
+MODULE_PARM_DESC(diag_ms, "After stage3, print a live counter dump every diag_ms ms (0=off, >0 clamped to >=1000, default 0)");
+
+/* RX feed ring size to try first; create_rings falls back to 8192/4096/2048/1024. */
+static int feed_entries = 16384;
+module_param(feed_entries, int, 0444);
+MODULE_PARM_DESC(feed_entries, "RX feed ring entries to try first (64..65536 multiple of 64, default 16384; fallback 8192/4096/2048/1024)");
+
+/* Mirrors rdpa_system_ex.c system_post_init_ex: rdpa_method_fc => full flow cache.
+ * Default off for the minimal probe context: minimal flow contexts lack flow-cache
+ * fields and FFC=1 stalls the processing runner / dispatcher. */
+static bool ffc;
+module_param(ffc, bool, 0444);
+MODULE_PARM_DESC(ffc, "After data_path_init, set RDD SYSTEM_CONFIGURATION full_flow_cache_mode (cores4..15 byte4 bit7) like rdpa system_post_init_ex (default 0 for minimal probe)");
+
+/* Mirrors rdpa_system_ex.c system_post_init_ex: auto_gate=0 => bypass clock auto-gating
+ * on BBH_RX/TX, BAC_IF, RNR, QM, dispatcher and PSRAM (BCM96858). */
+static bool clk_gate_off = true;
+module_param(clk_gate_off, bool, 0444);
+MODULE_PARM_DESC(clk_gate_off, "After data_path_init, disable XRDP datapath clock auto-gating on all 7 blocks incl BAC_IF like system_post_init_ex (default 1)");
+
+/* Populate HASH_TABLE_BRIDGE_AND_VLAN_LKP (vport,vid=0) like an 802.1Q bridge port. */
+static bool bridge_hash = true;
+module_param(bridge_hash, bool, 0444);
+MODULE_PARM_DESC(bridge_hash, "Insert bridge-and-VLAN lookup hash entries for LAN vports 1..5 vid=0 with SA/DA lookup + miss=trap (default 1)");
+
+/* task-17 diag87: RNR core1 context, image_1 SRAM, QM grp8 and DQM q268 read-only dump. */
+static bool diag87;
+module_param(diag87, bool, 0444);
+MODULE_PARM_DESC(diag87, "Add task-17 read-only RNR ctx/image_1/QM grp8/DQM q268 dump to diag_all (stage3 diag=1 or stage4; default 0)");
+
+/* Mirror rdd_init.c A0 WA: mark CPU RX and CPU RX COPY queues enabled in
+ * the RDD_QUEUE_THRESHOLD_VECTOR held in core2 RNR_MEM (0x82242340). */
+static bool qenable;
+module_param(qenable, bool, 0444);
+MODULE_PARM_DESC(qenable, "Apply rdd_init A0 WA queue-enable bits for CPU_RX(256)/CPU_RX_COPY_EXCLUSIVE(267)/CPU_RX_COPY_NORMAL(268) (default 0)");
+
+/* task-25: optional narrow US ingress_class TCAM trap rule(s); default 0=off. */
+static int tcam_trap;
+module_param(tcam_trap, int, 0444);
+MODULE_PARM_DESC(tcam_trap, "Stage3 optional narrow US ingress_class TCAM trap: 0=off (default), 1=ARP ethertype 0x0806, 2=ARP + ingress vport for each enabled lport_ports bit");
+
+/* task-26: optional CPU FEED_RCYCLE(17)/TX_RCYCLE(18) rings and consumers; default 0=off. */
+static int recycle_rings;
+module_param(recycle_rings, int, 0444);
+MODULE_PARM_DESC(recycle_rings, "Stage3 optional recycle rings 17(FEED_RCYCLE)/18(TX_RCYCLE): 0=off (default), 1=create rings + consume via IRQ17/18 and 20ms polling work");
+
+/* task-28: periodically delete the host MAC ARL entry so host frames keep
+ * hitting the known-working vport SA-miss trap -> q256 -> thread1 -> ring0. */
+static unsigned int sa_flush_ms;
+module_param(sa_flush_ms, uint, 0444);
+MODULE_PARM_DESC(sa_flush_ms, "Stage3 periodic ARL delete period for sa_mac in ms (0=off default, min 10); keeps host frames on SA-miss trap path");
+static char *sa_mac = "";
+module_param(sa_mac, charp, 0444);
+MODULE_PARM_DESC(sa_mac, "Host MAC to delete from HASH_TABLE_ARL (aa:bb:cc:dd:ee:ff, required when sa_flush_ms>0)");
+
+/* task-30: RNR core1 profiling trace, stage4 only; default 0=off. */
+static unsigned int rnr_trace_ms;
+module_param(rnr_trace_ms, uint, 0444);
+MODULE_PARM_DESC(rnr_trace_ms, "Stage4 RNR core1 profiling trace duration in ms (0=off default; clamped 100..3000)");
+static unsigned int rnr_trace_mode;
+module_param(rnr_trace_mode, uint, 0444);
+MODULE_PARM_DESC(rnr_trace_mode, "Stage4 RNR trace mode: 0=all tasks (default), 1=single task (rnr_trace_task)");
+static unsigned int rnr_trace_task = 13;
+module_param(rnr_trace_task, uint, 0444);
+MODULE_PARM_DESC(rnr_trace_task, "Stage4 single-task trace thread number 0..15 (default 13)");
+static unsigned int rnr_trace_wakeup_log;
+module_param(rnr_trace_wakeup_log, uint, 0444);
+MODULE_PARM_DESC(rnr_trace_wakeup_log, "Stage4 trace wakeup scheduler events: 0=disabled (default, trace_disable_wakeup_log=1), 1=enabled");
+
+static void xrdp_m3_log_qvec(const char *tag)
+{
+	void __iomem *p = ioremap(0x82242340UL, 0x40);
+	u32 w[9];
+
+	if (!p) {
+		pr_err("xrdp_m3: qvec %s ioremap failed\n", tag);
+		return;
+	}
+	memcpy_fromio(w, p, sizeof(w));
+	iounmap(p);
+	pr_info("xrdp_m3: qvec %s: %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+		tag, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8]);
+}
+
+static void xrdp_m3_enable_cpu_queues(void)
+{
+	if (!qenable)
+		return;
+	xrdp_m3_log_qvec("pre");
+	rdd_set_queue_enable(QM_QUEUE_CPU_RX, 1);
+	rdd_set_queue_enable(QM_QUEUE_CPU_RX_COPY_EXCLUSIVE, 1);
+	rdd_set_queue_enable(QM_QUEUE_CPU_RX_COPY_NORMAL, 1);
+	xrdp_m3_log_qvec("post");
+}
+
+/*
+ * task-25: narrow US ingress_class TCAM trap rule(s).  This writes one or
+ * more rules into TCAM_IC_MODULE_FLOW_US; it is only called from stage3
+ * after data_path_init() created the table, and is a no-op when tcam_trap=0.
+ * The result context is composed with the GPL rdd_tcam_ic helper, mirroring
+ * rdpa_ingress_class_ex.c:104-185 (host action, reason flow, no policer).
+ */
+static DEFINE_MUTEX(xrdp_m3_tcam_lock);
+
+static int xrdp_m3_tcam_add_rule(int pri, const rdpa_ic_key_t *rkey,
+				 rdpa_ic_fields field_mask, uint16_t ct_idx,
+				 const char *tag)
+{
+	rdd_ic_context_t ictx;
+	rdp_tcam_key_area_t key, mask;
+	rdp_tcam_context_t ctx, fctx;
+	uint8_t entry[16];
+	uint8_t gen_indexes[RDD_TCAM_MAX_GEN_FIELDS_PER_RULE];
+	rdd_tcam_table_id table_id = TCAM_IC_MODULE_FLOW_US;
+	bdmf_error_t arc, drc, lrc, frc, rrc;
+	uint32_t cntr = 0;
+	uint16_t idx = 0xffff, fidx = 0xffff;
+	int ctx_match = 0;
+
+	memset(&ictx, 0, sizeof(ictx));
+	ictx.action = rdpa_forward_action_host;
+	ictx.trap_reason = rdpa_cpu_rx_reason_flow;
+	ictx.policer = -1;
+	ictx.forw_mode = rdpa_forwarding_mode_flow;
+	ictx.is_vlan_action = 0;
+	arc = drv_cntr_counter_alloc(TCAM_IPTV_DEF_CNTR_GROUP_ID, &cntr);
+	if (arc) {
+		pr_err("xrdp_m3: tcam_trap: %s counter alloc failed rc=%d; using cntr_id=0\n",
+		       tag, (int)arc);
+		cntr = 0;
+	}
+	ictx.cntr_id = cntr;
+	memset(entry, 0, sizeof(entry));
+	rdd_tcam_ic_result_entry_compose(ct_idx, &ictx, entry);
+	ctx.word[0] = (u32)entry[0] | ((u32)entry[1] << 8) |
+		      ((u32)entry[2] << 16) | ((u32)entry[3] << 24);
+	ctx.word[1] = (u32)entry[4] | ((u32)entry[5] << 8) |
+		      ((u32)entry[6] << 16) | ((u32)entry[7] << 24);
+	ctx.word[2] = (u32)entry[8] | ((u32)entry[9] << 8) |
+		      ((u32)entry[10] << 16) | ((u32)entry[11] << 24);
+	ctx.word[3] = (u32)entry[12] | ((u32)entry[13] << 8) |
+		      ((u32)entry[14] << 16) | ((u32)entry[15] << 24);
+	memset(gen_indexes, 0xff, sizeof(gen_indexes));
+	memset(&key, 0, sizeof(key));
+	memset(&mask, 0, sizeof(mask));
+
+	mutex_lock(&xrdp_m3_tcam_lock);
+	arc = rdd_tcam_rule_add(table_id, field_mask, gen_indexes, rkey,
+				&key, &mask);
+	if (arc) {
+		mutex_unlock(&xrdp_m3_tcam_lock);
+		pr_err("xrdp_m3: tcam_trap: %s rdd_tcam_rule_add mask=0x%x rc=%d\n",
+		       tag, (unsigned)field_mask, (int)arc);
+		return (int)arc;
+	}
+	drc = drv_tcam_rule_add((rdp_tcam_priority)pri, &key, &mask, &ctx);
+	if (drc) {
+		pr_err("xrdp_m3: tcam_trap: %s drv_tcam_rule_add pri=%d rc=%d\n",
+		       tag, pri, (int)drc);
+		rrc = rdd_tcam_rule_delete(table_id, field_mask, gen_indexes);
+		if (rrc)
+			pr_warn("xrdp_m3: tcam_trap: %s rdd_tcam_rule_delete rollback rc=%d\n",
+				tag, (int)rrc);
+		mutex_unlock(&xrdp_m3_tcam_lock);
+		return (int)drc;
+	}
+	lrc = drv_tcam_rule_lkup((rdp_tcam_priority)pri, &key, &mask, &idx);
+	frc = drv_tcam_rule_find(&key, &fidx, &fctx);
+	if (!frc)
+		ctx_match = (memcmp(fctx.word, ctx.word, sizeof(ctx.word)) == 0);
+	mutex_unlock(&xrdp_m3_tcam_lock);
+
+	pr_info("xrdp_m3: tcam_trap: %s pri=%d ct_idx=%u mask=0x%x etype=0x%04x vport=%u cntr=%u key=%*phN mask=%*phN ctx=%08x %08x %08x %08x add_rc=%d lkup_rc=%d idx=%u find_rc=%d fidx=%u ctx_match=%d rctx=%08x %08x %08x %08x\n",
+		tag, pri, (unsigned)ct_idx, (unsigned)field_mask,
+		(unsigned)rkey->etype, (unsigned)rkey->ingress_port, cntr,
+		32, key.b, 32, mask.b,
+		ctx.word[0], ctx.word[1], ctx.word[2], ctx.word[3],
+		(int)drc, (int)lrc, (unsigned)idx, (int)frc, (unsigned)fidx,
+		ctx_match, fctx.word[0], fctx.word[1], fctx.word[2],
+		fctx.word[3]);
+	if (lrc || frc || !ctx_match) {
+		pr_err("xrdp_m3: tcam_trap: %s readback verification failed (lkup_rc=%d find_rc=%d ctx_match=%d)\n",
+		       tag, (int)lrc, (int)frc, ctx_match);
+		if (lrc)
+			return (int)lrc;
+		if (frc)
+			return (int)frc;
+		return -EIO;
+	}
+	return 0;
+}
+
+static int xrdp_m3_tcam_setup(void)
+{
+	rdpa_ic_key_t rkey;
+	rdpa_ic_fields fmask;
+	unsigned int port, n = 0;
+	int pri = 0, rc = 0, trc;
+
+	if (!tcam_trap)
+		return 0;
+	if (tcam_trap == 1) {
+		memset(&rkey, 0, sizeof(rkey));
+		rkey.etype = 0x0806;
+		rc = xrdp_m3_tcam_add_rule(0, &rkey, RDPA_IC_MASK_ETHER_TYPE,
+					   0, "arp-any");
+		pr_info("xrdp_m3: tcam_trap: mode=1 (ARP ethertype 0x0806 only) rc=%d\n",
+			rc);
+		return rc;
+	}
+	if (tcam_trap != 2) {
+		pr_err("xrdp_m3: tcam_trap=%d invalid (allowed 0/1/2)\n",
+		       tcam_trap);
+		return -EINVAL;
+	}
+	for (port = 0; port < 4; port++) {
+		if (!(lport_ports & (1 << port)))
+			continue;
+		memset(&rkey, 0, sizeof(rkey));
+		rkey.etype = 0x0806;
+		/* US ingress key uses vport: LAN0..3 -> 1..4 (RDD_LAN0_VPORT=1). */
+		rkey.ingress_port = (rdpa_if)(port + 1);
+		fmask = (rdpa_ic_fields)(RDPA_IC_MASK_ETHER_TYPE |
+					 RDPA_IC_MASK_INGRESS_PORT);
+		trc = xrdp_m3_tcam_add_rule(pri, &rkey, fmask,
+					    (uint16_t)port, "arp-vport");
+		if (trc && !rc)
+			rc = trc;
+		n++;
+		pri++;
+	}
+	if (!n) {
+		pr_err("xrdp_m3: tcam_trap mode=2: lport_ports=0x%x enables no port 0..3\n",
+		       lport_ports);
+		return -EINVAL;
+	}
+	pr_info("xrdp_m3: tcam_trap: mode=2 (ARP + ingress vport) rules=%u lport_ports=0x%x rc=%d\n",
+		n, lport_ports, rc);
+	return rc;
+}
+
+/* Writable trigger: any non-zero write prints one live dump immediately; read always returns 0. */
+static int diag_dump;
+
+#define M3_RXQ 0
+#define M3_DATA_RING 0
+#define M3_FEED_RING FEED_RING_ID
+#define M3_DATA_ENTRIES 64
+#define M3_VPORT_NUM 40
+#define M3_REASON_NUM 64
+#define M3_TC_RXQ_NUM 64
+#define XRD_TX_MAX_PKTS 100
+#define XRD_TX_GAP_MAX_MS 5000
+#define XRD_TX_FRAME_MIN 60
+#define XRD_TX_FRAME_MAX 512
+#define XRD_QM_DS_MIN 160
+#define XRD_QM_DS_MAX 255
+#define XRD_ETYPE_IPV4 0x0800
+#define XRD_ETYPE_ARP 0x0806
+#define XRD_TX_HLEN 14
+
+/* task-26 recycle rings */
+#define M3_FEED_RCYCLE_RING FEED_RCYCLE_RING_ID
+#define M3_TX_RCYCLE_RING TX_RCYCLE_RING_ID
+#define M3_RECYCLE_ENTRIES 16384
+#define M3_RECYCLE_ENTRY_SIZE 8
+#define M3_RECYCLE_RING_BUDGET 2048
+#define M3_RECYCLE_POLL_BUDGET 512
+#define M3_RECYCLE_POLL_MS 20
+
+/* task-28 sa_flush */
+#define M3_SA_FLUSH_MIN_MS 10
+#define M3_SA_FLUSH_LOG_EVERY 64
+
+/* task-30 RNR core1 profiling trace */
+#define XRD_RNR_TRACE_MIN_MS 100
+#define XRD_RNR_TRACE_MAX_MS 3000
+
+static int m3_irq = -1;
+static bool m3_irq_ok;
+static bool m3_masked;
+static unsigned int m3_printed;
+static atomic_t m3_rx_packets = ATOMIC_INIT(0);
+static atomic_t m3_rx_errors = ATOMIC_INIT(0);
+static atomic_t m3_irq_count = ATOMIC_INIT(0);
+
+/* Chosen feed ring geometry; g_feed_entries==0 until created in this load. */
+static unsigned int g_feed_entries;
+static bdmf_phys_addr_t g_feed_base;
+static bdmf_phys_addr_t g_feed_rw;
+
+static struct delayed_work xrdp_m3_live_dwork;
+static bool xrdp_m3_live_stop = true;
+static DEFINE_MUTEX(xrdp_m3_live_lock);
+
+/* task-26 recycle rings 17/18 state and serialized consumers. */
+static bool g_rec17_created, g_rec18_created;
+static unsigned int g_rec17_entries, g_rec18_entries;
+static bdmf_phys_addr_t g_rec17_base, g_rec17_rw, g_rec18_base, g_rec18_rw;
+static int g_rec17_irq = -1, g_rec18_irq = -1;
+static bool g_rec17_irq_ok, g_rec18_irq_ok;
+static atomic_t g_rec17_freed = ATOMIC_INIT(0), g_rec18_freed = ATOMIC_INIT(0);
+static atomic_t g_rec17_irqs = ATOMIC_INIT(0), g_rec18_irqs = ATOMIC_INIT(0);
+static atomic_t g_rec17_poll_freed = ATOMIC_INIT(0), g_rec18_poll_freed = ATOMIC_INIT(0);
+static struct delayed_work xrdp_m3_rec_dwork;
+static bool xrdp_m3_rec_stop = true;
+static DEFINE_MUTEX(xrdp_m3_rec_lock);
+static DEFINE_SPINLOCK(xrdp_m3_ier_lock);
+
+struct xrdp_m3_rec_irq_arg {
+	unsigned int ring_id;
+	u32 bit;
+	const char *name;
+	atomic_t *freed;
+	atomic_t *irqs;
+	atomic_t *poll_freed;
+};
+static struct xrdp_m3_rec_irq_arg xrdp_m3_rec_arg17 = {
+	M3_FEED_RCYCLE_RING, 1u << M3_FEED_RCYCLE_RING, "rec17",
+	&g_rec17_freed, &g_rec17_irqs, &g_rec17_poll_freed,
+};
+static struct xrdp_m3_rec_irq_arg xrdp_m3_rec_arg18 = {
+	M3_TX_RCYCLE_RING, 1u << M3_TX_RCYCLE_RING, "rec18",
+	&g_rec18_freed, &g_rec18_irqs, &g_rec18_poll_freed,
+};
+
+/* task-28 ARL flush state. */
+static struct delayed_work xrdp_m3_sa_dwork;
+static bool xrdp_m3_sa_stop = true;
+static bool g_sa_mac_valid;
+static u8 g_sa_mac[6];
+static atomic_t g_sa_attempts = ATOMIC_INIT(0);
+static atomic_t g_sa_flushed = ATOMIC_INIT(0);
+static atomic_t g_sa_misses = ATOMIC_INIT(0);
+static atomic_t g_sa_find_errors = ATOMIC_INIT(0);
+static atomic_t g_sa_remove_errors = ATOMIC_INIT(0);
+
+extern RING_DESCTIPTOR host_ring[D_NUM_OF_RING_DESCRIPTORS];
+
+static inline void xrdp_m3_dcache_inval(void *addr, size_t len)
+{
+#if defined(CONFIG_ARM64)
+	unsigned long start = (unsigned long)addr & ~63UL;
+	unsigned long end = ((unsigned long)addr + len + 63UL) & ~63UL;
+
+	while (start < end) {
+		asm volatile("dc ivac, %0" :: "r" (start) : "memory");
+		start += 64;
+	}
+	asm volatile("dsb ish" ::: "memory");
+#else
+	(void)addr;
+	(void)len;
+#endif
+}
+
+/* Read host-side recycle ring read/write indices (write idx updated by RNR in DDR). */
+static int xrdp_m3_rec_host_idx(unsigned int ring_id, uint32_t *ri, uint32_t *wi)
+{
+	RING_DESCTIPTOR *r = &host_ring[ring_id];
+
+	if (!r->read_idx || !r->write_idx)
+		return -ENODEV;
+	xrdp_m3_dcache_inval(r->write_idx, sizeof(uint16_t));
+	xrdp_m3_dcache_inval(r->read_idx, sizeof(uint16_t));
+	*ri = swap2bytes(*r->read_idx);
+	*wi = swap2bytes(*r->write_idx);
+	return 0;
+}
+
+/* Serialize RNR IER bit17/18 updates with RXQ0 so no bit is lost. */
+static int xrdp_m3_ier_modify(u32 set_bits, u32 clear_bits, u32 *out)
+{
+	unsigned long flags;
+	u32 ier = 0, nv;
+	int rc;
+
+	spin_lock_irqsave(&xrdp_m3_ier_lock, flags);
+	rc = ag_drv_ubus_slv_rnr_intr_ctrl_ier_get(&ier);
+	if (!rc) {
+		nv = (ier & ~clear_bits) | set_bits;
+		rc = ag_drv_ubus_slv_rnr_intr_ctrl_ier_set(nv);
+		ier = nv;
+	}
+	spin_unlock_irqrestore(&xrdp_m3_ier_lock, flags);
+	if (out)
+		*out = ier;
+	return rc;
+}
+
+/* Defined in rdd_cpu_rx.c/rdp_cpu_ring.c, not in their public headers. */
+extern void rdd_cpu_exc_tc_to_rxq_set(rdpa_cpu_port port, uint8_t tc, uint8_t rxq);
+extern void rdp_recycle_buf_to_feed(void *pdata);
+/* Defined in rdp_drv_rnr.c; copies remapped RNR_MEM_BLOCK.addr[] to rdp_runner_core_addr[] (no HW access). */
+extern void drv_rnr_cores_addr_init(void);
+/* Defined in rdp_drv_rnr.c but not declared in rdp_drv_rnr.h. */
+extern void drv_rnr_profiling_core_init(uint8_t core_id);
+/* Defined in rdd_common.c: NULL until rdd_rx_default_flow_init() runs (data_path_init in this load). */
+extern rx_def_flow_context_t *g_rx_flow_context_ptr;
+
+/* Support exports (old bcm_support_probe.ko has these, but not bcm_pmc_xrdp_init). */
+extern int BcmMemReserveGetByName(char *name, void **addr, unsigned int *size);
+extern int bcm_misc_xfi_port_get(void);
+extern uintptr_t bcm_io_block_virt_base_get(uint32_t block_index, uint32_t phys_base);
+extern void remap_ru_block_single(uint32_t block_index, ru_block_rec *ru_block, uint32_t phys_base);
+
+/*
+ * bcm_lport_phys exports (port/drivers/Module.symvers).  The vendor
+ * mac_drv.h is DUAL/GPL and pulls in os_dep.h; define only the leading ABI
+ * fields we use.  Offsets/sizes are checked against that header below.
+ */
+#define XRD_LPORT_PORT_NUM	4
+#define XRD_LPORT_PORTS_MASK	0x0f
+#define XRD_MAC_TYPE_LPORT	2
+#define XRD_LPORT_MUX_GPHY	8
+#define XRD_MAC_SPEED_UNKNOWN	0
+#define XRD_MAC_SPEED_10	1
+#define XRD_MAC_SPEED_100	2
+#define XRD_MAC_SPEED_1000	3
+#define XRD_MAC_SPEED_2500	4
+#define XRD_MAC_SPEED_5000	5
+#define XRD_MAC_SPEED_10000	6
+#define XRD_MAC_DUPLEX_UNKNOWN	0
+#define XRD_MAC_DUPLEX_HALF	1
+#define XRD_MAC_DUPLEX_FULL	2
+
+struct xrdp_m3_mac_dev;
+struct xrdp_m3_mac_cfg {
+	int speed;
+	int duplex;
+};
+struct xrdp_m3_mac_stats {
+	u64 rx_byte, rx_packet, rx_frame_64, rx_frame_65_127, rx_frame_128_255;
+	u64 rx_frame_256_511, rx_frame_512_1023, rx_frame_1024_1518;
+	u64 rx_frame_1519_mtu, rx_multicast_packet, rx_broadcast_packet;
+	u64 rx_unicast_packet, rx_alignment_error, rx_frame_length_error;
+	u64 rx_code_error, rx_carrier_sense_error, rx_fcs_error;
+	u64 rx_undersize_packet, rx_oversize_packet, rx_fragments, rx_jabber;
+	u64 rx_overflow, rx_control_frame, rx_pause_control_frame;
+	u64 rx_unknown_opcode, rx_fifo_errors, rx_dropped;
+	u64 tx_byte, tx_packet, tx_frame_64, tx_frame_65_127, tx_frame_128_255;
+	u64 tx_frame_256_511, tx_frame_512_1023, tx_frame_1024_1518;
+	u64 tx_frame_1519_mtu, tx_fcs_error, tx_multicast_packet;
+	u64 tx_broadcast_packet, tx_unicast_packet, tx_total_collision;
+	u64 tx_jabber_frame, tx_oversize_frame, tx_undersize_frame;
+	u64 tx_fragments_frame, tx_error, tx_underrun, tx_excessive_collision;
+	u64 tx_late_collision, tx_single_collision, tx_multiple_collision;
+	u64 tx_pause_control_frame, tx_deferral_packet, tx_excessive_deferral_packet;
+	u64 tx_control_frame, tx_fifo_errors, tx_dropped;
+};
+struct xrdp_m3_mac_drv {
+	int mac_type;
+	int pad0;
+	char *name;
+	int initialized;
+	int pad1;
+	int (*init)(struct xrdp_m3_mac_dev *self);
+	int (*enable)(struct xrdp_m3_mac_dev *self);
+	int (*disable)(struct xrdp_m3_mac_dev *self);
+	int (*cfg_get)(struct xrdp_m3_mac_dev *self, struct xrdp_m3_mac_cfg *cfg);
+	int (*cfg_set)(struct xrdp_m3_mac_dev *self, struct xrdp_m3_mac_cfg *cfg);
+	int (*pause_set)(struct xrdp_m3_mac_dev *self, int rx_enable,
+			 int tx_enable, char *src_addr);
+	int (*pause_get)(struct xrdp_m3_mac_dev *self, int *rx_enable,
+			 int *tx_enable);
+	int (*stats_get)(struct xrdp_m3_mac_dev *self,
+			 struct xrdp_m3_mac_stats *stats);
+	int (*stats_clear)(struct xrdp_m3_mac_dev *self);
+	int (*mtu_set)(struct xrdp_m3_mac_dev *self, int mtu);
+	int (*eee_set)(struct xrdp_m3_mac_dev *self, int enable);
+	int (*dev_add)(struct xrdp_m3_mac_dev *self);
+	int (*dev_del)(struct xrdp_m3_mac_dev *self);
+	int (*drv_init)(struct xrdp_m3_mac_drv *mac_drv);
+	int (*loopback_set)(struct xrdp_m3_mac_dev *self, int loopback);
+};
+struct xrdp_m3_mac_dev {
+	struct xrdp_m3_mac_drv *mac_drv;
+	int mac_id;
+	void *priv;
+};
+
+typedef char xrdp_m3_chk_mac_dev_size[(sizeof(struct xrdp_m3_mac_dev) == 24) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_init_off[(offsetof(struct xrdp_m3_mac_drv, init) == 24) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_enable_off[(offsetof(struct xrdp_m3_mac_drv, enable) == 32) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_disable_off[(offsetof(struct xrdp_m3_mac_drv, disable) == 40) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_cfg_get_off[(offsetof(struct xrdp_m3_mac_drv, cfg_get) == 48) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_cfg_set_off[(offsetof(struct xrdp_m3_mac_drv, cfg_set) == 56) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_pause_set_off[(offsetof(struct xrdp_m3_mac_drv, pause_set) == 64) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_stats_get_off[(offsetof(struct xrdp_m3_mac_drv, stats_get) == 80) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_mtu_set_off[(offsetof(struct xrdp_m3_mac_drv, mtu_set) == 96) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_eee_set_off[(offsetof(struct xrdp_m3_mac_drv, eee_set) == 104) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_loopback_off[(offsetof(struct xrdp_m3_mac_drv, loopback_set) == 136) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_drv_size[(sizeof(struct xrdp_m3_mac_drv) == 144) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_cfg_size[(sizeof(struct xrdp_m3_mac_cfg) == 8) ? 1 : -1];
+typedef char xrdp_m3_chk_mac_stats_size[(sizeof(struct xrdp_m3_mac_stats) == 456) ? 1 : -1];
+
+/* Handles kept for post-stage3 read-only diagnostics (mac_dev_get is not exported). */
+static struct xrdp_m3_mac_dev *xrdp_m3_lport_devs[XRD_LPORT_PORT_NUM];
+static phy_dev_t *xrdp_m3_phys[XRD_LPORT_PORT_NUM];
+
+extern int mac_drivers_set(void);
+extern int mac_driver_init(int mac_type);
+extern struct xrdp_m3_mac_dev *mac_dev_add(int mac_type, int mac_id, void *priv);
+extern int mac_dev_del(struct xrdp_m3_mac_dev *mac_dev);
+
+/* data_path_init() is declared in the proprietary data_path_init.h (option A). */
+extern int data_path_init(dpi_params_t *dpi_params);
+
+/* RU blocks linked into the GPL closure.  BBH_RX/TX are handled separately. */
+extern const ru_block_rec QM_BLOCK;
+extern const ru_block_rec DQM_BLOCK;
+extern const ru_block_rec RNR_MEM_BLOCK;
+extern const ru_block_rec RNR_INST_BLOCK;
+extern const ru_block_rec RNR_CNTXT_BLOCK;
+extern const ru_block_rec RNR_PRED_BLOCK;
+extern const ru_block_rec RNR_REGS_BLOCK;
+extern const ru_block_rec RNR_QUAD_BLOCK;
+extern const ru_block_rec PSRAM_BLOCK;
+extern const ru_block_rec FPM_BLOCK;
+extern const ru_block_rec DSPTCHR_BLOCK;
+extern const ru_block_rec UBUS_MSTR_BLOCK;
+extern const ru_block_rec UBUS_SLV_BLOCK;
+extern const ru_block_rec XLIF_RX_IF_BLOCK;
+extern const ru_block_rec XLIF_TX_IF_BLOCK;
+extern const ru_block_rec SBPM_BLOCK;
+extern const ru_block_rec DMA_BLOCK;
+extern const ru_block_rec TCAM_BLOCK;
+extern const ru_block_rec HASH_BLOCK;
+extern const ru_block_rec CNPL_BLOCK;
+extern const ru_block_rec NATC_BLOCK;
+extern const ru_block_rec NATC_ENG_BLOCK;
+extern const ru_block_rec NATC_CFG_BLOCK;
+extern const ru_block_rec NATC_CTRS_BLOCK;
+extern const ru_block_rec NATC_KEY_MASK_BLOCK;
+extern const ru_block_rec NATC_DDR_CFG_BLOCK;
+extern const ru_block_rec NATC_INDIR_BLOCK;
+extern const ru_block_rec BBH_TX_BLOCK;
+extern const ru_block_rec BBH_RX_BLOCK;
+extern unsigned long BBH_RX_ADDRS[];
+extern unsigned long BBH_TX_ADDRS[];
+
+static const ru_block_rec * const xrdp_ru_blocks[] = {
+	&QM_BLOCK, &DQM_BLOCK, &RNR_MEM_BLOCK, &RNR_INST_BLOCK,
+	&RNR_CNTXT_BLOCK, &RNR_PRED_BLOCK, &RNR_REGS_BLOCK, &RNR_QUAD_BLOCK,
+	&PSRAM_BLOCK, &FPM_BLOCK, &DSPTCHR_BLOCK, &UBUS_MSTR_BLOCK,
+	&UBUS_SLV_BLOCK, &XLIF_RX_IF_BLOCK, &XLIF_TX_IF_BLOCK, &SBPM_BLOCK,
+	&DMA_BLOCK, &TCAM_BLOCK, &HASH_BLOCK, &CNPL_BLOCK,
+	&NATC_BLOCK, &NATC_ENG_BLOCK, &NATC_CFG_BLOCK, &NATC_CTRS_BLOCK,
+	&NATC_KEY_MASK_BLOCK, &NATC_DDR_CFG_BLOCK, &NATC_INDIR_BLOCK,
+};
+
+static const u16 xrdp_pmb_devs[] = {
+	PMB_ADDR_XRDP, PMB_ADDR_XRDP_QM,
+	PMB_ADDR_XRDP_RC_QUAD0, PMB_ADDR_XRDP_RC_QUAD1,
+	PMB_ADDR_XRDP_RC_QUAD2, PMB_ADDR_XRDP_RC_QUAD3,
+};
+
+struct xrdp_m3_ctx {
+	bool bpcm_ok;
+	bool all_zones_on;
+	unsigned int xrdp_zones;
+	bool freq_ok;
+	unsigned int freq_mhz;
+	void *fpm_va;
+	unsigned int fpm_size;
+	void *rnr_va;
+	unsigned int rnr_size;
+	bool reserves_ok;
+	unsigned long xrdp_virt;
+	unsigned long wan_virt;
+	bool map_ok;
+	bool wan_map_ok;
+	dpi_params_t dpi;
+	bool dpi_ok;
+	bool remapped;
+	bool powered;
+};
+
+static struct xrdp_m3_ctx ctx;
+
+struct xrdp_m3_tx_state {
+	bool ready;
+	bool auto_reply;
+	int port;
+	u16 qm_q;
+	u8 src_mac[6];
+	u8 board_ip[4];
+	u8 host_ip[4];
+	u32 sent;
+	u32 errors;
+	u32 arp_replies;
+	u32 icmp_replies;
+	u32 skipped;
+	u32 test_sent;
+};
+
+static struct xrdp_m3_tx_state tx;
+
+typedef char xrdp_m3_chk_tx_desc_size[(sizeof(RDD_CPU_TX_DESCRIPTOR_DTS) == 16) ? 1 : -1];
+
+static void probe_pll_freq(void)
+{
+	u32 ch01 = 0, ndiv = 0, pdiv = 0;
+	unsigned int freq = 0;
+	unsigned long fret;
+	int r0, r1, r2;
+
+	r0 = ReadBPCMRegister(PMB_ADDR_RDPPLL, 0x0b, &ch01);
+	r1 = ReadBPCMRegister(PMB_ADDR_RDPPLL, 0x11, &ndiv);
+	r2 = ReadBPCMRegister(PMB_ADDR_RDPPLL, 0x12, &pdiv);
+	pr_info("xrdp_m3: RDPPLL dev=%#x ch01_cfg=%#010x(ret=%d) decndiv=%#010x(ret=%d) decpdiv=%#010x(ret=%d)\n",
+		PMB_ADDR_RDPPLL, ch01, r0, ndiv, r1, pdiv, r2);
+
+	fret = get_rdp_freq(&freq);
+	pr_info("xrdp_m3: get_rdp_freq ret=%lu rdp_freq=%u MHz\n", fret, freq);
+	if (!r0 && !r1 && !r2 && freq) {
+		ctx.freq_ok = true;
+		ctx.freq_mhz = freq;
+	}
+}
+
+static int bpcm_read_zones(u16 dev, u32 *cap_out, unsigned int *zones_out,
+			   bool *all_on, bool verbose)
+{
+	u32 cap = 0, sr = 0, ctrl;
+	unsigned int i, nz;
+	bool on = true;
+	int ret;
+
+	ret = ReadBPCMRegister(dev, BPCM_REG_CAPABILITIES, &cap);
+	if (ret) {
+		pr_warn("xrdp_m3: PMB(%#x) capabilities read failed: %d\n", dev, ret);
+		return ret;
+	}
+	nz = cap & 0xff;
+	if (nz < 1 || nz > BPCM_MAX_ZONES)
+		nz = 1;
+	ret = ReadBPCMRegister(dev, BPCM_REG_SR_CONTROL, &sr);
+	if (verbose || ret)
+		pr_info("xrdp_m3: PMB(%#x) capabilities=%#010x zones=%u sr_control=%#010x(ret=%d)\n",
+			dev, cap, nz, sr, ret);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < nz; i++) {
+		int off = BPCM_REG_ZONE(i);
+
+		ret = ReadBPCMRegister(dev, off, &ctrl);
+		if (ret) {
+			pr_warn("xrdp_m3: PMB(%#x) zone%u read failed: %d\n", dev, i, ret);
+			return ret;
+		}
+		if (!(ctrl & ZONE_CTL_PWR_ON_STATE))
+			on = false;
+		if (verbose)
+			pr_info("xrdp_m3: PMB(%#x) zone%u ctrl=%#010x pwr_on=%u pwr_off=%u\n",
+				dev, i, ctrl, !!(ctrl & ZONE_CTL_PWR_ON_STATE),
+				!!(ctrl & ZONE_CTL_PWR_OFF_STATE));
+	}
+	if (cap_out)
+		*cap_out = cap;
+	if (zones_out)
+		*zones_out = nz;
+	if (all_on)
+		*all_on = on;
+	return 0;
+}
+
+static void probe_bpcm_all(bool verbose)
+{
+	bool all = true;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(xrdp_pmb_devs); i++) {
+		bool on = false;
+		u32 cap = 0;
+		unsigned int nz = 0;
+
+		if (bpcm_read_zones(xrdp_pmb_devs[i], &cap, &nz, &on, verbose)) {
+			all = false;
+			continue;
+		}
+		if (i == 0) {
+			ctx.bpcm_ok = true;
+			ctx.xrdp_zones = nz;
+		}
+		if (!on)
+			all = false;
+	}
+	ctx.all_zones_on = ctx.bpcm_ok && all;
+	pr_info("xrdp_m3: BPCM summary bpcm_ok=%d all_zones_on=%d\n",
+		ctx.bpcm_ok, ctx.all_zones_on);
+}
+
+static void probe_reserves(void)
+{
+	char key[32];
+	int ret;
+
+	ctx.fpm_va = NULL;
+	ctx.fpm_size = 0;
+	ctx.rnr_va = NULL;
+	ctx.rnr_size = 0;
+
+	strscpy(key, "fpm_pool", sizeof(key));
+	ret = BcmMemReserveGetByName(key, &ctx.fpm_va, &ctx.fpm_size);
+	pr_info("xrdp_m3: reserve fpm_pool ret=%d va=%px size=%u (%#x)\n",
+		ret, ctx.fpm_va, ctx.fpm_size, ctx.fpm_size);
+
+	strscpy(key, "rnr_tbls", sizeof(key));
+	ret = BcmMemReserveGetByName(key, &ctx.rnr_va, &ctx.rnr_size);
+	pr_info("xrdp_m3: reserve rnr_tbls ret=%d va=%px size=%u (%#x)\n",
+		ret, ctx.rnr_va, ctx.rnr_size, ctx.rnr_size);
+
+	ctx.reserves_ok = ctx.fpm_va && ctx.rnr_va && ctx.fpm_size && ctx.rnr_size;
+}
+
+static void probe_maps(void)
+{
+	ctx.xrdp_virt = bcm_io_block_address[XRDP_IDX];
+	ctx.wan_virt = bcm_io_block_address[WANBBH_IDX];
+	ctx.map_ok = ctx.xrdp_virt &&
+		(bcm_io_blocks[XRDP_IDX].size >= (unsigned int)XRDP_SIZE);
+	ctx.wan_map_ok = ctx.wan_virt != 0;
+
+	pr_info("xrdp_m3: XRDP idx=%d phys=%#lx size=%#x virt=%#lx map_ok=%d\n",
+		XRDP_IDX, (unsigned long)XRDP_PHYS_BASE,
+		bcm_io_blocks[XRDP_IDX].size, ctx.xrdp_virt, ctx.map_ok);
+	pr_info("xrdp_m3: WANBBH idx=%d phys=%#lx size=%#x virt=%#lx map_ok=%d\n",
+		WANBBH_IDX, (unsigned long)WANBBH_PHYS_BASE,
+		bcm_io_blocks[WANBBH_IDX].size, ctx.wan_virt, ctx.wan_map_ok);
+}
+
+static int xrdp_build_dpi(void)
+{
+	dpi_params_t *d = &ctx.dpi;
+	u32 fpm_size = ctx.fpm_size;
+
+	memset(d, 0, sizeof(*d));
+	d->mtu_size = RDPA_MTU;
+	d->headroom_size = RDPA_DS_LITE_HEADROOM_SIZE;
+	d->bcmsw_tag = (bcm_tag_t)XRD_BCMSW_TAG_NONE;
+	d->rdp_ddr_pkt_base_virt = ctx.fpm_va;
+	d->rdp_ddr_rnr_tables_base_virt = ctx.rnr_va;
+	d->enabled_port_map = 0;
+	d->runner_freq = ctx.freq_mhz;
+	d->bbh_id_gbe_wan = BBH_ID_NULL;
+	d->number_of_ds_queues = XRD_QM_DS_DEFAULT;
+	d->number_of_us_queues = XRD_QM_US_DEFAULT;
+	d->number_of_service_queues = XRD_QM_SVC_DEFAULT;
+	d->dpu_split_scheduling_mode = 0;
+	d->iptv_table_size = hash_max_256_entries_per_engine;
+	d->arl_table_size = hash_max_256_entries_per_engine;
+	d->xfi_port = bcm_misc_xfi_port_get();
+
+	if ((FPM_BUF_SIZE_256 * FPM_BUF_MAX_BASE_BUFFS) >= RDPA_MTU)
+		d->fpm_buf_size = FPM_BUF_SIZE_256;
+	else if ((FPM_BUF_SIZE_512 * FPM_BUF_MAX_BASE_BUFFS) >= RDPA_MTU)
+		d->fpm_buf_size = FPM_BUF_SIZE_512;
+	else if ((FPM_BUF_SIZE_1K * FPM_BUF_MAX_BASE_BUFFS) >= RDPA_MTU)
+		d->fpm_buf_size = FPM_BUF_SIZE_1K;
+	else
+		d->fpm_buf_size = FPM_BUF_SIZE_2K;
+
+	/* Vendor rdpa_system_hw_cfg.c:205-221: grow the token for >128M. */
+	if (d->fpm_buf_size == FPM_BUF_SIZE_256) {
+		if ((fpm_size >> 20) >= 128)
+			d->fpm_buf_size = FPM_BUF_SIZE_2K;
+		else if ((fpm_size >> 20) >= 64)
+			d->fpm_buf_size = FPM_BUF_SIZE_1K;
+		else if ((fpm_size >> 20) >= 32)
+			d->fpm_buf_size = FPM_BUF_SIZE_512;
+	}
+
+	pr_info("xrdp_m3: dpi_params mtu=%u headroom=%u bcmsw_tag=%d runner_freq=%u fpm_buf_size=%u\n",
+		d->mtu_size, d->headroom_size, (int)d->bcmsw_tag, d->runner_freq,
+		d->fpm_buf_size);
+	pr_info("xrdp_m3: dpi_params queues ds=%u us=%u svc=%u iptv=%d arl=%d xfi=%d wan_bbh=%u\n",
+		d->number_of_ds_queues, d->number_of_us_queues,
+		d->number_of_service_queues, (int)d->iptv_table_size,
+		(int)d->arl_table_size, d->xfi_port, d->bbh_id_gbe_wan);
+	pr_info("xrdp_m3: dpi_params fpm=%px rnr_tbls=%px (fpm tokens need %u bytes, have %u)\n",
+		d->rdp_ddr_pkt_base_virt, d->rdp_ddr_rnr_tables_base_virt,
+		d->fpm_buf_size * TOTAL_FPM_TOKENS, fpm_size);
+
+	if (!ctx.freq_ok || !ctx.reserves_ok || !ctx.map_ok)
+		return -ENODEV;
+	if (fpm_size < d->fpm_buf_size * TOTAL_FPM_TOKENS) {
+		pr_err("xrdp_m3: fpm pool too small for selected buffer size\n");
+		return -ENOMEM;
+	}
+	ctx.dpi_ok = true;
+	return 0;
+}
+
+static bool block_is_mapped(const ru_block_rec *blk)
+{
+	return blk && blk->addr && blk->addr_count && blk->addr[0] >= ctx.xrdp_virt;
+}
+
+static void dump_remap_plan(void)
+{
+	unsigned long base = ctx.map_ok ?
+		bcm_io_block_virt_base_get(XRDP_IDX, XRDP_PHYS_BASE) : 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(xrdp_ru_blocks); i++) {
+		const ru_block_rec *b = xrdp_ru_blocks[i];
+		unsigned long a0 = (b->addr && b->addr_count) ? b->addr[0] : 0;
+		bool mapped = block_is_mapped(b);
+		unsigned long plan = mapped || !base ? a0 : a0 + base;
+
+		pr_info("xrdp_m3: ru %-10s n=%u phys=%#lx %s=%#lx\n",
+			b->name, b->addr_count, a0,
+			mapped ? "virt" : "plan", plan);
+	}
+	pr_info("xrdp_m3: ru BBH_RX     n=%u lan0=%#lx pon=%#lx\n",
+		BBH_RX_BLOCK.addr_count, BBH_RX_ADDRS[0], BBH_RX_ADDRS[BBH_ID_PON]);
+	pr_info("xrdp_m3: ru BBH_TX     n=%u lan0=%#lx pon=%#lx\n",
+		BBH_TX_BLOCK.addr_count, BBH_TX_ADDRS[0], BBH_TX_ADDRS[BBH_ID_PON]);
+}
+
+static int remap_ru_blocks_m2(void)
+{
+	unsigned long xb, wb;
+	unsigned int i;
+
+	if (!ctx.map_ok)
+		return -ENODEV;
+	xb = bcm_io_block_virt_base_get(XRDP_IDX, XRDP_PHYS_BASE);
+	wb = ctx.wan_map_ok ?
+		bcm_io_block_virt_base_get(WANBBH_IDX, WANBBH_PHYS_BASE) : 0;
+	pr_info("xrdp_m3: remap virt_base XRDP=%#lx WANBBH=%#lx\n", xb, wb);
+
+	for (i = 0; i < ARRAY_SIZE(xrdp_ru_blocks); i++) {
+		const ru_block_rec *b = xrdp_ru_blocks[i];
+		unsigned long before;
+
+		if (!b->addr || !b->addr_count)
+			continue;
+		if (block_is_mapped(b))
+			continue;
+		before = b->addr[0];
+		remap_ru_block_single(XRDP_IDX, (ru_block_rec *)b,
+				      (uint32_t)XRDP_PHYS_BASE);
+		pr_info("xrdp_m3: remap %-10s %#lx -> %#lx\n",
+			b->name, before, b->addr[0]);
+		if (!block_is_mapped(b)) {
+			pr_err("xrdp_m3: remap %s produced %#lx outside XRDP window\n",
+				b->name, b->addr[0]);
+			return -EIO;
+		}
+	}
+
+	if (BBH_RX_ADDRS[0] < ctx.xrdp_virt) {
+		for (i = BBH_ID_FIRST; i < BBH_ID_PON; i++) {
+			BBH_RX_ADDRS[i] += xb;
+			BBH_TX_ADDRS[i] += xb;
+		}
+	}
+	if (ctx.wan_map_ok && BBH_RX_ADDRS[BBH_ID_PON] < ctx.wan_virt) {
+		BBH_RX_ADDRS[BBH_ID_PON] += wb;
+		BBH_TX_ADDRS[BBH_ID_PON] += wb;
+	}
+	if (BBH_RX_ADDRS[0] < ctx.xrdp_virt) {
+		pr_err("xrdp_m3: BBH LAN addresses were not remapped\n");
+		return -EIO;
+	}
+	if (!ctx.wan_map_ok)
+		pr_warn("xrdp_m3: WANBBH is not mapped; BBH_ID_PON left physical (unused by data_path_init)\n");
+	pr_info("xrdp_m3: BBH lan0 rx=%#lx tx=%#lx pon rx=%#lx tx=%#lx\n",
+		BBH_RX_ADDRS[0], BBH_TX_ADDRS[0],
+		BBH_RX_ADDRS[BBH_ID_PON], BBH_TX_ADDRS[BBH_ID_PON]);
+	ctx.remapped = true;
+	return 0;
+}
+
+static unsigned long rnr_regs_virt(unsigned int idx)
+{
+	unsigned long a = RNR_REGS_BLOCK.addr[idx];
+
+	if (a >= ctx.xrdp_virt)
+		return a;
+	return ctx.xrdp_virt + (a - XRDP_PHYS_BASE);
+}
+
+static void rnr_readback(const char *tag)
+{
+	static const unsigned int cores[] = { 0, 2 };
+	unsigned int i;
+
+	if (!ctx.map_ok || !ctx.powered) {
+		pr_info("xrdp_m3: RNR readback (%s) skipped (map_ok=%d powered=%d)\n",
+			tag, ctx.map_ok, ctx.powered);
+		return;
+	}
+	for (i = 0; i < ARRAY_SIZE(cores); i++) {
+		unsigned int c = cores[i];
+		void __iomem *p = (void __iomem *)rnr_regs_virt(c);
+		u32 gctl = readl(p + RNR_REG_GLOBAL_CTRL);
+		u32 gcfg = readl(p + RNR_REG_GEN_CFG);
+
+		pr_info("xrdp_m3: RNR[%02u] %s global_ctrl=%#010x gen_cfg=%#010x\n",
+			c, tag, gctl, gcfg);
+	}
+}
+
+static int bpcm_power_on_device(u16 dev, unsigned int *zones_out)
+{
+	u32 cap = 0, ctrl, value;
+	unsigned int i, nz;
+	int ret;
+
+	ret = ReadBPCMRegister(dev, BPCM_REG_CAPABILITIES, &cap);
+	if (ret) {
+		pr_warn("xrdp_m3: PMB(%#x) capabilities read failed: %d\n", dev, ret);
+		return ret;
+	}
+	nz = cap & 0xff;
+	if (nz < 1 || nz > BPCM_MAX_ZONES)
+		nz = 1;
+	if (zones_out)
+		*zones_out = nz;
+	for (i = 0; i < nz; i++) {
+		int off = BPCM_REG_ZONE(i);
+
+		ret = ReadBPCMRegister(dev, off, &ctrl);
+		if (ret)
+			return ret;
+		if (ctrl & ZONE_CTL_PWR_ON_STATE) {
+			pr_info("xrdp_m3: PMB(%#x) zone%u already pwr_on ctrl=%#010x\n",
+				dev, i, ctrl);
+			continue;
+		}
+		value = ctrl;
+		value &= ~ZONE_CTL_PWR_DN_REQ;
+		value |= ZONE_CTL_DPG_CTL_EN | ZONE_CTL_PWR_UP_REQ |
+			 ZONE_CTL_MEM_PWR_CTL_EN | ZONE_CTL_BLK_RESET_ASSERT;
+		pr_info("xrdp_m3: PMB(%#x) zone%u power ctrl %#010x -> %#010x\n",
+			dev, i, ctrl, value);
+		ret = WriteBPCMRegister(dev, off, value);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+static bool pmb_all_zones_on(const u16 *devs, const unsigned int *zones, int n)
+{
+	int i;
+	unsigned int z;
+
+	for (i = 0; i < n; i++) {
+		for (z = 0; z < zones[i]; z++) {
+			u32 ctrl = 0;
+			int ret = ReadBPCMRegister(devs[i], BPCM_REG_ZONE(z),
+						   &ctrl);
+
+			if (ret || !(ctrl & ZONE_CTL_PWR_ON_STATE))
+				return false;
+		}
+	}
+	return true;
+}
+
+static int wait_powered(const u16 *devs, const unsigned int *zones, int n)
+{
+	int polls;
+
+	for (polls = 0; polls < 400; polls++) {
+		if (pmb_all_zones_on(devs, zones, n)) {
+			pr_info("xrdp_m3: all PMB zones powered after %d polls\n",
+				polls);
+			return 0;
+		}
+		usleep_range(500, 1000);
+	}
+	pr_err("xrdp_m3: PMB zones did not report PWR_ON within 400 polls\n");
+	return -ETIMEDOUT;
+}
+
+static int bpcm_sr_clear(u16 dev)
+{
+	u32 reg = 0, val, rb = 0;
+	int i, ret;
+
+	ret = ReadBPCMRegister(dev, BPCM_REG_SR_CONTROL, &reg);
+	if (ret) {
+		pr_err("xrdp_m3: PMB(%#x) sr_control clear read failed: %d\n",
+			dev, ret);
+		return ret;
+	}
+	val = reg & 0xffffff00u;
+	ret = WriteBPCMRegister(dev, BPCM_REG_SR_CONTROL, val);
+	if (ret) {
+		pr_err("xrdp_m3: PMB(%#x) sr_control clear write %#010x failed: %d\n",
+			dev, val, ret);
+		return ret;
+	}
+	for (i = 0; i < BPCM_SR_CLEAR_POLL_TRIES; i++) {
+		ret = ReadBPCMRegister(dev, BPCM_REG_SR_CONTROL, &rb);
+		if (!ret && rb == val) {
+			pr_info("xrdp_m3: PMB(%#x) sr_control %#010x -> %#010x (clear, readback=%#010x, tries=%d)\n",
+				dev, reg, val, rb, i + 1);
+			return 0;
+		}
+		if (i + 1 < BPCM_SR_CLEAR_POLL_TRIES)
+			usleep_range(BPCM_SR_CLEAR_POLL_US,
+				     BPCM_SR_CLEAR_POLL_US + 1000);
+	}
+	pr_err("xrdp_m3: PMB(%#x) sr clear FAILED: expected=%#010x readback=%#010x read_ret=%d after %d tries; aborting before data_path_init\n",
+		dev, val, rb, ret, BPCM_SR_CLEAR_POLL_TRIES);
+	return -EIO;
+}
+
+static int bpcm_sr_release(u16 dev)
+{
+	u32 rb = 0;
+	int i, wret = 0, rret = -EAGAIN;
+
+	for (i = 0; i < BPCM_SR_RELEASE_TRIES; i++) {
+		rret = -EAGAIN;
+		wret = WriteBPCMRegister(dev, BPCM_REG_SR_CONTROL,
+					 BPCM_SR_RELEASE_VALUE);
+		if (!wret) {
+			rret = ReadBPCMRegister(dev, BPCM_REG_SR_CONTROL, &rb);
+			if (!rret && rb == BPCM_SR_RELEASE_VALUE) {
+				pr_info("xrdp_m3: PMB(%#x) sr_control write %#010x (release) readback=%#010x tries=%d\n",
+					dev, BPCM_SR_RELEASE_VALUE, rb,
+					i + 1);
+				return 0;
+			}
+		}
+		if (i == 0)
+			pr_warn("xrdp_m3: PMB(%#x) sr release retry: write=%#010x wret=%d rret=%d readback=%#010x (up to ~1s)\n",
+				dev, BPCM_SR_RELEASE_VALUE, wret, rret, rb);
+		if (i + 1 < BPCM_SR_RELEASE_TRIES)
+			usleep_range(BPCM_SR_RELEASE_POLL_US,
+				     BPCM_SR_RELEASE_POLL_US + 1000);
+	}
+	pr_err("xrdp_m3: PMB(%#x) sr release FAILED: write=%#010x wret=%d rret=%d readback=%#010x after %d tries (~1s); aborting before data_path_init\n",
+		dev, BPCM_SR_RELEASE_VALUE, wret, rret, rb,
+		BPCM_SR_RELEASE_TRIES);
+	return -EIO;
+}
+
+/* Vendor pmc_xrdp.c sequence: power all, clear all resets, release all, credits. */
+static int xrdp_power_reset(bool do_readback)
+{
+	unsigned int zones[ARRAY_SIZE(xrdp_pmb_devs)] = { 0 };
+	int i, ret, status = 0;
+
+	for (i = 0; i < ARRAY_SIZE(xrdp_pmb_devs); i++) {
+		ret = bpcm_power_on_device(xrdp_pmb_devs[i], &zones[i]);
+		if (ret) {
+			pr_err("xrdp_m3: power-on PMB(%#x) failed: %d\n",
+				xrdp_pmb_devs[i], ret);
+			status |= ret;
+		}
+	}
+	if (status)
+		return status;
+
+	ret = wait_powered(xrdp_pmb_devs, zones, ARRAY_SIZE(xrdp_pmb_devs));
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(xrdp_pmb_devs); i++) {
+		ret = bpcm_sr_clear(xrdp_pmb_devs[i]);
+		if (ret) {
+			pr_err("xrdp_m3: sr clear PMB(%#x) failed: %d\n",
+				xrdp_pmb_devs[i], ret);
+			status |= ret;
+		}
+	}
+	if (status)
+		return status;
+
+	for (i = 0; i < ARRAY_SIZE(xrdp_pmb_devs); i++) {
+		ret = bpcm_sr_release(xrdp_pmb_devs[i]);
+		if (ret) {
+			pr_err("xrdp_m3: sr release PMB(%#x) failed: %d\n",
+				xrdp_pmb_devs[i], ret);
+			status |= ret;
+		}
+	}
+	if (status)
+		return status;
+
+	for (i = 0; i < 4; i++) {
+		MST_PORT_NODE node = MST_PORT_NODE_RQ0 + i;
+
+		ret = ubus_master_set_token_credits(node, 20, 1);
+		pr_info("xrdp_m3: UBUS RQ%d token20 credits=1 ret=%d\n", i, ret);
+		if (ret)
+			status |= ret;
+	}
+	if (status)
+		return status;
+
+	ctx.powered = true;
+	if (do_readback) {
+		probe_bpcm_all(true);
+		rnr_readback("post-reset");
+	}
+	pr_info("xrdp_m3: XRDP/QM/Runner-quad power + reset release + VPB credits done\n");
+	return 0;
+}
+
+static void precheck_all(void)
+{
+	probe_pll_freq();
+	probe_bpcm_all(true);
+	probe_reserves();
+	probe_maps();
+	xrdp_build_dpi();
+	dump_remap_plan();
+}
+
+static int xrdp_m3_map_irq(int rxq)
+{
+	struct device_node *gic;
+	struct of_phandle_args a = { 0 };
+	unsigned int irq;
+
+	gic = of_find_compatible_node(NULL, NULL, "arm,gic-400");
+	if (!gic) {
+		pr_err("xrdp_m3: no arm,gic-400 node in DT\n");
+		return -ENODEV;
+	}
+	a.np = gic;
+	a.args_count = 3;
+	a.args[0] = GIC_SPI;
+	a.args[1] = 128 + rxq; /* 160 - SPI_TABLE_OFFSET(32) */
+	a.args[2] = IRQ_TYPE_LEVEL_HIGH;
+	irq = irq_create_of_mapping(&a);
+	of_node_put(gic);
+	if (!irq || irq == (unsigned int)-1)
+		return -ENODEV;
+	return (int)irq;
+}
+
+static const char *xrdp_m3_vport_name(u16 vport, char *buf, size_t len)
+{
+	if (vport == 0)
+		return "WAN0";
+	if (vport >= 1 && vport <= 8) {
+		snprintf(buf, len, "LAN%u", vport - 1);
+		return buf;
+	}
+	if (vport >= 9 && vport <= 15) {
+		snprintf(buf, len, "CPU%u", vport - 9);
+		return buf;
+	}
+	if (vport == 16)
+		return "FLOOD";
+	if (vport == 37)
+		return "WAN1";
+	if (vport == 39)
+		return "VIRT";
+	snprintf(buf, len, "v%u", vport);
+	return buf;
+}
+
+static void xrdp_m3_dump_pkt(const rdpa_cpu_rx_info_t *info, unsigned int seq)
+{
+	const u8 *pkt = info->data ? (const u8 *)info->data + info->data_offset : NULL;
+	char vbuf[12];
+	u16 etype = 0;
+
+	if (!pkt || info->size < 14) {
+		pr_info("xrdp_m3: RX#%u ring=%u vport=%u(%s) src_port=%d reason=%u size=%u pkt=%px\n",
+			seq, M3_DATA_RING, info->vport,
+			xrdp_m3_vport_name(info->vport, vbuf, sizeof(vbuf)),
+			(int)info->src_port, (int)info->reason, info->size, pkt);
+		return;
+	}
+
+	etype = ((u16)pkt[12] << 8) | pkt[13];
+	pr_info("xrdp_m3: RX#%u ring=%u vport=%u(%s) src_port=%d reason=%u rdata=%#x size=%u dst=%pM src=%pM etype=%#06x\n",
+		seq, M3_DATA_RING, info->vport,
+		xrdp_m3_vport_name(info->vport, vbuf, sizeof(vbuf)),
+		(int)info->src_port, (int)info->reason, info->reason_data,
+		info->size, pkt, pkt + 6, etype);
+}
+
+static int xrdp_m3_parse_ipv4(const char *s, u8 out[4])
+{
+	const char *p = s;
+	int part;
+
+	if (!p || !*p)
+		return -EINVAL;
+	for (part = 0; part < 4; part++) {
+		unsigned int val = 0;
+		int digits = 0;
+
+		while (*p >= '0' && *p <= '9') {
+			val = val * 10 + (unsigned int)(*p - '0');
+			if (val > 255)
+				return -EINVAL;
+			p++;
+			digits++;
+		}
+		if (!digits)
+			return -EINVAL;
+		out[part] = (u8)val;
+		if (part < 3) {
+			if (*p != '.')
+				return -EINVAL;
+			p++;
+		}
+	}
+	return *p ? -EINVAL : 0;
+}
+
+static int xrdp_m3_parse_mac(const char *s, u8 out[6])
+{
+	const char *p = s;
+	int i;
+
+	if (!p || !*p)
+		return -EINVAL;
+	for (i = 0; i < 6; i++) {
+		unsigned int val = 0;
+		int digits = 0;
+
+		while (digits < 2) {
+			char c = *p;
+
+			if (c >= '0' && c <= '9')
+				val = (val << 4) | (unsigned int)(c - '0');
+			else if (c >= 'a' && c <= 'f')
+				val = (val << 4) | (unsigned int)(c - 'a' + 10);
+			else if (c >= 'A' && c <= 'F')
+				val = (val << 4) | (unsigned int)(c - 'A' + 10);
+			else
+				break;
+			p++;
+			digits++;
+		}
+		if (!digits)
+			return -EINVAL;
+		out[i] = (u8)val;
+		if (i < 5) {
+			if (*p != ':')
+				return -EINVAL;
+			p++;
+		}
+	}
+	return *p ? -EINVAL : 0;
+}
+
+static int xrdp_m3_tx_parse_params(void)
+{
+	memset(&tx, 0, sizeof(tx));
+	if (tx_port < 0 || tx_port > 3)
+		return -EINVAL;
+	if (tx_test < 0 || tx_test > XRD_TX_MAX_PKTS)
+		return -EINVAL;
+	if (tx_gap_ms < 0)
+		tx_gap_ms = 0;
+	if (tx_gap_ms > XRD_TX_GAP_MAX_MS)
+		tx_gap_ms = XRD_TX_GAP_MAX_MS;
+	if (xrdp_m3_parse_ipv4(board_ip, tx.board_ip))
+		return -EINVAL;
+	if (xrdp_m3_parse_ipv4(host_ip, tx.host_ip))
+		return -EINVAL;
+	if (xrdp_m3_parse_mac(src_mac, tx.src_mac))
+		return -EINVAL;
+	tx.port = tx_port;
+	tx.auto_reply = tx_auto_reply;
+	return 0;
+}
+
+static u16 xrdp_m3_get_be16(const u8 *p)
+{
+	return (u16)(((u16)p[0] << 8) | p[1]);
+}
+
+static void xrdp_m3_put_be16(u8 *p, u16 v)
+{
+	p[0] = (u8)(v >> 8);
+	p[1] = (u8)v;
+}
+
+static u16 xrdp_m3_csum(const void *data, size_t len)
+{
+	const u8 *p = data;
+	u32 sum = 0;
+
+	while (len > 1) {
+		sum += ((u32)p[0] << 8) | p[1];
+		p += 2;
+		len -= 2;
+	}
+	if (len)
+		sum += (u32)p[0] << 8;
+	while (sum >> 16)
+		sum = (sum & 0xffff) + (sum >> 16);
+	return (u16)~sum;
+}
+
+/* Send one padded Ethernet frame through QM queue 257 + FPM copy path. */
+static int xrdp_m3_tx_frame(const u8 *frame, unsigned int len)
+{
+	RDD_CPU_TX_DESCRIPTOR_DTS desc;
+	bdmf_error_t rc;
+	u32 fpm_bn = 0;
+
+	if (!tx.ready)
+		return -ENODEV;
+	if (len < XRD_TX_FRAME_MIN || len > XRD_TX_FRAME_MAX)
+		return -EINVAL;
+	rc = drv_fpm_alloc_buffer(len, &fpm_bn);
+	if (rc) {
+		tx.errors++;
+		pr_warn_ratelimited("xrdp_m3: tx: FPM alloc len=%u failed rc=%d\n",
+				    len, (int)rc);
+		return -ENOMEM;
+	}
+	drv_fpm_copy_from_host_buffer((void *)frame, fpm_bn & 0xffff, len, 0);
+
+	memset(&desc, 0, sizeof(desc));
+	desc.first_level_q = tx.qm_q;
+	desc.packet_length = len;
+	desc.buffer_number_0_or_abs_0 = fpm_bn & 0x3ffff;
+	desc.payload_offset_or_abs_1 = 0;
+	desc.bn1_or_abs2_or_1588 = 0;
+	desc.lan = 1;
+	desc.wan_flow_source_port = (u8)(tx.port + 1);
+	desc.do_not_recycle = 0;
+	desc.color = 0;
+	desc.abs = 0;
+	desc.valid = 1;
+
+	rc = drv_qm_cpu_tx((uint32_t *)&desc, QM_QUEUE_CPU_TX_EGRESS, 0, 0);
+	if (rc) {
+		drv_fpm_free_buffer(len, fpm_bn);
+		tx.errors++;
+		pr_warn_ratelimited("xrdp_m3: tx: doorbell q=%u len=%u fpm_bn=%#x rc=%d\n",
+				    QM_QUEUE_CPU_TX_EGRESS, len, fpm_bn, (int)rc);
+		return -EIO;
+	}
+	tx.sent++;
+	return 0;
+}
+
+static int xrdp_m3_tx_setup(void)
+{
+	basic_scheduler_cfg_t scfg;
+	basic_scheduler_queue_t qcfg;
+	bdmf_error_t rc;
+	int qbase;
+
+	qbase = drv_qm_get_ds_start();
+	if (qbase < XRD_QM_DS_MIN || tx_port > XRD_QM_DS_MAX - qbase) {
+		pr_err("xrdp_m3: tx: bad DS queue range start=%d port=%d (need %d..%d)\n",
+		       qbase, tx_port, XRD_QM_DS_MIN, XRD_QM_DS_MAX);
+		return -ERANGE;
+	}
+	tx.port = tx_port;
+	tx.qm_q = (u16)(qbase + tx.port);
+	rdd_set_queue_enable(tx.qm_q, 1);
+
+	memset(&scfg, 0, sizeof(scfg));
+	scfg.dwrr_offset = 0;
+	scfg.bbh_queue_index = (u8)tx.port;
+	rc = rdd_basic_scheduler_cfg(rdpa_dir_ds, (u8)tx.port, &scfg);
+	if (rc) {
+		pr_err("xrdp_m3: tx: basic_scheduler_cfg ds sched=%d bbh=%d failed rc=%d\n",
+		       tx.port, tx.port, (int)rc);
+		return -EIO;
+	}
+
+	memset(&qcfg, 0, sizeof(qcfg));
+	qcfg.qm_queue_index = (u8)tx.qm_q;
+	qcfg.queue_scheduler_index = 0;
+	qcfg.quantum_number = 255;
+	rc = rdd_basic_scheduler_queue_cfg(rdpa_dir_ds, (u8)tx.port, &qcfg);
+	if (rc) {
+		pr_err("xrdp_m3: tx: basic_scheduler_queue_cfg q=%u sched=%d failed rc=%d\n",
+		       tx.qm_q, tx.port, (int)rc);
+		return -EIO;
+	}
+	tx.ready = true;
+	pr_info("xrdp_m3: tx: ready port=%d vport=%u qm_q=%u bbh_channel=%d sched=%d quantum=255 ds_start=%d\n",
+		tx.port, tx.port + 1, tx.qm_q, tx.port, tx.port, qbase);
+	return 0;
+}
+
+static int xrdp_m3_tx_arp_reply(const u8 *pkt, unsigned int len)
+{
+	u8 frame[XRD_TX_FRAME_MIN];
+	int rc;
+
+	if (len < 42)
+		return 0;
+	if (xrdp_m3_get_be16(pkt + 12) != XRD_ETYPE_ARP)
+		return 0;
+	if (xrdp_m3_get_be16(pkt + 14) != 1 ||
+	    xrdp_m3_get_be16(pkt + 16) != XRD_ETYPE_IPV4 ||
+	    pkt[18] != 6 || pkt[19] != 4 ||
+	    xrdp_m3_get_be16(pkt + 20) != 1)
+		return 0;
+	if (memcmp(pkt + 38, tx.board_ip, 4))
+		return 0;
+
+	memset(frame, 0, sizeof(frame));
+	memcpy(frame, pkt + 22, 6);
+	memcpy(frame + 6, tx.src_mac, 6);
+	xrdp_m3_put_be16(frame + 12, XRD_ETYPE_ARP);
+	xrdp_m3_put_be16(frame + 14, 1);
+	xrdp_m3_put_be16(frame + 16, XRD_ETYPE_IPV4);
+	frame[18] = 6;
+	frame[19] = 4;
+	xrdp_m3_put_be16(frame + 20, 2);
+	memcpy(frame + 22, tx.src_mac, 6);
+	memcpy(frame + 28, tx.board_ip, 4);
+	memcpy(frame + 32, pkt + 22, 6);
+	memcpy(frame + 38, pkt + 28, 4);
+	rc = xrdp_m3_tx_frame(frame, sizeof(frame));
+	if (rc)
+		return rc;
+	tx.arp_replies++;
+	return 1;
+}
+
+static int xrdp_m3_tx_icmp_reply(const u8 *pkt, unsigned int len)
+{
+	u8 frame[XRD_TX_FRAME_MAX];
+	const u8 *ip, *icmp;
+	u8 *ipout, *icmpout;
+	unsigned int ihl, total, icmp_len, flen;
+	u16 csum;
+	int rc;
+
+	if (len < XRD_TX_HLEN + 20 + 8)
+		return 0;
+	if (xrdp_m3_get_be16(pkt + 12) != XRD_ETYPE_IPV4)
+		return 0;
+	ip = pkt + XRD_TX_HLEN;
+	if ((ip[0] >> 4) != 4)
+		return 0;
+	ihl = (unsigned int)(ip[0] & 0x0f) * 4;
+	if (ihl < 20)
+		return 0;
+	total = xrdp_m3_get_be16(ip + 2);
+	if (total < ihl + 8 || total > len - XRD_TX_HLEN)
+		return 0;
+	if (ip[9] != 1 || memcmp(ip + 16, tx.board_ip, 4))
+		return 0;
+	if (xrdp_m3_get_be16(ip + 6) & 0x3fff)
+		return 0;
+	icmp = ip + ihl;
+	if (icmp[0] != 8 || icmp[1] != 0)
+		return 0;
+	icmp_len = total - ihl;
+	flen = XRD_TX_HLEN + 20 + icmp_len;
+	if (flen > XRD_TX_FRAME_MAX) {
+		tx.skipped++;
+		return 0;
+	}
+
+	memset(frame, 0, sizeof(frame));
+	memcpy(frame, pkt + 6, 6);
+	memcpy(frame + 6, tx.src_mac, 6);
+	xrdp_m3_put_be16(frame + 12, XRD_ETYPE_IPV4);
+	ipout = frame + XRD_TX_HLEN;
+	ipout[0] = 0x45;
+	ipout[1] = 0;
+	xrdp_m3_put_be16((u8 *)ipout + 2, (u16)(20 + icmp_len));
+	xrdp_m3_put_be16((u8 *)ipout + 4, 0);
+	xrdp_m3_put_be16((u8 *)ipout + 6, 0);
+	ipout[8] = 64;
+	ipout[9] = 1;
+	memcpy((u8 *)ipout + 12, tx.board_ip, 4);
+	memcpy((u8 *)ipout + 16, ip + 12, 4);
+	csum = xrdp_m3_csum(ipout, 20);
+	xrdp_m3_put_be16((u8 *)ipout + 10, csum);
+	icmpout = frame + XRD_TX_HLEN + 20;
+	icmpout[0] = 0;
+	icmpout[1] = 0;
+	xrdp_m3_put_be16((u8 *)icmpout + 2, 0);
+	memcpy((u8 *)icmpout + 4, icmp + 4, icmp_len - 4);
+	csum = xrdp_m3_csum(icmpout, icmp_len);
+	xrdp_m3_put_be16((u8 *)icmpout + 2, csum);
+	if (flen < XRD_TX_FRAME_MIN)
+		flen = XRD_TX_FRAME_MIN;
+	rc = xrdp_m3_tx_frame(frame, flen);
+	if (rc)
+		return rc;
+	tx.icmp_replies++;
+	return 1;
+}
+
+static void xrdp_m3_tx_rx_reply(const rdpa_cpu_rx_info_t *info)
+{
+	const u8 *pkt;
+	u16 etype;
+	int rc = 0;
+
+	if (!tx.auto_reply || !tx.ready || !info || !info->data)
+		return;
+	if (info->size < XRD_TX_HLEN || info->size > 2048 ||
+	    info->data_offset > 2048 - XRD_TX_HLEN)
+		return;
+	pkt = (const u8 *)info->data + info->data_offset;
+	etype = xrdp_m3_get_be16(pkt + 12);
+	if (etype == XRD_ETYPE_ARP)
+		rc = xrdp_m3_tx_arp_reply(pkt, info->size);
+	else if (etype == XRD_ETYPE_IPV4)
+		rc = xrdp_m3_tx_icmp_reply(pkt, info->size);
+	if (rc > 0)
+		pr_info_ratelimited("xrdp_m3: tx: auto-reply sent etype=%#06x rx_vport=%u src_port=%d\n",
+				    etype, info->vport, (int)info->src_port);
+}
+
+static void xrdp_m3_tx_send_test(void)
+{
+	u8 frame[XRD_TX_FRAME_MIN];
+	int i, rc;
+
+	memset(frame, 0, sizeof(frame));
+	memset(frame, 0xff, 6);
+	memcpy(frame + 6, tx.src_mac, 6);
+	xrdp_m3_put_be16(frame + 12, XRD_ETYPE_ARP);
+	xrdp_m3_put_be16(frame + 14, 1);
+	xrdp_m3_put_be16(frame + 16, XRD_ETYPE_IPV4);
+	frame[18] = 6;
+	frame[19] = 4;
+	xrdp_m3_put_be16(frame + 20, 1);
+	memcpy(frame + 22, tx.src_mac, 6);
+	memcpy(frame + 28, tx.board_ip, 4);
+	memcpy(frame + 38, tx.host_ip, 4);
+	pr_info("xrdp_m3: tx_test: port=%d vport=%u qm_q=%u src=%pM board_ip=%u.%u.%u.%u host_ip=%u.%u.%u.%u count=%d gap_ms=%d\n",
+		tx.port, tx.port + 1, tx.qm_q, tx.src_mac,
+		tx.board_ip[0], tx.board_ip[1], tx.board_ip[2], tx.board_ip[3],
+		tx.host_ip[0], tx.host_ip[1], tx.host_ip[2], tx.host_ip[3],
+		tx_test, tx_gap_ms);
+	for (i = 0; i < tx_test; i++) {
+		rc = xrdp_m3_tx_frame(frame, sizeof(frame));
+		if (!rc)
+			tx.test_sent++;
+		if (i + 1 < tx_test && tx_gap_ms > 0)
+			msleep(tx_gap_ms);
+	}
+	pr_info("xrdp_m3: tx_test: done sent=%u/%d total_tx=%u errors=%u\n",
+		tx.test_sent, tx_test, tx.sent, tx.errors);
+}
+
+
+static irqreturn_t xrdp_m3_irq_hard(int irq, void *dev_id)
+{
+	u32 isr = 0;
+
+	if (ag_drv_ubus_slv_rnr_intr_ctrl_isr_get(&isr))
+		return IRQ_NONE;
+	if (!(isr & (1u << M3_RXQ)))
+		return IRQ_NONE;
+	pr_debug("xrdp_m3: IRQ isr=%#x clear RXQ%u\n", isr, M3_RXQ);
+	ag_drv_ubus_slv_rnr_intr_ctrl_isr_set(1u << M3_RXQ);
+	atomic_inc(&m3_irq_count);
+	return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t xrdp_m3_irq_thread(int irq, void *dev_id)
+{
+	int i;
+
+	for (i = 0; i < rx_budget; i++) {
+		rdpa_cpu_rx_info_t info;
+		unsigned int seq;
+		int rc;
+
+		memset(&info, 0, sizeof(info));
+		rc = rdp_cpu_ring_get_packet(M3_DATA_RING, &info);
+		if (rc) {
+			if (rc != BDMF_ERR_NO_MORE)
+				atomic_inc(&m3_rx_errors);
+			break;
+		}
+		seq = atomic_inc_return(&m3_rx_packets);
+		if (dump_limit > 0 && m3_printed < (unsigned int)dump_limit) {
+			m3_printed++;
+			xrdp_m3_dump_pkt(&info, seq);
+		}
+		if (tx.auto_reply && tx.ready)
+			xrdp_m3_tx_rx_reply(&info);
+		if (info.data)
+			rdp_recycle_buf_to_feed(PDATA_TO_PFKBUFF(info.data, BCM_PKT_HEADROOM));
+		else
+			atomic_inc(&m3_rx_errors);
+	}
+
+	ag_drv_ubus_slv_rnr_intr_ctrl_isr_set(1u << M3_RXQ);
+	if (max_pkts > 0 && !m3_masked &&
+	    atomic_read(&m3_rx_packets) >= max_pkts) {
+		u32 ier = 0;
+
+		if (!xrdp_m3_ier_modify(0, 1u << M3_RXQ, &ier)) {
+			m3_masked = true;
+			pr_info("xrdp_m3: max_pkts=%d reached, masked RXQ%u IRQ\n",
+				max_pkts, M3_RXQ);
+		}
+	}
+	return IRQ_HANDLED;
+}
+
+static int xrdp_m3_init_tables(void)
+{
+	int i, rc;
+
+	for (i = 0; i < M3_REASON_NUM; i++) {
+		rc = rdd_ag_cpu_rx_cpu_reason_to_tc_set(i, 0);
+		if (rc) {
+			pr_err("xrdp_m3: reason_to_tc[%d] failed: %d\n", i, rc);
+			return rc;
+		}
+	}
+	for (i = 0; i < M3_TC_RXQ_NUM; i++) {
+		rdpa_cpu_port p = (rdpa_cpu_port)(i / RDPA_CPU_TC_NUM);
+		uint8_t tc = i % RDPA_CPU_TC_NUM;
+
+		rdd_cpu_tc_to_rxq_set(p, tc, M3_RXQ);
+		rdd_cpu_exc_tc_to_rxq_set(p, tc, M3_RXQ);
+	}
+	for (i = 0; i < M3_VPORT_NUM; i++)
+		rdd_cpu_vport_cpu_obj_set((rdd_vport_id_t)i, 0);
+
+	pr_info("xrdp_m3: tables programmed: reason[0..%d]=TC0, TC/EXC[0..%d]=RXQ%u, vport[0..%d]=CPU_OBJ0\n",
+		M3_REASON_NUM - 1, M3_TC_RXQ_NUM - 1, M3_RXQ, M3_VPORT_NUM - 1);
+	return 0;
+}
+
+struct xrdp_m3_flow_map {
+	uint32_t flow_index;
+	rdd_rdd_vport vport;
+	const char *name;
+};
+
+static const struct xrdp_m3_flow_map xrdp_m3_flow_maps[] = {
+	/* port0 = XLMAC1_0_RGMII: BB_ID_RX=39 -> RX flow 256+39=295 -> LAN0 vport 1 */
+	{ 256 + 39, RDD_LAN0_VPORT, "port0/XLMAC1_0_RGMII->LAN0" },
+	/* port1 -> LAN1 vport 2: RX flow 289 = 256 + 33 */
+	{ 256 + 33, RDD_LAN1_VPORT, "port1->LAN1" },
+	/* port2 -> LAN2 vport 3: RX flow 291 = 256 + 35 */
+	{ 256 + 35, RDD_LAN2_VPORT, "port2->LAN2" },
+	/* port3 -> LAN3 vport 4: RX flow 293 = 256 + 37 */
+	{ 256 + 37, RDD_LAN3_VPORT, "port3->LAN3" },
+	/* port4 = XLMAC0_0_10G (XFI): BB_ID_RX=31 -> RX flow 287 -> LAN4 vport 5 */
+	{ 256 + 31, RDD_LAN4_VPORT, "port4/XLMAC0_0_10G->LAN4" },
+};
+
+static const rdd_rdd_vport xrdp_m3_vports[] = {
+	RDD_LAN0_VPORT, RDD_LAN1_VPORT, RDD_LAN2_VPORT,
+	RDD_LAN3_VPORT, RDD_LAN4_VPORT,
+};
+
+static void xrdp_m3_dump_rx_flow(uint32_t flow_index, const char *tag)
+{
+	uint32_t dest = 0, vport = 0, cntr = 0;
+
+	RDD_RX_FLOW_ENTRY_FLOW_DEST_READ_G(dest, RDD_RX_FLOW_TABLE_ADDRESS_ARR,
+					   flow_index);
+	RDD_RX_FLOW_ENTRY_VIRTUAL_PORT_READ_G(vport, RDD_RX_FLOW_TABLE_ADDRESS_ARR,
+					      flow_index);
+	RDD_RX_FLOW_ENTRY_CNTR_ID_READ_G(cntr, RDD_RX_FLOW_TABLE_ADDRESS_ARR,
+					 flow_index);
+	pr_info("xrdp_m3: rx_flow[%u] %s: dest=%u vport=%u cntr=%u\n",
+		flow_index, tag, dest, vport, cntr);
+}
+
+static void xrdp_m3_dump_default_flow(uint32_t flow_index, const char *tag)
+{
+	RDD_RULE_BASED_CONTEXT_ENTRY_DTS e;
+
+	if (!g_rx_flow_context_ptr) {
+		pr_info("xrdp_m3: def_flow[%u] %s: context table not mapped in this load\n",
+			flow_index, tag);
+		return;
+	}
+	memset(&e, 0, sizeof(e));
+	rdd_rx_default_flow_context_get(flow_index, &e);
+	pr_info("xrdp_m3: def_flow[%u] %s: no_fwd=%u no_fwd_action=%u trap_reason=%u cntr=%u rule=%u to_lan=%u flow_or_port=%u policer_en=%u policer_id=%u\n",
+		flow_index, tag, (unsigned)e.no_fwd, (unsigned)e.no_fwd_action,
+		(unsigned)e.trap_reason, (unsigned)e.cntr_id, (unsigned)e.rule,
+		(unsigned)e.to_lan, (unsigned)e.flow_or_port,
+		(unsigned)e.policer_enable, (unsigned)e.policer_id);
+}
+
+static void xrdp_m3_dump_vport_cfg(uint32_t vport, const char *tag)
+{
+	rdd_vport_cfg_entry_t e;
+	bdmf_boolean bridge_method = 0;
+	int rc;
+
+	memset(&e, 0, sizeof(e));
+	rc = rdd_ag_processing_vport_cfg_entry_get(vport, &e);
+	if (rc) {
+		pr_err("xrdp_m3: vport_cfg[%u] get failed (%s): %d\n",
+		       vport, tag, rc);
+		return;
+	}
+	rdd_ag_processing_vport_cfg_table_bridge_and_vlan_lookup_method_get(
+		vport, &bridge_method);
+	pr_info("xrdp_m3: vport_cfg[%u] %s: sa_en=%u da_en=%u sa_miss=%u da_miss=%u bridge_method=%u\n",
+		vport, tag, (unsigned)e.sa_lookup_en, (unsigned)e.da_lookup_en,
+		(unsigned)e.sa_lookup_miss_action, (unsigned)e.da_lookup_miss_action,
+		(unsigned)bridge_method);
+}
+
+static int xrdp_m3_add_vport_bridge_hash(uint32_t vport)
+{
+	RDD_BRIDGE_AND_VLAN_LKP_RESULT_DTS result;
+	RDD_BRIDGE_AND_VLAN_LKP_CMD_DTS cmd;
+	hash_result_t hash_res;
+	uint8_t ext_ctx[6] = {};
+	uint8_t int_ctx[3] = {};
+	bdmf_error_t rc;
+
+	memset(&result, 0, sizeof(result));
+	result.sa_lookup_en = 1;
+	result.da_lookup_en = 1;
+	result.sa_lookup_miss_action = ACTION_TRAP;
+	result.da_lookup_miss_action = ACTION_TRAP;
+	result.protocol_filters_dis = 0;
+	result.arl_lookup_method = 0;
+	result.aggregation_en = 0;
+	result.wan_vid = 0;
+	result.ingress_filter_profile = 0x3f;
+	result.port_isolation_map_15_0 = 0;
+	result.port_isolation_map_23_16 = 0;
+	result.port_isolation_map_31_24 = 0;
+
+	rdd_bridge_bridge_and_vlan_ctx_hash_ctx_compose(&result, int_ctx, ext_ctx);
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.vport = (uint32_t)vport & 0x3f;
+	cmd.vid = 0;
+	memset(&hash_res, 0, sizeof(hash_res));
+	rc = drv_hash_find(HASH_TABLE_BRIDGE_AND_VLAN_LKP, (uint8_t *)&cmd, &hash_res);
+	if (rc) {
+		pr_err("xrdp_m3: bridge hash find vport=%u vid=0 failed rc=%d\n",
+		       vport, (int)rc);
+		return (int)rc;
+	}
+	if (hash_res.match == HASH_MISS) {
+		rc = drv_hash_rule_add(HASH_TABLE_BRIDGE_AND_VLAN_LKP,
+				       (uint8_t *)&cmd, ext_ctx, int_ctx);
+		pr_info("xrdp_m3: bridge hash add vport=%u vid=0 rc=%d ext=%*phN int=%*phN\n",
+			vport, (int)rc, 6, ext_ctx, 3, int_ctx);
+	} else {
+		rc = drv_hash_modify_context(HASH_TABLE_BRIDGE_AND_VLAN_LKP,
+					      hash_res.match_index, ext_ctx, int_ctx);
+		pr_info("xrdp_m3: bridge hash modify vport=%u vid=0 idx=%d rc=%d\n",
+			vport, (int)hash_res.match_index, (int)rc);
+	}
+	return (int)rc;
+}
+
+static int xrdp_m3_add_bridge_hashes(void)
+{
+	unsigned int i;
+	int rc;
+
+	for (i = 0; i < ARRAY_SIZE(xrdp_m3_vports); i++) {
+		rc = xrdp_m3_add_vport_bridge_hash(xrdp_m3_vports[i]);
+		if (rc)
+			return rc;
+	}
+	return 0;
+}
+
+static int xrdp_m3_sa_parse_params(void)
+{
+	g_sa_mac_valid = false;
+	memset(g_sa_mac, 0, sizeof(g_sa_mac));
+	if (sa_flush_ms == 0)
+		return 0;
+	if (xrdp_m3_parse_mac(sa_mac, g_sa_mac)) {
+		pr_err("xrdp_m3: sa_flush: invalid sa_mac='%s' (expected aa:bb:cc:dd:ee:ff) with sa_flush_ms=%u\n",
+		       sa_mac ? sa_mac : "", sa_flush_ms);
+		return -EINVAL;
+	}
+	g_sa_mac_valid = true;
+	return 0;
+}
+
+static void xrdp_m3_sa_flush_once(void)
+{
+	RDD_BRIDGE_ARL_LKP_CMD_DTS key;
+	hash_result_t res;
+	bdmf_error_t rc, rrc;
+	int attempt, n;
+
+	attempt = atomic_inc_return(&g_sa_attempts);
+	memset(&key, 0, sizeof(key));
+	key.mac_1_2 = (u16)(((u32)g_sa_mac[0] << 8) | g_sa_mac[1]);
+	key.mac_3_6 = ((u32)g_sa_mac[2] << 24) |
+		      ((u32)g_sa_mac[3] << 16) |
+		      ((u32)g_sa_mac[4] << 8) | g_sa_mac[5];
+	key.vid = 0;
+	memset(&res, 0, sizeof(res));
+	rc = drv_hash_find(HASH_TABLE_ARL, (uint8_t *)&key, &res);
+	if (rc) {
+		n = atomic_inc_return(&g_sa_find_errors);
+		if (n == 1 || (n % M3_SA_FLUSH_LOG_EVERY) == 0)
+			pr_err("xrdp_m3: sa_flush: find rc=%d key=%*phN mac=%pM vid=0 attempts=%d find_errors=%d\n",
+			       (int)rc, (int)sizeof(key), &key, g_sa_mac,
+			       attempt, n);
+		return;
+	}
+	if (res.match == HASH_MISS) {
+		n = atomic_inc_return(&g_sa_misses);
+		if (n == 1 || (n % M3_SA_FLUSH_LOG_EVERY) == 0)
+			pr_info("xrdp_m3: sa_flush: miss rc=%d key=%*phN mac=%pM vid=0 attempts=%d misses=%d\n",
+				(int)rc, (int)sizeof(key), &key, g_sa_mac,
+				attempt, n);
+		return;
+	}
+	rrc = drv_hash_rule_remove_index(HASH_TABLE_ARL, res.match_index);
+	if (rrc) {
+		n = atomic_inc_return(&g_sa_remove_errors);
+		if (n == 1 || (n % M3_SA_FLUSH_LOG_EVERY) == 0)
+			pr_err("xrdp_m3: sa_flush: remove idx=%u match=%d rc=%d key=%*phN mac=%pM vid=0 attempts=%d remove_errors=%d\n",
+			       (unsigned)res.match_index, (int)res.match, (int)rrc,
+			       (int)sizeof(key), &key, g_sa_mac, attempt, n);
+		return;
+	}
+	n = atomic_inc_return(&g_sa_flushed);
+	if (n == 1 || (n % M3_SA_FLUSH_LOG_EVERY) == 0)
+		pr_info("xrdp_m3: sa_flush: removed idx=%u match=%d rc=%d key=%*phN mac=%pM vid=0 attempts=%d flushed=%d\n",
+			(unsigned)res.match_index, (int)res.match, (int)rrc,
+			(int)sizeof(key), &key, g_sa_mac, attempt, n);
+}
+
+static void xrdp_m3_sa_workfn(struct work_struct *work)
+{
+	(void)work;
+	if (xrdp_m3_sa_stop)
+		return;
+	xrdp_m3_sa_flush_once();
+	if (!xrdp_m3_sa_stop && sa_flush_ms > 0)
+		schedule_delayed_work(&xrdp_m3_sa_dwork,
+				      msecs_to_jiffies(sa_flush_ms));
+}
+
+static int xrdp_m3_init_flow_vport(void)
+{
+	unsigned int i;
+	int rc;
+
+	/*
+	 * RX_FLOW_TABLE: rdd_rx_flow_cfg() is the only GPL writer.  Its
+	 * first call fills all 320 entries with vport RDD_VPORT_LAST (40);
+	 * data_path_init() never calls it.  Map the five internal BGW320
+	 * ports: port0..3 -> LAN0..3 vport1..4 and port4 -> LAN4 vport5.
+	 */
+	for (i = 0; i < ARRAY_SIZE(xrdp_m3_flow_maps); i++) {
+		const struct xrdp_m3_flow_map *m = &xrdp_m3_flow_maps[i];
+
+		xrdp_m3_dump_rx_flow(m->flow_index, "before");
+		rdd_rx_flow_cfg(m->flow_index, FLOW_DEST_ETH_ID, m->vport,
+				RX_FLOW_CNTR_GROUP_INVLID_CNTR);
+		xrdp_m3_dump_rx_flow(m->flow_index, "after");
+		pr_info("xrdp_m3: flow %s: flow=%u -> vport=%u\n",
+			m->name, m->flow_index, (uint32_t)m->vport);
+	}
+
+	/*
+	 * RX_DEFAULT_FLOW_CONTEXT: rdd_rx_default_flow_init() (called by
+	 * data_path_init) fills all 320 contexts with DROP/INVALID_CNTR(1039).
+	 * Override the five LAN flows to trap to CPU with reason=flow and a
+	 * valid allocated counter.  Each flow gets a distinct ctx_index/rule.
+	 * In a fresh stage5 module load g_rx_flow_context_ptr is NULL (the
+	 * data_path_init allocation belongs to the earlier module load), so
+	 * skip instead of writing through a NULL pointer; the hardware table
+	 * already holds the stage3 values.
+	 */
+	if (def_flow) {
+		if (!g_rx_flow_context_ptr) {
+			pr_warn("xrdp_m3: def_flow=1 skipped: g_rx_flow_context_ptr is NULL (data_path_init not run in this load; stage5 relies on the prior stage3 table)\n");
+		} else {
+			for (i = 0; i < ARRAY_SIZE(xrdp_m3_flow_maps); i++) {
+				const struct xrdp_m3_flow_map *m = &xrdp_m3_flow_maps[i];
+				const char *act_name = (def_flow_action == 1) ?
+					"forward" : "host";
+				rdpa_forward_action act = (def_flow_action == 1) ?
+					rdpa_forward_action_forward :
+					rdpa_forward_action_host;
+				rdd_ic_context_t dctx;
+				bdmf_error_t arc;
+				uint32_t cntr = 0;
+				uint16_t ctx_index = (uint16_t)i;
+
+				xrdp_m3_dump_default_flow(m->flow_index, "before");
+				arc = drv_cntr_counter_alloc(TCAM_IPTV_DEF_CNTR_GROUP_ID,
+							     &cntr);
+				if (arc) {
+					pr_err("xrdp_m3: def_flow flow=%u counter alloc failed rc=%d; using cntr_id=0 (valid, not invalid 1039)\n",
+					       m->flow_index, (int)arc);
+					cntr = 0;
+				}
+				memset(&dctx, 0, sizeof(dctx));
+				dctx.action = act;
+				dctx.trap_reason = rdpa_cpu_rx_reason_flow;
+				dctx.policer = -1;
+				dctx.cntr_id = cntr;
+				rdd_rx_default_flow_cfg(m->flow_index, ctx_index,
+							&dctx);
+				xrdp_m3_dump_default_flow(m->flow_index, "after");
+				pr_info("xrdp_m3: def_flow flow=%u (%s): ctx_index/rule=%u action=%s(%u) trap_reason=%u cntr=%u alloc_rc=%d\n",
+					m->flow_index, m->name,
+					(unsigned)ctx_index, act_name,
+					(unsigned)act,
+					(unsigned)rdpa_cpu_rx_reason_flow,
+					cntr, (int)arc);
+			}
+		}
+	} else {
+		pr_info("xrdp_m3: def_flow=0: leaving all 320 RX default-flow contexts as drop (control run)\n");
+	}
+
+	/* VPORT_CFG vport1..5: SA/DA lookup on, miss=ACTION_TRAP, bridge method 0. */
+	for (i = 0; i < ARRAY_SIZE(xrdp_m3_vports); i++) {
+		rdd_rdd_vport vport = xrdp_m3_vports[i];
+		rdd_vport_cfg_entry_t e;
+
+		xrdp_m3_dump_vport_cfg(vport, "before");
+		memset(&e, 0, sizeof(e));
+		rc = rdd_ag_processing_vport_cfg_entry_get(vport, &e);
+		if (rc) {
+			pr_err("xrdp_m3: vport_cfg[%u] get failed: %d\n",
+			       (uint32_t)vport, rc);
+			return rc;
+		}
+		e.sa_lookup_en = 1;
+		e.da_lookup_en = 1;
+		e.sa_lookup_miss_action = ACTION_TRAP;
+		e.da_lookup_miss_action = ACTION_TRAP;
+		rc = rdd_ag_processing_vport_cfg_entry_set(vport, &e);
+		if (rc) {
+			pr_err("xrdp_m3: vport_cfg[%u] set failed: %d\n",
+			       (uint32_t)vport, rc);
+			return rc;
+		}
+		rc = rdd_ag_processing_vport_cfg_table_bridge_and_vlan_lookup_method_set(
+			vport, 0);
+		if (rc) {
+			pr_err("xrdp_m3: vport_cfg[%u] bridge_method set failed: %d\n",
+			       (uint32_t)vport, rc);
+			return rc;
+		}
+		xrdp_m3_dump_vport_cfg(vport, "after");
+	}
+	if (bridge_hash && g_rx_flow_context_ptr) {
+		rc = xrdp_m3_add_bridge_hashes();
+		if (rc)
+			pr_err("xrdp_m3: bridge hash setup failed: %d\n", rc);
+	}
+	return 0;
+}
+
+static int xrdp_m3_create_feed_ring(void)
+{
+	const unsigned int fallbacks[] = { 8192, 4096, 2048, 1024 };
+	unsigned int cand[ARRAY_SIZE(fallbacks) + 1];
+	unsigned int n = 0, i;
+	int residual;
+
+	residual = rdp_cpu_ring_get_queue_size(M3_FEED_RING);
+	if (residual > 0) {
+		pr_warn("xrdp_m3: feed ring residual entries=%d before create; deleting\n",
+			residual);
+		rdp_cpu_ring_delete_ring(M3_FEED_RING);
+	}
+
+	cand[n++] = (unsigned int)feed_entries;
+	for (i = 0; i < ARRAY_SIZE(fallbacks); i++) {
+		unsigned int j;
+		bool dup = false;
+
+		for (j = 0; j < n; j++) {
+			if (cand[j] == fallbacks[i]) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup)
+			cand[n++] = fallbacks[i];
+	}
+
+	for (i = 0; i < n; i++) {
+		unsigned int entries = cand[i];
+		bdmf_phys_addr_t base = 0, rw = 0;
+		int rc;
+
+		rc = rdp_cpu_ring_create_ring_ex(M3_FEED_RING, rdpa_ring_feed,
+						 entries, &base, &rw,
+						 BCM_PKTBUF_SIZE, NULL);
+		if (rc == 0 || rc == 1) {
+			uint32_t ri = 0, wi = 0;
+			int rc_r, rc_w;
+
+			if (rc == 1)
+				pr_warn("xrdp_m3: feed ring entries=%u created but shell cmd registration failed (rc=1)\n",
+					entries);
+			g_feed_entries = entries;
+			g_feed_base = base;
+			g_feed_rw = rw;
+			rc = rdd_ring_init(M3_FEED_RING, CPU_IF_RDD_FEED, base,
+					   entries,
+					   sizeof(RDD_CPU_FEED_DESCRIPTOR_DTS),
+					   M3_FEED_RING, entries - 1, rw);
+			if (rc) {
+				pr_err("xrdp_m3: feed ring RDD init failed entries=%u: %d\n",
+				       entries, rc);
+				if (rdp_cpu_ring_get_queue_size(M3_FEED_RING) > 0)
+					rdp_cpu_ring_delete_ring(M3_FEED_RING);
+				g_feed_entries = 0;
+				g_feed_base = 0;
+				g_feed_rw = 0;
+				return rc;
+			}
+			rc_r = rdd_cpu_get_read_idx(M3_FEED_RING, CPU_IF_RDD_FEED,
+						    &ri);
+			rc_w = rdd_cpu_get_write_idx(M3_FEED_RING, CPU_IF_RDD_FEED,
+						     &wi);
+			pr_info("xrdp_m3: feed ring id=%u chosen_entries=%u base=%#llx rw=%#llx ridx=%u widx=%u rc=%d/%d\n",
+				M3_FEED_RING, g_feed_entries, (u64)g_feed_base,
+				(u64)g_feed_rw, ri, wi, rc_r, rc_w);
+			return 0;
+		}
+		if (i + 1 < n)
+			pr_info("xrdp_m3: feed entries %u alloc failed, try %u (rc=%d)\n",
+				entries, cand[i + 1], rc);
+		else
+			pr_info("xrdp_m3: feed entries %u alloc failed, no more fallback (rc=%d)\n",
+				entries, rc);
+		residual = rdp_cpu_ring_get_queue_size(M3_FEED_RING);
+		if (residual > 0) {
+			pr_warn("xrdp_m3: feed entries %u left residual entries=%d; deleting\n",
+				entries, residual);
+			rdp_cpu_ring_delete_ring(M3_FEED_RING);
+		}
+	}
+	pr_err("xrdp_m3: feed ring create failed for all candidate sizes (start=%d)\n",
+	       feed_entries);
+	return -EIO;
+}
+
+static void xrdp_m3_delete_ring_if_present(uint32_t ring_id)
+{
+	int residual = rdp_cpu_ring_get_queue_size(ring_id);
+
+	if (residual > 0) {
+		pr_warn("xrdp_m3: ring%u residual entries=%d; deleting\n",
+			ring_id, residual);
+		rdp_cpu_ring_delete_ring(ring_id);
+	}
+}
+
+/*
+ * task-34: recycle ring teardown.
+ *
+ * rdp_cpu_ring_delete_ring() calls rdp_mm_aligned_free(base,
+ * entries*size_of_entry), but a recycle ring is allocated with
+ * entries*size_of_entry + RW_INDEX_SIZE*2 bytes and stores the physical
+ * address in the last 8 bytes of that padded allocation.  The vendor
+ * delete path therefore reads the two 16-bit read/write indices at the
+ * end of the descriptor area as the DMA address and passes it to
+ * dma_free_coherent(), freeing a bogus struct page and corrupting the
+ * page allocator (p95b/p95 rmmod -> Oops in clear_page/netifd).
+ *
+ * Free the recycle ring with the original allocation size so
+ * rdp_mm_aligned_free() reads the real stored DMA address at the end of
+ * the padded allocation.  Only used on creation error paths; module exit
+ * deliberately retains ring17/18 while RNR core1/core2 descriptors still
+ * reference them (same policy as ring0/16: no DMA use-after-free).
+ */
+static void xrdp_m3_recycle_free_safe(uint32_t ring_id)
+{
+	RING_DESCTIPTOR *r = &host_ring[ring_id];
+	uint32_t bytes;
+
+	if (!r->num_of_entries || !r->base)
+		return;
+	if (r->type != rdpa_ring_recycle) {
+		rdp_cpu_ring_delete_ring(ring_id);
+		return;
+	}
+	bytes = r->num_of_entries * r->size_of_entry;
+	memset((void *)r->base, 0, bytes + 2 * sizeof(uint16_t));
+	r->shadow_read_idx = 0;
+	r->shadow_write_idx = 0;
+	rdp_mm_aligned_free((void *)r->base, bytes + 2 * sizeof(uint16_t));
+	r->base = NULL;
+	r->read_idx = NULL;
+	r->write_idx = NULL;
+	r->num_of_entries = 0;
+}
+
+static int xrdp_m3_create_recycle_ring(uint32_t ring_id, const char *name,
+				       bdmf_phys_addr_t *out_base,
+				       bdmf_phys_addr_t *out_rw)
+{
+	bdmf_phys_addr_t base = 0, rw = 0;
+	uint32_t ri = 0, wi = 0;
+	int rc, rc_r, rc_w;
+
+	xrdp_m3_recycle_free_safe(ring_id);
+	rc = rdp_cpu_ring_create_ring_ex(ring_id, rdpa_ring_recycle,
+					 M3_RECYCLE_ENTRIES, &base, &rw,
+					 BCM_PKTBUF_SIZE, NULL);
+	if (rc != 0 && rc != 1) {
+		pr_err("xrdp_m3: recycle ring%u(%s) create failed rc=%d\n",
+			ring_id, name, rc);
+		xrdp_m3_recycle_free_safe(ring_id);
+		return -EIO;
+	}
+	if (rc == 1)
+		pr_warn("xrdp_m3: recycle ring%u(%s) created but shell cmd registration failed (rc=1)\n",
+			ring_id, name);
+	rc = rdd_ring_init(ring_id, CPU_IF_RDD_RECYCLE, base,
+			   M3_RECYCLE_ENTRIES, M3_RECYCLE_ENTRY_SIZE,
+			   ring_id, 0, rw);
+	if (rc) {
+		pr_err("xrdp_m3: recycle ring%u(%s) RDD init failed rc=%d; freeing safely\n",
+			ring_id, name, rc);
+		xrdp_m3_recycle_free_safe(ring_id);
+		return rc;
+	}
+	rc_r = rdd_cpu_get_read_idx(ring_id, CPU_IF_RDD_RECYCLE, &ri);
+	rc_w = rdd_cpu_get_write_idx(ring_id, CPU_IF_RDD_RECYCLE, &wi);
+	*out_base = base;
+	*out_rw = rw;
+	pr_info("xrdp_m3: recycle ring%u(%s) base=%#llx rw=%#llx entries=%u size=%u irq=%u rdd_idx=%u/%u rc=%d/%d\n",
+		ring_id, name, (u64)base, (u64)rw, M3_RECYCLE_ENTRIES,
+		M3_RECYCLE_ENTRY_SIZE, ring_id, ri, wi, rc_r, rc_w);
+	return 0;
+}
+
+static int xrdp_m3_create_rings(void)
+{
+	bdmf_phys_addr_t data_base = 0, data_rw = 0;
+	int rc;
+
+	rc = xrdp_m3_create_feed_ring();
+	if (rc)
+		return rc;
+
+	rc = rdp_cpu_ring_create_ring_ex(M3_DATA_RING, rdpa_ring_data,
+					 M3_DATA_ENTRIES, &data_base, &data_rw,
+					 BCM_PKTBUF_SIZE, NULL);
+	if (rc) {
+		if (rc == 1)
+			pr_warn("xrdp_m3: data ring created but shell cmd registration failed (rc=1)\n");
+		else {
+			pr_err("xrdp_m3: data ring create failed: %d\n", rc);
+			return -EIO;
+		}
+	}
+	pr_info("xrdp_m3: data ring id=%u base=%#llx entries=%u rw=%#llx\n",
+		M3_DATA_RING, (u64)data_base, M3_DATA_ENTRIES, (u64)data_rw);
+	rc = rdd_ring_init(M3_DATA_RING, CPU_IF_RDD_DATA, data_base,
+			   M3_DATA_ENTRIES, sizeof(RDD_CPU_RX_DESCRIPTOR_DTS),
+			   M3_DATA_RING, 0, data_rw);
+	if (rc) {
+		pr_err("xrdp_m3: data ring RDD init failed: %d\n", rc);
+		return rc;
+	}
+
+	rc = rdd_cpu_rx_interrupt_coalescing_config(M3_DATA_RING, 10, 1);
+	if (rc)
+		pr_warn("xrdp_m3: coalescing config failed: %d\n", rc);
+	{
+		uint32_t ri = 0, wi = 0;
+
+		rdd_cpu_get_read_idx(M3_DATA_RING, CPU_IF_RDD_DATA, &ri);
+		rdd_cpu_get_write_idx(M3_DATA_RING, CPU_IF_RDD_DATA, &wi);
+		pr_info("xrdp_m3: data ring0 idx after init: read=%u write=%u\n", ri, wi);
+	}
+	if (recycle_rings && stage == 3) {
+		rc = xrdp_m3_create_recycle_ring(M3_FEED_RCYCLE_RING, "FEED_RCYCLE",
+						 &g_rec17_base, &g_rec17_rw);
+		if (rc)
+			return rc;
+		g_rec17_entries = M3_RECYCLE_ENTRIES;
+		g_rec17_created = true;
+
+		rc = xrdp_m3_create_recycle_ring(M3_TX_RCYCLE_RING, "TX_RCYCLE",
+						 &g_rec18_base, &g_rec18_rw);
+		if (rc) {
+			pr_err("xrdp_m3: recycle ring18 create failed rc=%d; deleting ring17\n",
+				rc);
+			xrdp_m3_delete_ring_if_present(M3_FEED_RCYCLE_RING);
+			g_rec17_created = false;
+			g_rec17_entries = 0;
+			g_rec17_base = 0;
+			g_rec17_rw = 0;
+			return rc;
+		}
+		g_rec18_entries = M3_RECYCLE_ENTRIES;
+		g_rec18_created = true;
+	}
+	return 0;
+}
+
+static int xrdp_m3_rec_consume(unsigned int ring_id, int budget)
+{
+	int n;
+
+	if ((ring_id == M3_FEED_RCYCLE_RING && !g_rec17_created) ||
+	    (ring_id == M3_TX_RCYCLE_RING && !g_rec18_created))
+		return 0;
+	mutex_lock(&xrdp_m3_rec_lock);
+	n = rdp_cpu_ring_recycle_free_host_buf((int)ring_id, budget);
+	mutex_unlock(&xrdp_m3_rec_lock);
+	return n;
+}
+
+static irqreturn_t xrdp_m3_rec_irq_hard(int irq, void *dev_id)
+{
+	struct xrdp_m3_rec_irq_arg *arg = dev_id;
+	u32 isr = 0;
+
+	if (ag_drv_ubus_slv_rnr_intr_ctrl_isr_get(&isr))
+		return IRQ_NONE;
+	if (!(isr & arg->bit))
+		return IRQ_NONE;
+	xrdp_m3_ier_modify(0, arg->bit, NULL);
+	ag_drv_ubus_slv_rnr_intr_ctrl_isr_set(arg->bit);
+	atomic_inc(arg->irqs);
+	return IRQ_WAKE_THREAD;
+}
+
+static irqreturn_t xrdp_m3_rec_irq_thread(int irq, void *dev_id)
+{
+	struct xrdp_m3_rec_irq_arg *arg = dev_id;
+	int n = xrdp_m3_rec_consume(arg->ring_id, M3_RECYCLE_RING_BUDGET);
+
+	if (n > 0)
+		atomic_add(n, arg->freed);
+	ag_drv_ubus_slv_rnr_intr_ctrl_isr_set(arg->bit);
+	xrdp_m3_ier_modify(arg->bit, 0, NULL);
+	return IRQ_HANDLED;
+}
+
+static void xrdp_m3_rec_workfn(struct work_struct *work)
+{
+	int n17, n18;
+
+	if (xrdp_m3_rec_stop)
+		return;
+	n17 = xrdp_m3_rec_consume(M3_FEED_RCYCLE_RING, M3_RECYCLE_POLL_BUDGET);
+	n18 = xrdp_m3_rec_consume(M3_TX_RCYCLE_RING, M3_RECYCLE_POLL_BUDGET);
+	if (n17 > 0) {
+		atomic_add(n17, &g_rec17_freed);
+		atomic_add(n17, &g_rec17_poll_freed);
+	}
+	if (n18 > 0) {
+		atomic_add(n18, &g_rec18_freed);
+		atomic_add(n18, &g_rec18_poll_freed);
+	}
+	if (!xrdp_m3_rec_stop)
+		schedule_delayed_work(&xrdp_m3_rec_dwork,
+				      msecs_to_jiffies(M3_RECYCLE_POLL_MS));
+}
+
+static int xrdp_m3_rec_irq_setup(void)
+{
+	u32 bits = 0, ier = 0;
+	int rc, irq;
+
+	irq = xrdp_m3_map_irq(M3_FEED_RCYCLE_RING);
+	if (irq < 0) {
+		pr_warn("xrdp_m3: GIC DT IRQ map for recycle17 failed: %d\n", irq);
+	} else {
+		g_rec17_irq = irq;
+		pr_info("xrdp-rec17: virq=%d hwirq=%d (SPI %d) rxq=%u\n",
+			irq, 128 + M3_FEED_RCYCLE_RING + 32,
+			128 + M3_FEED_RCYCLE_RING, (unsigned)M3_FEED_RCYCLE_RING);
+		rc = request_threaded_irq(irq, xrdp_m3_rec_irq_hard,
+					  xrdp_m3_rec_irq_thread,
+					  IRQF_SHARED | IRQF_ONESHOT,
+					  "xrdp_m3_rec17", &xrdp_m3_rec_arg17);
+		if (rc) {
+			pr_err("xrdp_m3: request_threaded_irq(rec17=%d) failed: %d\n",
+			       irq, rc);
+			g_rec17_irq = -1;
+		} else {
+			g_rec17_irq_ok = true;
+			bits |= 1u << M3_FEED_RCYCLE_RING;
+		}
+	}
+	irq = xrdp_m3_map_irq(M3_TX_RCYCLE_RING);
+	if (irq < 0) {
+		pr_warn("xrdp_m3: GIC DT IRQ map for recycle18 failed: %d\n", irq);
+	} else {
+		g_rec18_irq = irq;
+		pr_info("xrdp-rec18: virq=%d hwirq=%d (SPI %d) rxq=%u\n",
+			irq, 128 + M3_TX_RCYCLE_RING + 32,
+			128 + M3_TX_RCYCLE_RING, (unsigned)M3_TX_RCYCLE_RING);
+		rc = request_threaded_irq(irq, xrdp_m3_rec_irq_hard,
+					  xrdp_m3_rec_irq_thread,
+					  IRQF_SHARED | IRQF_ONESHOT,
+					  "xrdp_m3_rec18", &xrdp_m3_rec_arg18);
+		if (rc) {
+			pr_err("xrdp_m3: request_threaded_irq(rec18=%d) failed: %d\n",
+			       irq, rc);
+			g_rec18_irq = -1;
+		} else {
+			g_rec18_irq_ok = true;
+			bits |= 1u << M3_TX_RCYCLE_RING;
+		}
+	}
+	if (bits) {
+		ag_drv_ubus_slv_rnr_intr_ctrl_isr_set(bits);
+		rc = xrdp_m3_ier_modify(bits, 0, &ier);
+		if (rc)
+			pr_err("xrdp_m3: recycle IER enable bits=%#x failed rc=%d\n",
+			       bits, rc);
+	}
+	pr_info("xrdp_m3: recycle: irq setup done rec17=%d(%s) rec18=%d(%s) bits=%#x ier=%#x\n",
+		g_rec17_irq_ok ? g_rec17_irq : -1,
+		g_rec17_irq_ok ? "ok" : "poll",
+		g_rec18_irq_ok ? g_rec18_irq : -1,
+		g_rec18_irq_ok ? "ok" : "poll", bits, ier);
+	return 0;
+}
+
+static int xrdp_m3_irq_setup(void)
+{
+	u32 ier = 0, isr = 0;
+	int irq, rc;
+
+	irq = xrdp_m3_map_irq(M3_RXQ);
+	if (irq < 0) {
+		pr_err("xrdp_m3: GIC DT IRQ map for RXQ%d failed: %d\n",
+		       M3_RXQ, irq);
+		return irq;
+	}
+	m3_irq = irq;
+	pr_info("xrdp-rx0: virq=%d hwirq=%d (SPI %d) rxq=%d\n",
+		irq, 128 + M3_RXQ + 32, 128 + M3_RXQ, M3_RXQ);
+
+	ag_drv_ubus_slv_rnr_intr_ctrl_ier_get(&ier);
+	ag_drv_ubus_slv_rnr_intr_ctrl_isr_get(&isr);
+	pr_info("xrdp-rx0: RNR intr before enable ier=%#x isr=%#x\n", ier, isr);
+
+	rc = request_threaded_irq(irq, xrdp_m3_irq_hard, xrdp_m3_irq_thread,
+				  IRQF_SHARED | IRQF_ONESHOT,
+				  "xrdp_m3_rx", &ctx);
+	if (rc) {
+		pr_err("xrdp_m3: request_threaded_irq(%d) failed: %d\n", irq, rc);
+		m3_irq = -1;
+		return rc;
+	}
+	m3_irq_ok = true;
+
+	ag_drv_ubus_slv_rnr_intr_ctrl_isr_set(1u << M3_RXQ);
+	rc = xrdp_m3_ier_modify(1u << M3_RXQ, 0, &ier);
+	ag_drv_ubus_slv_rnr_intr_ctrl_ier_get(&ier);
+	ag_drv_ubus_slv_rnr_intr_ctrl_isr_get(&isr);
+	pr_info("xrdp-rx0: requested irq=%d, RNR ier set rc=%d ier=%#x isr=%#x\n",
+		irq, rc, ier, isr);
+	if (recycle_rings && stage == 3)
+		xrdp_m3_rec_irq_setup();
+	return rc;
+}
+
+static int run_m3_rx(void)
+{
+	int rc;
+
+	pr_info("xrdp_m3: starting CPU RX setup (rxq=%u data_entries=%u feed_entries=%d fallback=8192/4096/2048/1024)\n",
+		M3_RXQ, M3_DATA_ENTRIES, feed_entries);
+	rc = xrdp_m3_init_flow_vport();
+	if (rc)
+		return rc;
+	rc = xrdp_m3_init_tables();
+	if (rc)
+		return rc;
+	rc = xrdp_m3_create_rings();
+	if (rc)
+		return rc;
+	rc = xrdp_m3_irq_setup();
+	if (rc)
+		return rc;
+	pr_info("xrdp_m3: CPU RX ready (trap=ACTION_TRAP on all vports, TC->RXQ0, IRQ armed)\n");
+	return 0;
+}
+
+static int xrdp_m3_mac_dev_init(struct xrdp_m3_mac_dev *dev)
+{
+	if (!dev->mac_drv->init)
+		return 0;
+	return dev->mac_drv->init(dev);
+}
+
+static int xrdp_m3_mac_dev_enable(struct xrdp_m3_mac_dev *dev)
+{
+	if (!dev->mac_drv->enable)
+		return 0;
+	return dev->mac_drv->enable(dev);
+}
+
+static int xrdp_m3_mac_dev_disable(struct xrdp_m3_mac_dev *dev)
+{
+	if (!dev->mac_drv->disable)
+		return 0;
+	return dev->mac_drv->disable(dev);
+}
+
+static int xrdp_m3_mac_dev_cfg_get(struct xrdp_m3_mac_dev *dev,
+				   struct xrdp_m3_mac_cfg *cfg)
+{
+	if (!dev->mac_drv->cfg_get)
+		return 0;
+	return dev->mac_drv->cfg_get(dev, cfg);
+}
+
+static int xrdp_m3_mac_dev_cfg_set(struct xrdp_m3_mac_dev *dev,
+				   struct xrdp_m3_mac_cfg *cfg)
+{
+	if (!dev->mac_drv->cfg_set)
+		return 0;
+	return dev->mac_drv->cfg_set(dev, cfg);
+}
+
+static int xrdp_m3_mac_dev_pause_set(struct xrdp_m3_mac_dev *dev,
+				     int rx_enable, int tx_enable,
+				     char *src_addr)
+{
+	if (!dev->mac_drv->pause_set)
+		return 0;
+	return dev->mac_drv->pause_set(dev, rx_enable, tx_enable, src_addr);
+}
+
+static int xrdp_m3_mac_dev_stats_get(struct xrdp_m3_mac_dev *dev,
+				     struct xrdp_m3_mac_stats *stats)
+{
+	if (!dev->mac_drv->stats_get)
+		return 0;
+	return dev->mac_drv->stats_get(dev, stats);
+}
+
+static int xrdp_m3_mac_dev_mtu_set(struct xrdp_m3_mac_dev *dev, int mtu)
+{
+	if (!dev->mac_drv->mtu_set)
+		return 0;
+	return dev->mac_drv->mtu_set(dev, mtu);
+}
+
+static int xrdp_m3_mac_dev_eee_set(struct xrdp_m3_mac_dev *dev, int enable)
+{
+	if (!dev->mac_drv->eee_set)
+		return 0;
+	return dev->mac_drv->eee_set(dev, enable);
+}
+
+/* boardparms.h:996: MAC_IF_GMII = (3 << MAC_IFACE_S), MAC_IFACE_S = 23. */
+#define XRD_MAC_IF_GMII	(3u << 23)
+
+static const char *xrdp_m3_phy_speed_str(phy_speed_t speed)
+{
+	switch (speed) {
+	case PHY_SPEED_10: return "10";
+	case PHY_SPEED_100: return "100";
+	case PHY_SPEED_1000: return "1000";
+	case PHY_SPEED_2500: return "2500";
+	case PHY_SPEED_5000: return "5000";
+	case PHY_SPEED_10000: return "10000";
+	default: return "unknown";
+	}
+}
+
+static const char *xrdp_m3_phy_duplex_str(phy_duplex_t duplex)
+{
+	switch (duplex) {
+	case PHY_DUPLEX_HALF: return "half";
+	case PHY_DUPLEX_FULL: return "full";
+	default: return "unknown";
+	}
+}
+
+static void xrdp_m3_phy_dump_mdio(phy_dev_t *phy, int port, const char *tag)
+{
+	static const u16 regs[] = { 0, 1, 9, 10 };
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		u16 val = 0;
+		int rc = phy_dev_read(phy, regs[i], &val);
+
+		pr_info("xrdp-m3: PHY port=%d addr=%u MDIO %s reg%u rc=%d val=%#06x\n",
+			port, (unsigned int)phy->addr, tag, regs[i], rc, val);
+	}
+}
+
+static void xrdp_m3_phy_poll(phy_dev_t *phy, int port, int rounds,
+			     int *last_rc)
+{
+	int i, rc;
+
+	for (i = 0; i < rounds; i++) {
+		rc = phy_dev_read_status(phy);
+		if (last_rc)
+			*last_rc = rc;
+		pr_info("xrdp-m3: PHY port=%d addr=%u poll[%d] rc=%d link=%d speed=%s duplex=%s\n",
+			port, (unsigned int)phy->addr, i, rc, phy->link,
+			xrdp_m3_phy_speed_str(phy->speed),
+			xrdp_m3_phy_duplex_str(phy->duplex));
+		if (rc || phy->link)
+			return;
+		msleep(100);
+	}
+}
+
+/*
+ * Internal 6858 EGPHY framework init: phy_drivers_set()/phy_driver_init()
+ * are global and run once before per-port phy_dev_add()/phy_dev_init().
+ * bcm_lport_phys exports the full phy_drv
+ * framework (phy_drv.c, phy_drv_mii.c, phy_drv_brcm.c, phy_drv_6858_egphy.c,
+ * bus_drv_6858.c) but mac_drv_lport.c never calls phy_drivers_set()/
+ * phy_driver_init()/phy_dev_add()/phy_dev_init(); without this the LPORT/XLMAC
+ * is up but MDIO link negotiation never starts.  Non-fatal to LPORT/RX.
+ */
+static void xrdp_m3_phy_drivers_init(void)
+{
+	int rc;
+
+	rc = phy_drivers_set();
+	pr_info("xrdp-m3: PHY phy_drivers_set() rc=%d (nonzero: some drivers already set)\n",
+		rc);
+	rc = phy_driver_init(PHY_TYPE_6858_EGPHY);
+	pr_info("xrdp-m3: PHY phy_driver_init(EGPHY) rc=%d\n", rc);
+}
+
+static int xrdp_m3_phy_bringup(int port, phy_dev_t **out_phy)
+{
+	phy_dev_t *phy;
+	bus_drv_t *bus;
+	unsigned int addr = port + 1;
+	int rc, rc2 = 0, status_rc = -EIO;
+
+	if (out_phy)
+		*out_phy = NULL;
+	if (!phy_init)
+		return 0;
+	pr_info("xrdp-m3: PHY bring-up start port=%d addr=%u type=EGPHY(5) mii=GMII(3)\n",
+		port, addr);
+
+	phy = phy_dev_add(PHY_TYPE_6858_EGPHY, addr, NULL);
+	if (!phy) {
+		phy = phy_dev_get(PHY_TYPE_6858_EGPHY, addr);
+		pr_info("xrdp-m3: PHY port=%d addr=%u phy_dev_add -> NULL, phy_dev_get -> %s\n",
+			port, addr, phy ? "found" : "NULL");
+	}
+	if (!phy) {
+		pr_err("xrdp-m3: PHY port=%d addr=%u not created (EGPHY driver missing?)\n",
+			port, addr);
+		return -ENODEV;
+	}
+	if (out_phy)
+		*out_phy = phy;
+
+	phy->mii_type = PHY_MII_TYPE_GMII;
+	phy->meta_id = addr | XRD_MAC_IF_GMII;
+	bus = bus_drv_get(BUS_TYPE_6858_LPORT);
+	pr_info("xrdp-m3: PHY dev=%px port=%d addr=%u mii=GMII meta_id=%#x bus=%s\n",
+		phy, port, (unsigned int)phy->addr, phy->meta_id,
+		bus ? "6858_LPORT" : "NULL");
+	if (!bus) {
+		pr_err("xrdp-m3: PHY bus_drv_get(6858_LPORT) returned NULL\n");
+		return -ENODEV;
+	}
+	phy->phy_drv->bus_drv = bus;
+
+	xrdp_m3_phy_dump_mdio(phy, port, "before");
+	rc = phy_dev_init(phy);
+	pr_info("xrdp-m3: PHY port=%d addr=%u phy_dev_init pass1 rc=%d\n",
+		port, (unsigned int)phy->addr, rc);
+	msleep(100);
+	xrdp_m3_phy_poll(phy, port, 30, &status_rc);
+	if (!phy->link) {
+		/* mii_init() writes BMCR reset then caps/speed immediately; retry once. */
+		msleep(200);
+		rc2 = phy_dev_init(phy);
+		pr_info("xrdp-m3: PHY port=%d addr=%u phy_dev_init pass2 rc=%d\n",
+			port, (unsigned int)phy->addr, rc2);
+		msleep(100);
+		xrdp_m3_phy_poll(phy, port, 30, &status_rc);
+	}
+	phy_dev_print_status(phy);
+	xrdp_m3_phy_dump_mdio(phy, port, "after");
+	pr_info("xrdp-m3: PHY port=%d addr=%u rc=%d rc2=%d status_rc=%d link=%d speed=%s duplex=%s\n",
+		port, (unsigned int)phy->addr, rc, rc2, status_rc, phy->link,
+		xrdp_m3_phy_speed_str(phy->speed),
+		xrdp_m3_phy_duplex_str(phy->duplex));
+	return rc ? rc : (rc2 ? rc2 : 0);
+}
+
+/*
+ * XLMAC registers live in the LPORT window at +0x400*port (ports 0..3) or
+ * +0x2000+0x400*(port-4) (ports 4..7).  RX_MAX_SIZE is a 14-bit field at
+ * offset 0x40 of the 64-bit XLMAC register; its low 32 bits are directly
+ * readable, and the field fits in those bits.  Read-only, no AG export needed.
+ */
+static u32 xrdp_m3_xlmac_rx_max_size_read(int port)
+{
+	unsigned long base = bcm_io_block_address[LPORT_IDX];
+	unsigned long off;
+	u32 lo;
+
+	if (!base || port < 0 || port >= 8)
+		return 0;
+	off = (port < 4) ? (unsigned long)port * 0x400 :
+			  0x2000 + (unsigned long)(port - 4) * 0x400;
+	lo = readl((void __iomem *)(base + off + 0x40));
+	return lo & 0x3fff;
+}
+
+static int xrdp_m3_mac_speed_from_phy(phy_speed_t speed)
+{
+	switch (speed) {
+	case PHY_SPEED_10: return XRD_MAC_SPEED_10;
+	case PHY_SPEED_100: return XRD_MAC_SPEED_100;
+	case PHY_SPEED_1000: return XRD_MAC_SPEED_1000;
+	case PHY_SPEED_2500: return XRD_MAC_SPEED_2500;
+	case PHY_SPEED_5000: return XRD_MAC_SPEED_5000;
+	case PHY_SPEED_10000: return XRD_MAC_SPEED_10000;
+	default: return XRD_MAC_SPEED_UNKNOWN;
+	}
+}
+
+/*
+ * Equivalent of enet impl7 set_mac_cfg_by_phy() (enet.c:178-219): run only
+ * when the PHY reports link=1.  LPORT cfg_get returns -1 for 1000BASE-T, so
+ * its return value is logged but deliberately ignored; the PHY-derived speed
+ * and duplex always overwrite mac_cfg before cfg_set().
+ */
+static int xrdp_m3_lport_link_cfg(int port, struct xrdp_m3_mac_dev *dev,
+				  phy_dev_t *phy)
+{
+	struct xrdp_m3_mac_cfg cfg;
+	int rc, rc_get, ret = 0, new_speed, new_duplex;
+
+	if (!dev || !phy)
+		return -EINVAL;
+	if (!phy->link) {
+		pr_info("xrdp-m3: LINKCFG port=%d skipped: PHY link=0\n", port);
+		return 0;
+	}
+
+	memset(&cfg, 0, sizeof(cfg));
+	rc = xrdp_m3_mac_dev_disable(dev);
+	pr_info("xrdp-m3: LINKCFG port=%d disable rc=%d\n", port, rc);
+	if (rc && !ret)
+		ret = rc;
+
+	rc_get = xrdp_m3_mac_dev_cfg_get(dev, &cfg);
+	pr_info("xrdp-m3: LINKCFG port=%d cfg_get rc=%d (ignored) old speed=%d duplex=%d\n",
+		port, rc_get, cfg.speed, cfg.duplex);
+
+	new_speed = xrdp_m3_mac_speed_from_phy(phy->speed);
+	new_duplex = phy->duplex == PHY_DUPLEX_FULL ? XRD_MAC_DUPLEX_FULL :
+						    XRD_MAC_DUPLEX_HALF;
+	cfg.speed = new_speed;
+	cfg.duplex = new_duplex;
+	rc = xrdp_m3_mac_dev_cfg_set(dev, &cfg);
+	pr_info("xrdp-m3: LINKCFG port=%d cfg_set speed=%d(%s) duplex=%d(%s) rc=%d\n",
+		port, cfg.speed, xrdp_m3_phy_speed_str(phy->speed),
+		cfg.duplex, xrdp_m3_phy_duplex_str(phy->duplex), rc);
+	if (rc && !ret)
+		ret = rc;
+
+	rc = xrdp_m3_mac_dev_pause_set(dev, phy->pause_rx, phy->pause_tx,
+				       (char *)tx.src_mac);
+	pr_info("xrdp-m3: LINKCFG port=%d pause_set rx=%d tx=%d src=%pM rc=%d\n",
+		port, phy->pause_rx, phy->pause_tx, tx.src_mac, rc);
+	if (rc && !ret)
+		ret = rc;
+
+	rc = xrdp_m3_mac_dev_enable(dev);
+	pr_info("xrdp-m3: LINKCFG port=%d enable rc=%d xlmac_rx_max_size=%u\n",
+		port, rc, xrdp_m3_xlmac_rx_max_size_read(port));
+	if (rc && !ret)
+		ret = rc;
+
+	pr_info("xrdp-m3: LINKCFG port=%d done rc=%d\n", port, ret);
+	return ret;
+}
+
+/*
+ * Bring up LPORT/XLMAC/PHY via bcm_lport_phys exports.  This initializes
+ * port0..3 (lport_ports bitmask) with PORT_GPHY mux, runs lport_init_driver()
+ * through mac_driver_init(MAC_TYPE_LPORT), then init+enable each port.
+ * Requires bcm_lport_phys.ko to be loaded first (modpost dependency).
+ * lport_init_driver() is NOT reversible by mac_dev_del/rmmod: reboot restores.
+ */
+static int xrdp_m3_lport_bringup(void)
+{
+	struct xrdp_m3_mac_dev *devs[XRD_LPORT_PORT_NUM] = {};
+	struct xrdp_m3_mac_dev *first = NULL;
+	bool enabled_ports[XRD_LPORT_PORT_NUM] = {};
+	int i, rc, ret = 0, added = 0, enabled = 0;
+
+	if (!lport_ports) {
+		pr_info("xrdp_m3: lport bring-up skipped (lport_ports=0)\n");
+		return 0;
+	}
+	pr_info("xrdp_m3: ===== LPORT bring-up start (lport_ports=0x%x, mux=GPHY) =====\n",
+		lport_ports);
+	rc = mac_drivers_set();
+	pr_info("xrdp_m3: lport: mac_drivers_set() rc=%d\n", rc);
+	if (rc) {
+		pr_err("xrdp_m3: ===== LPORT bring-up FAILED at mac_drivers_set rc=%d =====\n", rc);
+		return rc;
+	}
+
+	for (i = 0; i < XRD_LPORT_PORT_NUM; i++) {
+		if (!(lport_ports & BIT(i)))
+			continue;
+		devs[i] = mac_dev_add(XRD_MAC_TYPE_LPORT, i,
+				      (void *)(unsigned long)XRD_LPORT_MUX_GPHY);
+		pr_info("xrdp_m3: lport: mac_dev_add(LPORT=%d, port=%d, GPHY=%d) -> %s rc=%d\n",
+			XRD_MAC_TYPE_LPORT, i, XRD_LPORT_MUX_GPHY,
+			devs[i] ? "ok" : "NULL", devs[i] ? 0 : -ENODEV);
+		if (!devs[i]) {
+			ret = -ENODEV;
+			goto err_devs;
+		}
+		xrdp_m3_lport_devs[i] = devs[i];
+		if (!first)
+			first = devs[i];
+		added++;
+	}
+
+	rc = mac_driver_init(XRD_MAC_TYPE_LPORT);
+	pr_info("xrdp_m3: lport: mac_driver_init(LPORT) rc=%d (lport_init_driver logs MDIO!/MSBUS!/SERDES!/XLMAC!/QEGPHY!/RGMII!/LED!)\n",
+		rc);
+	if (rc) {
+		ret = rc;
+		goto err_devs;
+	}
+	/* mac_driver_init() also returns 0 when no driver was registered. */
+	if (!first || !first->mac_drv || !first->mac_drv->initialized) {
+		pr_err("xrdp_m3: lport: mac_driver_init returned 0 but LPORT driver is not initialized\n");
+		ret = -ENODEV;
+		goto err_devs;
+	}
+	pr_info("xrdp_m3: lport: LPORT mac_drv initialized=1 (XLMAC/PHY init done)\n");
+
+	for (i = 0; i < XRD_LPORT_PORT_NUM; i++) {
+		u32 mtu_before, mtu_after;
+
+		if (!devs[i])
+			continue;
+		rc = xrdp_m3_mac_dev_init(devs[i]);
+		pr_info("xrdp_m3: lport: mac_dev_init(port=%d) rc=%d\n", i, rc);
+		if (rc && !ret)
+			ret = rc;
+		mtu_before = xrdp_m3_xlmac_rx_max_size_read(i);
+		rc = xrdp_m3_mac_dev_eee_set(devs[i], 0);
+		pr_info("xrdp_m3: lport: mac_dev_eee_set(port=%d, enable=0) rc=%d\n",
+			i, rc);
+		if (rc && !ret)
+			ret = rc;
+		rc = xrdp_m3_mac_dev_mtu_set(devs[i], mtu_size);
+		mtu_after = xrdp_m3_xlmac_rx_max_size_read(i);
+		pr_info("xrdp_m3: lport: mac_dev_mtu_set(port=%d, mtu=%d) rc=%d xlmac_rx_max_size=%u->%u%s\n",
+			i, mtu_size, rc, mtu_before, mtu_after,
+			mtu_after == (u32)mtu_size ? "" : " MISMATCH");
+		if (rc && !ret)
+			ret = rc;
+		rc = xrdp_m3_mac_dev_enable(devs[i]);
+		pr_info("xrdp_m3: lport: mac_dev_enable(port=%d, rx/tx=1/1) rc=%d\n",
+			i, rc);
+		if (rc && !ret)
+			ret = rc;
+		if (!rc) {
+			enabled++;
+			enabled_ports[i] = true;
+		}
+	}
+
+	if (phy_init && enabled) {
+		xrdp_m3_phy_drivers_init();
+		for (i = 0; i < XRD_LPORT_PORT_NUM; i++) {
+			int prc;
+
+			if (!enabled_ports[i])
+				continue;
+			xrdp_m3_phys[i] = NULL;
+			prc = xrdp_m3_phy_bringup(i, &xrdp_m3_phys[i]);
+			pr_info("xrdp_m3: lport: port%d PHY bring-up rc=%d (non-fatal)\n",
+				i, prc);
+		}
+	}
+	if (link_cfg) {
+		for (i = 0; i < XRD_LPORT_PORT_NUM; i++) {
+			int lrc;
+
+			if (!enabled_ports[i])
+				continue;
+			if (!xrdp_m3_phys[i]) {
+				pr_info("xrdp-m3: LINKCFG port=%d skipped: no PHY handle (phy_init=%d)\n",
+					i, phy_init);
+				continue;
+			}
+			lrc = xrdp_m3_lport_link_cfg(i, devs[i], xrdp_m3_phys[i]);
+			pr_info("xrdp_m3: lport: port%d link_cfg rc=%d (non-fatal)\n",
+				i, lrc);
+			if (lrc && !ret)
+				ret = lrc;
+		}
+	}
+	if (ret)
+		pr_err("xrdp_m3: ===== LPORT bring-up done with errors rc=%d (added=%d enabled=%d; lport init NOT reversible) =====\n",
+			ret, added, enabled);
+	else
+		pr_info("xrdp_m3: ===== LPORT bring-up done rc=0 (added=%d enabled=%d; lport init NOT reversible) =====\n",
+			added, enabled);
+	return ret;
+
+err_devs:
+	for (i = 0; i < XRD_LPORT_PORT_NUM; i++) {
+		if (devs[i]) {
+			mac_dev_del(devs[i]);
+			xrdp_m3_lport_devs[i] = NULL;
+			xrdp_m3_phys[i] = NULL;
+		}
+	}
+	pr_err("xrdp_m3: ===== LPORT bring-up FAILED rc=%d (added=%d cleaned up) =====\n",
+		ret, added);
+	return ret;
+}
+
+/*
+ * Read-only diagnostics (M7 task-12).  Every helper below only issues
+ * register/table reads (AG *_get, mac_dev stats_get, readl, RDD *_READ_G);
+ * nothing here writes hardware or software tables.
+ */
+static void xrdp_m3_diag_lport_stats(void)
+{
+	int i;
+
+	for (i = 0; i < XRD_LPORT_PORT_NUM; i++) {
+		struct xrdp_m3_mac_dev *dev = xrdp_m3_lport_devs[i];
+		struct xrdp_m3_mac_stats st;
+		int rc;
+
+		if (!dev) {
+			pr_info("xrdp-m3: DIAG lport[%d] no mac_dev handle in this load (run stage3 in this module load for stats_get)\n",
+				i);
+			continue;
+		}
+		memset(&st, 0, sizeof(st));
+		rc = xrdp_m3_mac_dev_stats_get(dev, &st);
+		pr_info("xrdp-m3: DIAG lport[%d] stats rc=%d rx_pkt=%llu rx_byte=%llu rx_uc=%llu rx_mc=%llu rx_bc=%llu rx_fcs=%llu rx_ovfl=%llu rx_under=%llu rx_over=%llu rx_jabber=%llu rx_fifo=%llu rx_drop=%llu\n",
+			i, rc,
+			(unsigned long long)st.rx_packet,
+			(unsigned long long)st.rx_byte,
+			(unsigned long long)st.rx_unicast_packet,
+			(unsigned long long)st.rx_multicast_packet,
+			(unsigned long long)st.rx_broadcast_packet,
+			(unsigned long long)st.rx_fcs_error,
+			(unsigned long long)st.rx_overflow,
+			(unsigned long long)st.rx_undersize_packet,
+			(unsigned long long)st.rx_oversize_packet,
+			(unsigned long long)st.rx_jabber,
+			(unsigned long long)st.rx_fifo_errors,
+			(unsigned long long)st.rx_dropped);
+		pr_info("xrdp-m3: DIAG lport[%d] stats tx_pkt=%llu tx_byte=%llu tx_uc=%llu tx_mc=%llu tx_bc=%llu tx_fcs=%llu tx_err=%llu tx_fifo=%llu tx_drop=%llu\n",
+			i,
+			(unsigned long long)st.tx_packet,
+			(unsigned long long)st.tx_byte,
+			(unsigned long long)st.tx_unicast_packet,
+			(unsigned long long)st.tx_multicast_packet,
+			(unsigned long long)st.tx_broadcast_packet,
+			(unsigned long long)st.tx_fcs_error,
+			(unsigned long long)st.tx_error,
+			(unsigned long long)st.tx_fifo_errors,
+			(unsigned long long)st.tx_dropped);
+	}
+}
+
+static void xrdp_m3_diag_xlif_rx(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < 8; i++) {
+		bdmf_boolean disabled = 0, oflw = 0, err = 0;
+		int rc1, rc2, rc3;
+
+		rc1 = ag_drv_xlif_rx_if_if_dis_get(i, &disabled);
+		rc2 = ag_drv_xlif_rx_if_oflw_flag_get(i, &oflw);
+		rc3 = ag_drv_xlif_rx_if_err_flag_get(i, &err);
+		pr_info("xrdp-m3: DIAG xlif_rx_if[%u] if_dis=%u(rc=%d) oflw=%u(rc=%d) err=%u(rc=%d)\n",
+			i, (unsigned)disabled, rc1, (unsigned)oflw, rc2,
+			(unsigned)err, rc3);
+	}
+}
+
+static void xrdp_m3_diag_bbh_rx(void)
+{
+	unsigned int i;
+
+	/* LAN BBH ids 0..7; BBH_ID_PON(8) is outside the XRDP remap window. */
+	for (i = BBH_ID_FIRST; i <= BBH_ID_LAST_XLMAC; i++) {
+		bbh_rx_config cfg;
+		bdmf_boolean pkten = 0, sbpmen = 0;
+		int rc_cfg, rc_en;
+
+		memset(&cfg, 0, sizeof(cfg));
+		rc_cfg = drv_bbh_rx_configuration_get(i, &cfg);
+		rc_en = ag_drv_bbh_rx_general_configuration_enable_get(i,
+								   &pkten, &sbpmen);
+		pr_info("xrdp-m3: DIAG bbh_rx[%u] pkten=%u sbpmen=%u(rc_en=%d) cfg_rc=%d disp_bb=%u sbpm_bb=%u viq=%u/%u sop=%u flowth=%u pkt_max=%u/%u/%u/%u\n",
+			i, (unsigned)pkten, (unsigned)sbpmen, rc_en, rc_cfg,
+			(unsigned)cfg.disp_bb_id, (unsigned)cfg.sbpm_bb_id,
+			(unsigned)cfg.normal_viq, (unsigned)cfg.excl_viq,
+			(unsigned)cfg.sop_offset, (unsigned)cfg.per_flow_th,
+			(unsigned)cfg.max_pkt_size[0],
+			(unsigned)cfg.max_pkt_size[1],
+			(unsigned)cfg.max_pkt_size[2],
+			(unsigned)cfg.max_pkt_size[3]);
+	}
+}
+
+static void xrdp_m3_diag_xlmac(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < XRD_LPORT_PORT_NUM; i++) {
+		u32 val = xrdp_m3_xlmac_rx_max_size_read(i);
+
+		pr_info("xrdp-m3: DIAG xlmac[%u] RX_MAX_SIZE=%u (mtu_size param=%d%s)\n",
+			i, val, mtu_size,
+			val == (u32)mtu_size ? "" : " differs");
+	}
+}
+
+static void xrdp_m3_diag_def_flow_ddr(void)
+{
+	unsigned long core4;
+	u32 lo, hi;
+	unsigned int i;
+
+	if (!RNR_MEM_BLOCK.addr || RNR_MEM_BLOCK.addr_count <= 4) {
+		pr_warn("xrdp-m3: DIAG def_flow skipped: RNR_MEM_BLOCK has no core4\n");
+		return;
+	}
+	core4 = RNR_MEM_BLOCK.addr[4];
+	if (core4 < ctx.xrdp_virt) {
+		pr_warn("xrdp-m3: DIAG def_flow skipped: RNR core4=%#lx not remapped (xrdp_virt=%#lx)\n",
+			core4, ctx.xrdp_virt);
+		return;
+	}
+	lo = readl((void __iomem *)(core4 +
+			RDD_RX_FLOW_CONTEXT_DDR_ADDR_ADDRESS_ARR[4]));
+	hi = readl((void __iomem *)(core4 +
+			RDD_RX_FLOW_CONTEXT_DDR_ADDR_ADDRESS_ARR[4] + 4));
+	pr_info("xrdp-m3: DIAG def_flow rnr_core4@%#lx: 0x1a90 hi=%#010x lo=%#010x -> ddr_addr=0x%08x%08x (context table %s in this load)\n",
+		core4, hi, lo, hi, lo,
+		g_rx_flow_context_ptr ? "mapped" : "NOT mapped");
+	for (i = 0; i < ARRAY_SIZE(xrdp_m3_flow_maps); i++) {
+		u32 flow = xrdp_m3_flow_maps[i].flow_index;
+		unsigned long off = RDD_RX_FLOW_TABLE_ADDRESS_ARR[4] +
+				    flow * sizeof(RDD_RX_FLOW_ENTRY_DTS);
+		u8 *p = (u8 *)(core4 + off);
+		u32 raw = readw(p);
+		u32 vport = 0, dest = 0, exc = 0, cntr = 0;
+
+		RDD_RX_FLOW_ENTRY_VIRTUAL_PORT_READ(vport, p);
+		RDD_RX_FLOW_ENTRY_FLOW_DEST_READ(dest, p);
+		RDD_RX_FLOW_ENTRY_EXCEPTION_READ(exc, p);
+		RDD_RX_FLOW_ENTRY_CNTR_ID_READ(cntr, p);
+		pr_info("xrdp-m3: DIAG def_flow core4 RX_FLOW_TABLE[%u] @%#lx raw=%#06x vport=%u dest=%u exc=%u cntr=%u\n",
+			flow, core4 + off, raw, vport, dest, exc, cntr);
+	}
+}
+
+static void xrdp_m3_diag_tables(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(xrdp_m3_flow_maps); i++)
+		xrdp_m3_dump_rx_flow(xrdp_m3_flow_maps[i].flow_index, "diag");
+	for (i = 0; i < ARRAY_SIZE(xrdp_m3_vports); i++)
+		xrdp_m3_dump_vport_cfg(xrdp_m3_vports[i], "diag");
+	xrdp_m3_diag_def_flow_ddr();
+}
+
+/*
+ * RNR core 0..4 registers (raw readl + AG getters).  Read-only: no writes,
+ * no trace FIFO reset, no interrupt clear.  Core 4 holds the RX flow context
+ * DDR table; cores 1/2/4 are cpu_rx / cpu_tx / processing.
+ */
+static void xrdp_m3_diag_rnr(void)
+{
+	unsigned int i, ncores = RNR_REGS_BLOCK.addr_count;
+
+	if (!RNR_REGS_BLOCK.addr || !ncores) {
+		pr_warn("xrdp-m3: DIAG rnr skipped: RNR_REGS_BLOCK unmapped\n");
+		return;
+	}
+	if (ncores > XRD_LPORT_PORT_NUM + 1)
+		ncores = XRD_LPORT_PORT_NUM + 1;
+	pr_info("xrdp-m3: DIAG rnr cores=%u (addr_count=%u)\n",
+		ncores, (unsigned)RNR_REGS_BLOCK.addr_count);
+	for (i = 0; i < ncores; i++) {
+		void __iomem *p = (void __iomem *)rnr_regs_virt(i);
+		bdmf_boolean en = 0, dma_illegal = 0, dma_old = 0;
+		uint16_t freq = 0, pc = 0, pc_ret = 0, jmp_untaken = 0, jmp_taken = 0;
+		uint32_t idle_cnt = 0;
+		uint8_t wakeup = 0;
+		rnr_regs_cfg_int_ctrl ictrl;
+		rnr_regs_cfg_int_mask imask;
+		u32 gctl = readl(p + RNR_REG_GLOBAL_CTRL);
+		u32 wake = readl(p + RNR_REG_CPU_WAKEUP);
+		u32 ictl = readl(p + RNR_REG_INT_CTRL);
+		u32 imsk = readl(p + RNR_REG_INT_MASK);
+		u32 gcfg = readl(p + RNR_REG_GEN_CFG);
+		u32 pcs = readl(p + RNR_REG_PC_STS);
+		u32 idle = readl(p + RNR_REG_IDLE_CNT1);
+		int r_en, r_freq, r_dma, r_wake, r_ictl, r_imsk, r_gcfg;
+		int r_pc, r_idle, r_jmp;
+
+		memset(&ictrl, 0, sizeof(ictrl));
+		memset(&imask, 0, sizeof(imask));
+		r_en = ag_drv_rnr_regs_rnr_enable_get((uint8_t)i, &en);
+		r_freq = ag_drv_rnr_regs_rnr_freq_get((uint8_t)i, &freq);
+		r_dma = ag_drv_rnr_regs_dma_illegal_get((uint8_t)i, &dma_illegal);
+		r_wake = ag_drv_rnr_regs_cfg_cpu_wakeup_get((uint8_t)i, &wakeup);
+		r_ictl = ag_drv_rnr_regs_cfg_int_ctrl_get((uint8_t)i, &ictrl);
+		r_imsk = ag_drv_rnr_regs_cfg_int_mask_get((uint8_t)i, &imask);
+		r_gcfg = ag_drv_rnr_regs_cfg_gen_cfg_get((uint8_t)i, &dma_old);
+		r_pc = ag_drv_rnr_regs_cfg_pc_sts_get((uint8_t)i, &pc, &pc_ret);
+		r_idle = ag_drv_rnr_regs_cfg_idle_cnt1_get((uint8_t)i, &idle_cnt);
+		r_jmp = ag_drv_rnr_regs_cfg_jmp_cnt_get((uint8_t)i, &jmp_untaken,
+							 &jmp_taken);
+		pr_info("xrdp-m3: DIAG rnr[%u] raw gctl=%#010x wakeup=%#010x int_ctrl=%#010x int_mask=%#010x gen_cfg=%#010x pc_sts=%#010x idle_cnt1=%#010x\n",
+			i, gctl, wake, ictl, imsk, gcfg, pcs, idle);
+		pr_info("xrdp-m3: DIAG rnr[%u] ag rc=%d/%d/%d/%d/%d/%d/%d/%d/%d/%d en=%u freq=%u dma_illegal=%u dma_old=%u wakeup=%u pc=%#x ret=%#x idle=%u jmp=%u/%u\n",
+			i, r_en, r_freq, r_dma, r_wake, r_ictl, r_imsk, r_gcfg,
+			r_pc, r_idle, r_jmp, (unsigned)en, (unsigned)freq,
+			(unsigned)dma_illegal, (unsigned)dma_old, (unsigned)wakeup,
+			pc, pc_ret, idle_cnt, jmp_untaken, jmp_taken);
+		pr_info("xrdp-m3: DIAG rnr[%u] int_ctrl sts=%u %u %u %u %u %u %u %u %u %u fit=%u int_mask=%u %u %u %u %u %u %u %u %u %u\n",
+			i, (unsigned)ictrl.int0_sts, (unsigned)ictrl.int1_sts,
+			(unsigned)ictrl.int2_sts, (unsigned)ictrl.int3_sts,
+			(unsigned)ictrl.int4_sts, (unsigned)ictrl.int5_sts,
+			(unsigned)ictrl.int6_sts, (unsigned)ictrl.int7_sts,
+			(unsigned)ictrl.int8_sts, (unsigned)ictrl.int9_sts,
+			(unsigned)ictrl.fit_fail_sts,
+			(unsigned)imask.int0_mask, (unsigned)imask.int1_mask,
+			(unsigned)imask.int2_mask, (unsigned)imask.int3_mask,
+			(unsigned)imask.int4_mask, (unsigned)imask.int5_mask,
+			(unsigned)imask.int6_mask, (unsigned)imask.int7_mask,
+			(unsigned)imask.int8_mask, (unsigned)imask.int9_mask);
+	}
+}
+
+/* Dump one CPU ring descriptor (read-only).  entries = raw << shift. */
+static void xrdp_m3_diag_ring_desc(const char *name,
+				   RDD_CPU_RING_DESCRIPTOR_DTS *d,
+				   unsigned int shift, uint8_t type,
+				   uint32_t ring_id)
+{
+	u32 raw_entries = 0, raw_size = 0, irq = 0, drop = 0;
+	u32 widx = 0, ridx = 0, b_lo = 0, b_hi = 0, lth = 0;
+	u32 api_w = 0, api_r = 0, entries, occupancy;
+	int rc_w, rc_r;
+
+	RDD_CPU_RING_DESCRIPTOR_NUMBER_OF_ENTRIES_READ(raw_entries, d);
+	RDD_CPU_RING_DESCRIPTOR_SIZE_OF_ENTRY_READ(raw_size, d);
+	RDD_CPU_RING_DESCRIPTOR_INTERRUPT_ID_READ(irq, d);
+	RDD_CPU_RING_DESCRIPTOR_DROP_COUNTER_READ(drop, d);
+	RDD_CPU_RING_DESCRIPTOR_WRITE_IDX_READ(widx, d);
+	RDD_CPU_RING_DESCRIPTOR_READ_IDX_READ(ridx, d);
+	RDD_CPU_RING_DESCRIPTOR_BASE_ADDR_LOW_READ(b_lo, d);
+	RDD_CPU_RING_DESCRIPTOR_BASE_ADDR_HIGH_READ(b_hi, d);
+	RDD_CPU_RING_DESCRIPTOR_LOW_PRIORITY_THRESHOLD_READ(lth, d);
+	rc_w = rdd_cpu_get_write_idx(ring_id, type, &api_w);
+	rc_r = rdd_cpu_get_read_idx(ring_id, type, &api_r);
+	entries = raw_entries << shift;
+	occupancy = entries ? ((api_w - api_r) & (entries - 1)) : 0;
+	pr_info("xrdp-m3: DIAG ring %s raw=%08x raw_entries=%u shift=%u entries=%u raw_size=%u irq=%u drop=%u widx=%u ridx=%u base=%08x%08x lth=%u api_rc=%d/%d api_w=%u api_r=%u occupancy=%u\n",
+		name, le32_to_cpu(*(__le32 *)d), raw_entries, shift, entries,
+		raw_size, irq, drop, widx, ridx, b_hi, b_lo, lth, rc_w, rc_r,
+		api_w, api_r, occupancy);
+}
+
+static void xrdp_m3_diag_cpu_rings(void)
+{
+	unsigned int core = get_runner_idx(cpu_rx_runner_image);
+	RDD_CPU_RING_DESCRIPTOR_DTS *d;
+	RDD_CPU_RING_DESCRIPTOR_DTS *f;
+
+	if (core >= GROUPED_EN_SEGMENTS_NUM || !rdp_runner_core_addr[core]) {
+		pr_warn("xrdp-m3: DIAG cpu_rings skipped: cpu_rx core=%u unmapped\n",
+			core);
+		return;
+	}
+	d = (RDD_CPU_RING_DESCRIPTOR_DTS *)
+		RDD_CPU_RING_DESCRIPTORS_TABLE_PTR(core) + M3_DATA_RING;
+	f = (RDD_CPU_RING_DESCRIPTOR_DTS *)
+		RDD_CPU_FEED_RING_DESCRIPTOR_TABLE_PTR(core);
+	pr_info("xrdp-m3: DIAG cpu_rings cpu_rx_runner_idx=%u core_va=%#lx data_ring=%u feed_ring=%u\n",
+		core, (unsigned long)rdp_runner_core_addr[core],
+		M3_DATA_RING, M3_FEED_RING);
+	xrdp_m3_diag_ring_desc("data", d, CPU_RING_SIZE_32_RESOLUTION,
+			       CPU_IF_RDD_DATA, M3_DATA_RING);
+	xrdp_m3_diag_ring_desc("feed", f, CPU_RING_SIZE_64_RESOLUTION,
+			       CPU_IF_RDD_FEED, M3_FEED_RING);
+}
+
+static void xrdp_m3_diag_rec_one(unsigned int ring_id, const char *name,
+				 bool created, bdmf_phys_addr_t base,
+				 bdmf_phys_addr_t rw, unsigned int entries)
+{
+	unsigned int core = get_runner_idx(ring_id == M3_FEED_RCYCLE_RING ?
+					    cpu_rx_runner_image :
+					    cpu_tx_runner_image);
+	RDD_CPU_RING_DESCRIPTOR_DTS *d;
+	uint32_t hri = 0, hwi = 0;
+	int hrc_r = -EINVAL, hrc_w = -EINVAL, queued = 0;
+
+	if (core >= GROUPED_EN_SEGMENTS_NUM || !rdp_runner_core_addr[core]) {
+		pr_warn("xrdp-m3: DIAG recycle %s skipped: core=%u unmapped\n",
+			name, core);
+		return;
+	}
+	d = get_recycle_ring_entry(ring_id);
+	xrdp_m3_diag_ring_desc(name, d, CPU_RING_SIZE_32_RESOLUTION,
+			       CPU_IF_RDD_RECYCLE, ring_id);
+	if (created) {
+		hrc_r = xrdp_m3_rec_host_idx(ring_id, &hri, &hwi);
+		hrc_w = hrc_r;
+		queued = rdp_cpu_ring_get_queued(ring_id);
+	}
+	pr_info("xrdp-m3: DIAG recycle %s ring%u created=%d base=%#llx rw=%#llx entries=%u host_idx rc=%d/%d r=%u w=%u queued=%d freed=%d irqs=%d poll_freed=%d irq_ok=%d\n",
+		name, ring_id, created, (unsigned long long)base,
+		(unsigned long long)rw, entries, hrc_r, hrc_w, hri, hwi,
+		queued,
+		atomic_read(ring_id == M3_FEED_RCYCLE_RING ?
+			    &g_rec17_freed : &g_rec18_freed),
+		atomic_read(ring_id == M3_FEED_RCYCLE_RING ?
+			    &g_rec17_irqs : &g_rec18_irqs),
+		atomic_read(ring_id == M3_FEED_RCYCLE_RING ?
+			    &g_rec17_poll_freed : &g_rec18_poll_freed),
+		ring_id == M3_FEED_RCYCLE_RING ? g_rec17_irq_ok :
+						 g_rec18_irq_ok);
+}
+
+static void xrdp_m3_diag_rec_rings(void)
+{
+	xrdp_m3_diag_rec_one(M3_FEED_RCYCLE_RING, "FEED_RCYCLE",
+			     g_rec17_created, g_rec17_base, g_rec17_rw,
+			     g_rec17_entries);
+	xrdp_m3_diag_rec_one(M3_TX_RCYCLE_RING, "TX_RCYCLE",
+			     g_rec18_created, g_rec18_base, g_rec18_rw,
+			     g_rec18_entries);
+	pr_info("xrdp-m3: DIAG recycle summary recycle_rings=%d rec17(created=%d freed=%d irqs=%d poll=%d) rec18(created=%d freed=%d irqs=%d poll=%d)\n",
+		recycle_rings, g_rec17_created, atomic_read(&g_rec17_freed),
+		atomic_read(&g_rec17_irqs), atomic_read(&g_rec17_poll_freed),
+		g_rec18_created, atomic_read(&g_rec18_freed),
+		atomic_read(&g_rec18_irqs), atomic_read(&g_rec18_poll_freed));
+}
+
+static void xrdp_m3_diag_sa_flush(void)
+{
+	pr_info("xrdp-m3: DIAG sa_flush ms=%u mac='%s' parsed=%pM valid=%d vid=0 armed=%d attempts=%d flushed=%d misses=%d find_errors=%d remove_errors=%d\n",
+		sa_flush_ms, sa_mac ? sa_mac : "", g_sa_mac, g_sa_mac_valid,
+		!xrdp_m3_sa_stop, atomic_read(&g_sa_attempts),
+		atomic_read(&g_sa_flushed), atomic_read(&g_sa_misses),
+		atomic_read(&g_sa_find_errors), atomic_read(&g_sa_remove_errors));
+}
+
+static void xrdp_m3_diag_dispatcher(void)
+{
+	static const unsigned int key_viqs[] = {
+		0, 1, 2, 3, 4, 5, 6, 7, 8,
+		17, 18, 19, 20, 21, 28, 29,
+	};
+	bdmf_boolean disp_en = 0, rdy = 0, lb_mode = 0;
+	uint32_t vq_en = 0, ing_low = 0, ing_high = 0, egr_low = 0, egr_high = 0;
+	uint32_t itr0 = 0, itr1 = 0, ier0 = 0, ier1 = 0;
+	uint8_t glbl = 0, glbl_egrs = 0, sbpm = 0, sp = 0;
+	uint8_t src_id = 0, dst_ovr = 0;
+	uint16_t route_ovr = 0;
+	bdmf_boolean ovr_en = 0;
+	dsptchr_pools_limits pool;
+	dsptchr_mask_msk_tsk_255_0 tmask;
+	dsptchr_debug_glbl_tsk_cnt_0_7 tc07;
+	dsptchr_debug_glbl_tsk_cnt_8_15 tc815;
+	uint8_t rg0 = 0, rg1 = 0, rg2 = 0, rg3 = 0;
+	uint8_t rg4 = 0, rg5 = 0, rg6 = 0, rg7 = 0;
+	unsigned int i, g;
+	int rc, rc1, rc2;
+
+	pr_info("xrdp-m3: ===== DIAG dispatcher start =====\n");
+	memset(&pool, 0, sizeof(pool));
+	memset(&tmask, 0, sizeof(tmask));
+	memset(&tc07, 0, sizeof(tc07));
+	memset(&tc815, 0, sizeof(tc815));
+
+	rc = ag_drv_dsptchr_reorder_cfg_dsptchr_reordr_cfg_get(&disp_en, &rdy);
+	rc1 = ag_drv_dsptchr_reorder_cfg_vq_en_get(&vq_en);
+	pr_info("xrdp-m3: DIAG dis gbl reordr_cfg rc=%d disp_en=%u rdy=%u vq_en rc=%d mask=%#010x\n",
+		rc, (unsigned)disp_en, (unsigned)rdy, rc1, vq_en);
+	rc = ag_drv_dsptchr_reorder_cfg_bb_cfg_get(&src_id, &dst_ovr,
+						   &route_ovr, &ovr_en);
+	pr_info("xrdp-m3: DIAG dis gbl bb_cfg rc=%d src=%u dst_ovr=%u route_ovr=%#x ovr_en=%u\n",
+		rc, src_id, dst_ovr, route_ovr, (unsigned)ovr_en);
+	rc = ag_drv_dsptchr_congestion_congstn_status_get(&glbl, &glbl_egrs,
+							   &sbpm);
+	rc1 = ag_drv_dsptchr_congestion_per_q_ingrs_congstn_low_get(&ing_low);
+	rc2 = ag_drv_dsptchr_congestion_per_q_ingrs_congstn_high_get(&ing_high);
+	pr_info("xrdp-m3: DIAG dis cong rc=%d/%d/%d glbl=%u glbl_egrs=%u sbpm=%u ingr_low=%#010x ingr_high=%#010x\n",
+		rc, rc1, rc2, glbl, glbl_egrs, sbpm, ing_low, ing_high);
+	rc1 = ag_drv_dsptchr_congestion_per_q_egrs_congstn_low_get(&egr_low);
+	rc2 = ag_drv_dsptchr_congestion_per_q_egrs_congstn_high_get(&egr_high);
+	pr_info("xrdp-m3: DIAG dis cong egr rc=%d/%d egr_low=%#010x egr_high=%#010x\n",
+		rc1, rc2, egr_low, egr_high);
+	rc = ag_drv_dsptchr_pools_limits_get(&pool);
+	pr_info("xrdp-m3: DIAG dis pools rc=%d cmn=%u/%u grntd=%u/%u mcast=%u/%u rnr=%u/%u proc=%u\n",
+		rc, pool.cmn_pool_size, pool.cmn_pool_lmt,
+		pool.grnted_pool_size, pool.grnted_pool_lmt,
+		pool.mcast_pool_size, pool.mcast_pool_lmt,
+		pool.rnr_pool_size, pool.rnr_pool_lmt,
+		pool.processing_pool_size);
+	rc = ag_drv_dsptchr_dsptcher_reordr_top_intr_ctrl_0_itr_get(&itr0);
+	rc1 = ag_drv_dsptchr_dsptcher_reordr_top_intr_ctrl_0_ier_get(&ier0);
+	rc2 = ag_drv_dsptchr_dsptcher_reordr_top_intr_ctrl_1_itr_get(&itr1);
+	pr_info("xrdp-m3: DIAG dis intr0 itr=%#010x ier=%#010x rc=%d/%d intr1 itr=%#010x rc=%d\n",
+		itr0, ier0, rc, rc1, itr1, rc2);
+	rc = ag_drv_dsptchr_dsptcher_reordr_top_intr_ctrl_1_ier_get(&ier1);
+	pr_info("xrdp-m3: DIAG dis intr1 ier=%#010x rc=%d\n", ier1, rc);
+
+	for (g = 0; g < 2; g++) {
+		u32 qmask = 0;
+
+		memset(&tmask, 0, sizeof(tmask));
+		rc1 = ag_drv_dsptchr_mask_msk_tsk_255_0_get((uint8_t)g, &tmask);
+		rc2 = ag_drv_dsptchr_mask_msk_q_get((uint8_t)g, &qmask);
+		pr_info("xrdp-m3: DIAG dis group[%u] rc=%d/%d qmask=%#010x tsk_mask=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+			g, rc1, rc2, qmask, tmask.task_mask[0],
+			tmask.task_mask[1], tmask.task_mask[2],
+			tmask.task_mask[3], tmask.task_mask[4],
+			tmask.task_mask[5], tmask.task_mask[6],
+			tmask.task_mask[7]);
+	}
+
+	rc = ag_drv_dsptchr_load_balancing_lb_cfg_get(&lb_mode, &sp);
+	pr_info("xrdp-m3: DIAG dis lb rc=%d lb_mode=%u sp_thr=%u\n",
+		rc, (unsigned)lb_mode, sp);
+	rc1 = ag_drv_dsptchr_load_balancing_rg_avlabl_tsk_0_3_get(&rg0, &rg1, &rg2, &rg3);
+	rc2 = ag_drv_dsptchr_load_balancing_rg_avlabl_tsk_4_7_get(&rg4, &rg5, &rg6, &rg7);
+	pr_info("xrdp-m3: DIAG dis rg_avail rc=%d/%d rg0..7=%u %u %u %u %u %u %u %u\n",
+		rc1, rc2, rg0, rg1, rg2, rg3, rg4, rg5, rg6, rg7);
+
+	rc1 = ag_drv_dsptchr_debug_glbl_tsk_cnt_0_7_get(&tc07);
+	rc2 = ag_drv_dsptchr_debug_glbl_tsk_cnt_8_15_get(&tc815);
+	pr_info("xrdp-m3: DIAG dis tsk_cnt rc=%d/%d rnr0..7=%u %u %u %u %u %u %u %u\n",
+		rc1, rc2, tc07.tsk_cnt_rnr_0, tc07.tsk_cnt_rnr_1,
+		tc07.tsk_cnt_rnr_2, tc07.tsk_cnt_rnr_3, tc07.tsk_cnt_rnr_4,
+		tc07.tsk_cnt_rnr_5, tc07.tsk_cnt_rnr_6, tc07.tsk_cnt_rnr_7);
+	pr_info("xrdp-m3: DIAG dis tsk_cnt rnr8..15=%u %u %u %u %u %u %u %u\n",
+		tc815.tsk_cnt_rnr_8, tc815.tsk_cnt_rnr_9, tc815.tsk_cnt_rnr_10,
+		tc815.tsk_cnt_rnr_11, tc815.tsk_cnt_rnr_12,
+		tc815.tsk_cnt_rnr_13, tc815.tsk_cnt_rnr_14,
+		tc815.tsk_cnt_rnr_15);
+
+	for (i = 0; i < 5; i++) {
+		dsptchr_rnr_dsptch_addr a;
+
+		memset(&a, 0, sizeof(a));
+		rc = ag_drv_dsptchr_rnr_dsptch_addr_get((uint8_t)i, &a);
+		pr_info("xrdp-m3: DIAG dis rnr_dsptch[%u] rc=%d base=%#x offset=%#x\n",
+			i, rc, a.base_add, a.offset_add);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(key_viqs); i++) {
+		uint16_t credit = 0, qsize = 0, cmn_max = 0, gurntd_max = 0;
+		uint16_t coh_cnt = 0, trgt = 0;
+		uint8_t bb_id = 0, dly = 0, nondly = 0;
+		bdmf_boolean dest = 0, coh_en = 0;
+		dsptchr_cngs_params cngs;
+		unsigned int q = key_viqs[i];
+		int r1, r2, r3, r4, r5, r6, r7, r8, r9;
+
+		memset(&cngs, 0, sizeof(cngs));
+		r1 = ag_drv_dsptchr_credit_cnt_get((uint8_t)q, &credit);
+		r2 = ag_drv_dsptchr_queue_mapping_q_dest_get((uint8_t)q, &dest);
+		r3 = ag_drv_dsptchr_queue_mapping_crdt_cfg_get((uint8_t)q,
+							       &bb_id, &trgt);
+		r4 = ag_drv_dsptchr_q_size_params_get((uint8_t)q, &qsize);
+		r5 = ag_drv_dsptchr_q_limits_params_get((uint8_t)q,
+							&cmn_max, &gurntd_max);
+		r6 = ag_drv_dsptchr_ingress_coherency_params_get((uint8_t)q,
+								 &coh_en, &coh_cnt);
+		r7 = ag_drv_dsptchr_cngs_params_get((uint8_t)q, &cngs);
+		r8 = ag_drv_dsptchr_mask_dly_q_get((uint8_t)q, &dly);
+		r9 = ag_drv_dsptchr_mask_non_dly_q_get((uint8_t)q, &nondly);
+		pr_info("xrdp-m3: DIAG dis viq[%2u] dest=%u bb=%u trgt=%#x credit=%u qsize=%u limits=%u/%u coh=%u/%u cngs=%u/%u/%u dly=%u nondeg=%u rc=%d,%d,%d,%d,%d,%d,%d,%d,%d\n",
+			q, (unsigned)dest, bb_id, trgt, credit, qsize,
+			cmn_max, gurntd_max, (unsigned)coh_en, coh_cnt,
+			(unsigned)cngs.frst_lvl, (unsigned)cngs.scnd_lvl,
+			(unsigned)cngs.hyst_thrs, dly, nondly,
+			r1, r2, r3, r4, r5, r6, r7, r8, r9);
+	}
+	pr_info("xrdp-m3: ===== DIAG dispatcher done =====\n");
+}
+
+static void xrdp_m3_diag_cpu_tables(void)
+{
+	unsigned int i, j, nonff = 0;
+	BUILD_BUG_ON(RDPA_CPU_TC_NUM != 8);
+
+	pr_info("xrdp-m3: DIAG cpu reason_to_tc (8 per row, 0xee=read err):\n");
+	for (i = 0; i < RDD_CPU_REASON_TO_TC_SIZE; i += 8) {
+		u8 row[8];
+
+		for (j = 0; j < 8; j++) {
+			uint8_t v = 0;
+			int rc = rdd_ag_cpu_rx_cpu_reason_to_tc_get(i + j, &v);
+
+			row[j] = rc ? 0xee : v;
+		}
+		pr_info("xrdp-m3: DIAG cpu reason[%02u..%02u] tc=%u %u %u %u %u %u %u %u\n",
+			i, i + 7, row[0], row[1], row[2], row[3], row[4], row[5],
+			row[6], row[7]);
+	}
+
+	pr_info("xrdp-m3: DIAG cpu tc_to_rxq (8 ports x 8 tc):\n");
+	for (i = 0; i < RDD_TC_TO_CPU_RXQ_SIZE / RDPA_CPU_TC_NUM; i++) {
+		u32 v[8] = { 0, };
+
+		for (j = 0; j < RDPA_CPU_TC_NUM; j++) {
+			GROUP_MREAD_8(RDD_TC_TO_CPU_RXQ_ADDRESS_ARR,
+				      i * RDPA_CPU_TC_NUM + j, v[j]);
+			v[j] &= 0xff;
+		}
+		pr_info("xrdp-m3: DIAG cpu tc_to_rxq port[%u] tc0..7=%u %u %u %u %u %u %u %u\n",
+			i, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+	}
+
+	for (i = 0; i < RDD_EXC_TC_TO_CPU_RXQ_SIZE / RDPA_CPU_TC_NUM; i++) {
+		u32 v[8] = { 0, };
+		int any = 0;
+
+		for (j = 0; j < RDPA_CPU_TC_NUM; j++) {
+			GROUP_MREAD_8(RDD_EXC_TC_TO_CPU_RXQ_ADDRESS_ARR,
+				      i * RDPA_CPU_TC_NUM + j, v[j]);
+			v[j] &= 0xff;
+			if (v[j] != 0xff)
+				any = 1;
+		}
+		if (any) {
+			nonff++;
+			pr_info("xrdp-m3: DIAG cpu exc_tc_to_rxq port[%u] tc0..7=%u %u %u %u %u %u %u %u\n",
+				i, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+		}
+	}
+	pr_info("xrdp-m3: DIAG cpu exc_tc_to_rxq non-0xff ports=%u (of %u)\n",
+		nonff, RDD_EXC_TC_TO_CPU_RXQ_SIZE / RDPA_CPU_TC_NUM);
+
+	pr_info("xrdp-m3: DIAG cpu vport_to_cpu_obj (40 entries, 8 per row):\n");
+	for (i = 0; i < RDD_VPORT_TO_CPU_OBJ_SIZE; i += 8) {
+		u32 v[8] = { 0, };
+
+		for (j = 0; j < 8; j++) {
+			GROUP_MREAD_8(RDD_VPORT_TO_CPU_OBJ_ADDRESS_ARR,
+				      i + j, v[j]);
+			v[j] &= 0xff;
+		}
+		pr_info("xrdp-m3: DIAG cpu vport[%02u..%02u] obj=%u %u %u %u %u %u %u %u\n",
+			i, i + 7, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+	}
+}
+
+/*
+ * Read-only feed ring entry dump: the ring is allocated in DDR by
+ * rdp_cpu_ring_create_ring_ex(); map it temporarily and show first 4 entries
+ * plus the entries at host read_idx and read_idx+1.  Entry format (LE):
+ * word0 = host_buffer_data_ptr_low, word1 bits[7:0] = ptr_hi, bit8 = abs.
+ */
+static void xrdp_m3_diag_feed_entry(void __iomem *map, unsigned int idx)
+{
+	u8 __iomem *p = (u8 __iomem *)map +
+			(size_t)idx * sizeof(RDD_CPU_FEED_DESCRIPTOR_DTS);
+	u32 w0 = readl(p);
+	u32 w1 = readl(p + 4);
+	u64 ptr = (u64)w0 | ((u64)(w1 & 0xff) << 32);
+
+	pr_info("xrdp-m3: DIAG feed[%u] w0=%08x w1=%08x ptr=%#llx hi=%#x abs_b8=%u\n",
+		idx, w0, w1, (unsigned long long)ptr, w1 & 0xff,
+		(w1 >> 8) & 1u);
+}
+
+static void xrdp_m3_diag_feed_ring(void)
+{
+	void __iomem *map;
+	size_t bytes;
+	uint32_t ri = 0, wi = 0;
+	int rc_r, rc_w;
+	unsigned int i;
+
+	if (!g_feed_base || !g_feed_entries) {
+		pr_info("xrdp-m3: DIAG feed skipped: no feed ring created in this load (entries=%u base=%#llx rw=%#llx)\n",
+			g_feed_entries, (unsigned long long)g_feed_base,
+			(unsigned long long)g_feed_rw);
+		return;
+	}
+	bytes = (size_t)g_feed_entries * sizeof(RDD_CPU_FEED_DESCRIPTOR_DTS);
+	map = ioremap((phys_addr_t)g_feed_base, bytes);
+	if (!map) {
+		pr_warn("xrdp-m3: DIAG feed ioremap base=%#llx bytes=%zu failed\n",
+			(unsigned long long)g_feed_base, bytes);
+		return;
+	}
+	rc_r = rdd_cpu_get_read_idx(M3_FEED_RING, CPU_IF_RDD_FEED, &ri);
+	rc_w = rdd_cpu_get_write_idx(M3_FEED_RING, CPU_IF_RDD_FEED, &wi);
+	pr_info("xrdp-m3: DIAG feed chosen_entries=%u base=%#llx rw=%#llx ridx=%u widx=%u api_rc=%d/%d\n",
+		g_feed_entries, (unsigned long long)g_feed_base,
+		(unsigned long long)g_feed_rw, ri, wi, rc_r, rc_w);
+	for (i = 0; i < 4 && i < g_feed_entries; i++)
+		xrdp_m3_diag_feed_entry(map, i);
+	if (!rc_r && ri < g_feed_entries) {
+		xrdp_m3_diag_feed_entry(map, ri);
+		xrdp_m3_diag_feed_entry(map,
+			(ri + 1 < g_feed_entries) ? ri + 1 : 0);
+	} else {
+		pr_warn("xrdp-m3: DIAG feed read_idx=%u out of range or rc=%d; skipped ridx entries\n",
+			ri, rc_r);
+	}
+	iounmap(map);
+}
+
+/*
+ * Count non-empty 16-byte PD-FIFO descriptors (raw readl; any word non-zero)
+ * and print each raw entry.  raw_valid31 = word0 bit31 (LE struct valid),
+ * raw_valid7 = word0 bit7 (generated FIELD_MREAD bit7; shown for comparison).
+ */
+static unsigned int xrdp_m3_diag_pd_fifo(void __iomem *p, unsigned int off,
+					 unsigned int n, const char *name)
+{
+	unsigned int i, nonempty = 0;
+
+	pr_info("xrdp_m3: DIAG rnr1 %s[0x%03x] entries=%u (16B each, raw readl)\n",
+		name, off, n);
+	for (i = 0; i < n; i++) {
+		u32 w0 = readl(p + off + i * 16);
+		u32 w1 = readl(p + off + i * 16 + 4);
+		u32 w2 = readl(p + off + i * 16 + 8);
+		u32 w3 = readl(p + off + i * 16 + 12);
+		unsigned int ne = (w0 | w1 | w2 | w3) != 0;
+		unsigned int v31 = (w0 >> 31) & 1;
+		unsigned int v7 = (w0 >> 7) & 1;
+
+		nonempty += ne;
+		pr_info("xrdp_m3: DIAG rnr1 %s[%u] @%03x raw=%08x %08x %08x %08x nonempty=%u raw_valid31=%u raw_valid7=%u\n",
+			name, i, off + i * 16, w0, w1, w2, w3, ne, v31, v7);
+	}
+	pr_info("xrdp_m3: DIAG rnr1 %s nonempty=%u/%u\n", name, nonempty, n);
+	return nonempty;
+}
+
+/*
+ * Read-only RNR core1 memory window (phys 0x82220000).  Offsets match the
+ * generated rdd_runner_defs_auto.h (IMAGE_1_*).  No writes, no clears.
+ */
+static void xrdp_m3_diag_rnr_core1_mem(void)
+{
+	unsigned long va;
+	u8 __iomem *p;
+	unsigned int i;
+
+	if (!RNR_MEM_BLOCK.addr || RNR_MEM_BLOCK.addr_count < 2) {
+		pr_warn("xrdp-m3: DIAG rnr_core1_mem skipped: RNR_MEM_BLOCK unmapped (n=%u)\n",
+			RNR_MEM_BLOCK.addr_count);
+		return;
+	}
+	va = RNR_MEM_BLOCK.addr[1];
+	if (va < ctx.xrdp_virt) {
+		pr_warn("xrdp-m3: DIAG rnr_core1_mem skipped: core1=%#lx not remapped (xrdp_virt=%#lx)\n",
+			va, ctx.xrdp_virt);
+		return;
+	}
+	p = (u8 __iomem *)va;
+	pr_info("xrdp-m3: DIAG rnr_core1_mem phys=%#lx va=%#lx\n",
+		(unsigned long)0x82220000UL, va);
+	for (i = 0; i < 4; i++) {
+		unsigned int off = 0x400 + i * 16;
+
+		pr_info("xrdp-m3: DIAG rnr1 scratchpad[0x%03x] %08x %08x %08x %08x\n",
+			off, readl(p + off), readl(p + off + 4),
+			readl(p + off + 8), readl(p + off + 12));
+	}
+	pr_info("xrdp-m3: DIAG rnr1 intr_id_ddr[0x13c8]=%08x:%08x\n",
+		readl(p + 0x13c8), readl(p + 0x13cc));
+	pr_info("xrdp-m3: DIAG rnr1 psram_next_scratch[0x13d0]=%08x intr_scratch[0x13ec]=%08x\n",
+		readl(p + 0x13d0), readl(p + 0x13ec));
+	pr_info("xrdp-m3: DIAG rnr1 local_scratch[0x15f0]=%08x %08x %08x %08x\n",
+		readl(p + 0x15f0), readl(p + 0x15f4),
+		readl(p + 0x15f8), readl(p + 0x15fc));
+	pr_info("xrdp_m3: DIAG rnr1 wake_req[0xD94 t13 copy]=%08x [0xD5C t14 copy_upd]=%08x\n",
+		readl(p + 0xD94), readl(p + 0xD5C));
+	xrdp_m3_diag_pd_fifo(p, 0x1480, 4, "cpu_rx_copy_pd_fifo");
+	xrdp_m3_diag_pd_fifo(p, 0x1740, 2, "image1_pd_fifo");
+	pr_info("xrdp-m3: DIAG rnr1 upd_fifo[0x1540] 0=%08x:%08x 1=%08x:%08x 2=%08x:%08x 3=%08x:%08x\n",
+		readl(p + 0x1540), readl(p + 0x1544),
+		readl(p + 0x1548), readl(p + 0x154c),
+		readl(p + 0x1550), readl(p + 0x1554),
+		readl(p + 0x1558), readl(p + 0x155c));
+	pr_info("xrdp-m3: DIAG rnr1 feed_intr_thresh[0x146c]=%#x\n",
+		(unsigned int)readw(p + 0x146c));
+}
+
+/* ---- task-17 diag87: RNR core1 context / image_1 SRAM / QM+DQM dumps ---- */
+#define XRD_DIAG87_CTX_PHYS	0x82238000UL
+#define XRD_DIAG87_CTX_BYTES	0x800U
+#define XRD_DIAG87_IMG1_PHYS	0x82220000UL
+#define XRD_DIAG87_IMG1_BYTES	0x4000U
+#define XRD_DIAG87_QM_PHYS	0x82100000UL
+#define XRD_DIAG87_QM_BYTES	0x5000U
+#define XRD_DIAG87_DQM_PHYS	0x82180000UL
+#define XRD_DIAG87_DQM_BYTES	0x5000U
+#define XRD_DIAG87_DQM_GLOBAL	0x4cU
+
+static inline u32 xrdp_m3_diag87_rdl(void __iomem *base, unsigned int off)
+{
+	return readl((void __iomem *)((char __iomem *)base + off));
+}
+
+static void xrdp_m3_diag87_ctx(void)
+{
+	static const unsigned int threads[] = { 1, 2, 13, 14 };
+	void __iomem *base;
+	unsigned int i, w, line;
+
+	base = ioremap(XRD_DIAG87_CTX_PHYS, XRD_DIAG87_CTX_BYTES);
+	if (!base) {
+		pr_err("xrdp_m3: diag87 ctx ioremap %#lx failed\n",
+		       (unsigned long)XRD_DIAG87_CTX_PHYS);
+		return;
+	}
+	pr_info("xrdp_m3: diag87 ctx base=%#lx threads=1,2,13,14 stride=0x80 (32 words/thread raw readl; logical=swab32(raw))\n",
+		(unsigned long)XRD_DIAG87_CTX_PHYS);
+	for (i = 0; i < ARRAY_SIZE(threads); i++) {
+		unsigned int t = threads[i];
+		u32 raw[32];
+
+		for (w = 0; w < 32; w++)
+			raw[w] = xrdp_m3_diag87_rdl(base, t * 0x80 + w * 4);
+		for (line = 0; line < 4; line++) {
+			unsigned int b = line * 8;
+
+			pr_info("xrdp_m3: diag87 ctx raw t%u[%02u..%02u]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+				t, b, b + 7, raw[b], raw[b + 1],
+				raw[b + 2], raw[b + 3], raw[b + 4],
+				raw[b + 5], raw[b + 6], raw[b + 7]);
+		}
+		pr_info("xrdp_m3: diag87 ctx logical t%u R11/w4=%08x->%08x R12/w5=%08x->%08x R14/w8=%08x->%08x R16/w10=%08x->%08x (holes w3,7,11,15,19,23,27,31)\n",
+			t, raw[4], swab32(raw[4]), raw[5], swab32(raw[5]),
+			raw[8], swab32(raw[8]), raw[10], swab32(raw[10]));
+	}
+	iounmap(base);
+}
+
+static void xrdp_m3_diag87_mem(void)
+{
+	void __iomem *base;
+	unsigned int off;
+
+	base = ioremap(XRD_DIAG87_IMG1_PHYS, XRD_DIAG87_IMG1_BYTES);
+	if (!base) {
+		pr_err("xrdp_m3: diag87 img1 ioremap %#lx failed\n",
+		       (unsigned long)XRD_DIAG87_IMG1_PHYS);
+		return;
+	}
+	pr_info("xrdp_m3: diag87 img1 dump phys=%#lx offsets 0x13c0..0x177c (raw readl, 8 words/line)\n",
+		(unsigned long)XRD_DIAG87_IMG1_PHYS);
+	for (off = 0x13c0; off < 0x1780; off += 0x20) {
+		pr_info("xrdp_m3: diag87 mem[%04x]=%08x %08x %08x %08x %08x %08x %08x %08x\n",
+			off, xrdp_m3_diag87_rdl(base, off),
+			xrdp_m3_diag87_rdl(base, off + 4),
+			xrdp_m3_diag87_rdl(base, off + 8),
+			xrdp_m3_diag87_rdl(base, off + 12),
+			xrdp_m3_diag87_rdl(base, off + 16),
+			xrdp_m3_diag87_rdl(base, off + 20),
+			xrdp_m3_diag87_rdl(base, off + 24),
+			xrdp_m3_diag87_rdl(base, off + 28));
+	}
+	iounmap(base);
+}
+
+static void xrdp_m3_diag87_qm_dqm(void)
+{
+	static const u16 qs[] = { 256, 257, 258, 267, 268 };
+	void __iomem *qm, *dqm;
+	unsigned int g, i;
+
+	qm = ioremap(XRD_DIAG87_QM_PHYS, XRD_DIAG87_QM_BYTES);
+	if (!qm) {
+		pr_err("xrdp_m3: diag87 qm ioremap %#lx failed\n",
+		       (unsigned long)XRD_DIAG87_QM_PHYS);
+	} else {
+		for (g = 0; g <= 8; g++) {
+			unsigned int o = 0x300 + g * 16;
+
+			pr_info("xrdp_m3: diag87 qm grp%u raw@%03x rnr=%08x qcfg=%08x pdfifo=%08x upd=%08x\n",
+				g, o, xrdp_m3_diag87_rdl(qm, o),
+				xrdp_m3_diag87_rdl(qm, o + 4),
+				xrdp_m3_diag87_rdl(qm, o + 8),
+				xrdp_m3_diag87_rdl(qm, o + 12));
+		}
+		{
+			qm_rnr_group_cfg gc;
+			int rc;
+
+			memset(&gc, 0, sizeof(gc));
+			rc = ag_drv_qm_rnr_group_cfg_get(8, &gc);
+			pr_info("xrdp_m3: diag87 qm grp8 ag rc=%d start=%u end=%u pd_base=%#x pd_sz=%u(%u ent) upd_base=%#x upd_sz=%u(%u ent) bb=%u task=%u en=%u\n",
+				rc, gc.start_queue, gc.end_queue, gc.pd_fifo_base,
+				gc.pd_fifo_size, 2U << (gc.pd_fifo_size & 0x1f),
+				gc.upd_fifo_base, gc.upd_fifo_size,
+				8U << (gc.upd_fifo_size & 0x1f), gc.rnr_bb_id,
+				gc.rnr_task, (unsigned)gc.rnr_enable);
+		}
+		for (i = 0; i < ARRAY_SIZE(qs); i++) {
+			u16 q = qs[i];
+			u32 tv0 = 0, tv1 = 0, dv0 = 0, dv1 = 0, dr0 = 0, dr1 = 0;
+			u32 wi = q / 32, bit = q & 31;
+			u32 f, ne_raw, pr_raw, ctx_raw;
+			bdmf_boolean ne = 0, pr = 0, full = 0;
+			qm_q_context qcfg;
+			int r1, r2, r3, r4, r5, r6, r7, r8, r9, rcfg;
+
+			r1 = ag_drv_qm_total_valid_cnt_get(q * 2, &tv0);
+			r2 = ag_drv_qm_total_valid_cnt_get(q * 2 + 1, &tv1);
+			r3 = ag_drv_qm_dqm_valid_cnt_get(q * 2, &dv0);
+			r4 = ag_drv_qm_dqm_valid_cnt_get(q * 2 + 1, &dv1);
+			r5 = ag_drv_qm_drop_counter_get(q * 2, &dr0);
+			r6 = ag_drv_qm_drop_counter_get(q * 2 + 1, &dr1);
+			r7 = ag_drv_qm_is_queue_not_empty_get(q, &ne);
+			r8 = ag_drv_qm_is_queue_pop_ready_get(q, &pr);
+			r9 = ag_drv_qm_is_queue_full_get(q, &full);
+			f = xrdp_m3_diag87_rdl(qm, 0x40 + wi * 4);
+			ne_raw = xrdp_m3_diag87_rdl(qm, 0x70 + wi * 4);
+			pr_raw = xrdp_m3_diag87_rdl(qm, 0xa0 + wi * 4);
+			ctx_raw = xrdp_m3_diag87_rdl(qm, 0x800 + q * 4);
+			memset(&qcfg, 0, sizeof(qcfg));
+			rcfg = drv_qm_queue_get_config((rdp_qm_queue_idx_t)q, &qcfg);
+			pr_info("xrdp_m3: diag87 qm q%u total_valid pkt/byte=%u/%u dqm_valid=%u/%u drop=%u/%u ne=%u pr=%u full=%u raw f@%03x=%08x(%u) ne@%03x=%08x(%u) pr@%03x=%08x(%u) rc=%d/%d/%d/%d/%d/%d/%d/%d/%d\n",
+				q, tv0, tv1, dv0, dv1, dr0, dr1,
+				(unsigned)ne, (unsigned)pr, (unsigned)full,
+				0x40 + wi * 4, f, (f >> bit) & 1,
+				0x70 + wi * 4, ne_raw, (ne_raw >> bit) & 1,
+				0xa0 + wi * 4, pr_raw, (pr_raw >> bit) & 1,
+				r1, r2, r3, r4, r5, r6, r7, r8, r9);
+			pr_info("xrdp_m3: diag87 qm q%u ctx raw@%03x=%08x cfg rc=%d wred=%u copy_ddr=%u ddr_copy_dis=%u agg_dis=%u fpm_ug=%u excl=%u res=%u\n",
+				q, 0x800 + q * 4, ctx_raw, rcfg,
+				(unsigned)qcfg.wred_profile,
+				(unsigned)qcfg.copy_to_ddr,
+				(unsigned)qcfg.ddr_copy_disable,
+				(unsigned)qcfg.aggregation_disable,
+				(unsigned)qcfg.fpm_ug,
+				(unsigned)qcfg.exclusive_priority,
+				(unsigned)qcfg.res_profile);
+		}
+		iounmap(qm);
+	}
+
+	dqm = ioremap(XRD_DIAG87_DQM_PHYS, XRD_DIAG87_DQM_BYTES);
+	if (!dqm) {
+		pr_err("xrdp_m3: diag87 dqm ioremap %#lx failed\n",
+		       (unsigned long)XRD_DIAG87_DQM_PHYS);
+		return;
+	}
+	{
+		u32 fpm = 0, buf_base = 0, tokens = 0, pushed = 0, popped = 0;
+		u8 buf_size = 0;
+		int r1, r2, r3, r4, r5, r6;
+
+		r1 = ag_drv_dqm_fpm_addr_get(&fpm);
+		r2 = ag_drv_dqm_buf_size_get(&buf_size);
+		r3 = ag_drv_dqm_buf_base_get(&buf_base);
+		r4 = ag_drv_dqm_tokens_used_get(&tokens);
+		r5 = ag_drv_dqm_num_pushed_get(&pushed);
+		r6 = ag_drv_dqm_num_popped_get(&popped);
+		pr_info("xrdp_m3: diag87 dqm global raw irq_sts@0x50=%08x irq_msk@0x54=%08x tokens@0x64=%08x pushed@0x68=%08x popped@0x6c=%08x status@0x800=%08x diag_sel@0x70=%08x | ag rc=%d/%d/%d/%d/%d/%d fpm=%#x buf_size=%u buf_base=%#x tokens=%u pushed=%u popped=%u queued=%u\n",
+			xrdp_m3_diag87_rdl(dqm, XRD_DIAG87_DQM_GLOBAL + 0x4),
+			xrdp_m3_diag87_rdl(dqm, XRD_DIAG87_DQM_GLOBAL + 0x8),
+			xrdp_m3_diag87_rdl(dqm, XRD_DIAG87_DQM_GLOBAL + 0x18),
+			xrdp_m3_diag87_rdl(dqm, XRD_DIAG87_DQM_GLOBAL + 0x1c),
+			xrdp_m3_diag87_rdl(dqm, XRD_DIAG87_DQM_GLOBAL + 0x20),
+			xrdp_m3_diag87_rdl(dqm, XRD_DIAG87_DQM_GLOBAL + 0x7b4),
+			xrdp_m3_diag87_rdl(dqm, XRD_DIAG87_DQM_GLOBAL + 0x24),
+			r1, r2, r3, r4, r5, r6, fpm, (unsigned)buf_size,
+			buf_base, tokens, pushed, popped, pushed - popped);
+	}
+	{
+		u32 max_entries = 0, head = 0, tail = 0;
+		u32 pushtok = 0, pushtokn = 0, poptok = 0, poptokn = 0;
+		u16 q_size = 0, q_start = 0;
+		bdmf_boolean dis_offload = 0, enable = 0;
+		u8 tkn_size = 0;
+		int r1, r2, r3, r4, r5, r6, r7, r8, r9;
+
+		r1 = ag_drv_dqm_dqmol_size_get(268, &max_entries, &dis_offload, &tkn_size);
+		r2 = ag_drv_dqm_dqmol_cfga_get(268, &q_size, &q_start);
+		r3 = ag_drv_dqm_dqmol_cfgb_get(268, &enable);
+		r4 = ag_drv_dqm_head_ptr_get(268, &head);
+		r5 = ag_drv_dqm_tail_ptr_get(268, &tail);
+		r6 = ag_drv_dqm_dqmol_pushtoken_get(268, &pushtok);
+		r7 = ag_drv_dqm_dqmol_pushtokennext_get(268, &pushtokn);
+		r8 = ag_drv_dqm_dqmol_poptoken_get(268, &poptok);
+		r9 = ag_drv_dqm_dqmol_poptokennext_get(268, &poptokn);
+		pr_info("xrdp_m3: diag87 dqm q268 ag size rc=%d max_entries=%u dis_offload=%u tkn_size=%u cfga rc=%d q_size=%u q_start=%#x cfgb rc=%d enable=%u head rc=%d %#x tail rc=%d %#x pushtok rc=%d %#x pushtoknext rc=%d %#x poptok rc=%d %#x poptoknext rc=%d %#x\n",
+			r1, max_entries, (unsigned)dis_offload, (unsigned)tkn_size,
+			r2, (unsigned)q_size, (unsigned)q_start,
+			r3, (unsigned)enable, r4, head, r5, tail,
+			r6, pushtok, r7, pushtokn, r8, poptok, r9, poptokn);
+	}
+	pr_info("xrdp_m3: diag87 dqm q268 raw autogen@0x4180 size=%08x cfga=%08x cfgb=%08x | legacy@0x4300 size=%08x cfga=%08x cfgb=%08x\n",
+		xrdp_m3_diag87_rdl(dqm, 0x4180), xrdp_m3_diag87_rdl(dqm, 0x4184),
+		xrdp_m3_diag87_rdl(dqm, 0x4188), xrdp_m3_diag87_rdl(dqm, 0x4300),
+		xrdp_m3_diag87_rdl(dqm, 0x4304), xrdp_m3_diag87_rdl(dqm, 0x4308));
+	pr_info("xrdp_m3: diag87 dqm q256 raw autogen@0x4000 size=%08x cfga=%08x cfgb=%08x | q267 autogen@0x4160 size=%08x cfga=%08x cfgb=%08x | q267 legacy@0x42c0 size=%08x cfga=%08x cfgb=%08x\n",
+		xrdp_m3_diag87_rdl(dqm, 0x4000), xrdp_m3_diag87_rdl(dqm, 0x4004),
+		xrdp_m3_diag87_rdl(dqm, 0x4008), xrdp_m3_diag87_rdl(dqm, 0x4160),
+		xrdp_m3_diag87_rdl(dqm, 0x4164), xrdp_m3_diag87_rdl(dqm, 0x4168),
+		xrdp_m3_diag87_rdl(dqm, 0x42c0), xrdp_m3_diag87_rdl(dqm, 0x42c4),
+		xrdp_m3_diag87_rdl(dqm, 0x42c8));
+	iounmap(dqm);
+}
+
+static void xrdp_m3_diag87(void)
+{
+	pr_info("xrdp_m3: diag87 start (read-only; RNR core1 ctx/image_1/QM+DQM)\n");
+	xrdp_m3_diag87_ctx();
+	xrdp_m3_diag87_mem();
+	xrdp_m3_diag87_qm_dqm();
+	pr_info("xrdp_m3: diag87 done\n");
+}
+
+static void xrdp_m3_diag_all(const char *tag)
+{
+	pr_info("xrdp-m3: ===== READ-ONLY DIAG start (%s) mtu_size=%d link_cfg=%d =====\n",
+		tag, mtu_size, link_cfg);
+	if (!ctx.remapped) {
+		pr_warn("xrdp-m3: DIAG XRDP RU blocks not remapped; skipping XLIF/BBH_RX/table/RNR/ring/dispatcher reads\n");
+	} else {
+		xrdp_m3_diag_xlif_rx();
+		xrdp_m3_diag_bbh_rx();
+		xrdp_m3_diag_tables();
+		xrdp_m3_diag_rnr();
+		xrdp_m3_diag_cpu_rings();
+		xrdp_m3_diag_rec_rings();
+		xrdp_m3_diag_feed_ring();
+		xrdp_m3_diag_rnr_core1_mem();
+		xrdp_m3_diag_dispatcher();
+		xrdp_m3_diag_cpu_tables();
+		if (diag87)
+			xrdp_m3_diag87();
+	}
+	xrdp_m3_diag_sa_flush();
+	xrdp_m3_diag_xlmac();
+	xrdp_m3_diag_lport_stats();
+	pr_info("xrdp-m3: ===== READ-ONLY DIAG done (%s) =====\n", tag);
+}
+
+
+/*
+ * task-30: RNR core1 profiling trace helpers (stage4, rnr_trace_ms > 0).
+ * baseline() only reads counters/registers; run() programs the RNR core1
+ * tracer, waits, stops it, and dumps the 128-entry trace buffer.
+ */
+static void xrdp_m3_rnr_trace_baseline(const char *tag)
+{
+	u32 d_r = 0, d_w = 0, f_r = 0, f_w = 0;
+	u32 tv0 = 0, tv1 = 0, dv0 = 0, dv1 = 0, dr0 = 0, dr1 = 0;
+	bdmf_boolean ne = 0, pr = 0;
+	u32 tokens = 0, pushed = 0, popped = 0, head = 0, tail = 0;
+	u16 credit = 0, trgt = 0;
+	u8 bb = 0;
+	bdmf_boolean dest = 0;
+	unsigned long va;
+	u8 __iomem *p;
+	unsigned int i;
+	int r1, r2, r3, r4, r5, r6, r7, r8;
+
+	if (!ctx.remapped) {
+		pr_warn("xrdp_m3: rnrtrace baseline[%s] skipped: not remapped\n", tag);
+		return;
+	}
+	r1 = rdd_cpu_get_read_idx(M3_DATA_RING, CPU_IF_RDD_DATA, &d_r);
+	r2 = rdd_cpu_get_write_idx(M3_DATA_RING, CPU_IF_RDD_DATA, &d_w);
+	r3 = rdd_cpu_get_read_idx(M3_FEED_RING, CPU_IF_RDD_FEED, &f_r);
+	r4 = rdd_cpu_get_write_idx(M3_FEED_RING, CPU_IF_RDD_FEED, &f_w);
+	pr_info("xrdp_m3: rnrtrace baseline[%s] ring0 r/w=%u/%u rc=%d/%d feed16 r/w=%u/%u rc=%d/%d feed_entries=%u feed_base=%#llx feed_rw=%#llx irq=%d irq_ok=%d irq_cnt=%d rx_pkts=%d rx_err=%d\n",
+		tag, d_r, d_w, r1, r2, f_r, f_w, r3, r4,
+		g_feed_entries, (unsigned long long)g_feed_base,
+		(unsigned long long)g_feed_rw, m3_irq, m3_irq_ok,
+		atomic_read(&m3_irq_count), atomic_read(&m3_rx_packets),
+		atomic_read(&m3_rx_errors));
+
+	r1 = ag_drv_qm_total_valid_cnt_get(268 * 2, &tv0);
+	r2 = ag_drv_qm_total_valid_cnt_get(268 * 2 + 1, &tv1);
+	r3 = ag_drv_qm_dqm_valid_cnt_get(268 * 2, &dv0);
+	r4 = ag_drv_qm_dqm_valid_cnt_get(268 * 2 + 1, &dv1);
+	r5 = ag_drv_qm_drop_counter_get(268 * 2, &dr0);
+	r6 = ag_drv_qm_drop_counter_get(268 * 2 + 1, &dr1);
+	r7 = ag_drv_qm_is_queue_not_empty_get(268, &ne);
+	r8 = ag_drv_qm_is_queue_pop_ready_get(268, &pr);
+	pr_info("xrdp_m3: rnrtrace baseline[%s] q268 total=%u/%u dqm_valid=%u/%u drop=%u/%u ne=%u pr=%u rc=%d/%d/%d/%d/%d/%d/%d/%d\n",
+		tag, tv0, tv1, dv0, dv1, dr0, dr1, (unsigned)ne,
+		(unsigned)pr, r1, r2, r3, r4, r5, r6, r7, r8);
+
+	r1 = ag_drv_dqm_tokens_used_get(&tokens);
+	r2 = ag_drv_dqm_num_pushed_get(&pushed);
+	r3 = ag_drv_dqm_num_popped_get(&popped);
+	r4 = ag_drv_dqm_head_ptr_get(268, &head);
+	r5 = ag_drv_dqm_tail_ptr_get(268, &tail);
+	pr_info("xrdp_m3: rnrtrace baseline[%s] dqm tokens=%u pushed=%u popped=%u queued=%u q268_head=%#x q268_tail=%#x rc=%d/%d/%d/%d/%d\n",
+		tag, tokens, pushed, popped, pushed - popped, head, tail,
+		r1, r2, r3, r4, r5);
+
+	r1 = ag_drv_dsptchr_credit_cnt_get(28, &credit);
+	r2 = ag_drv_dsptchr_queue_mapping_q_dest_get(28, &dest);
+	r3 = ag_drv_dsptchr_queue_mapping_crdt_cfg_get(28, &bb, &trgt);
+	pr_info("xrdp_m3: rnrtrace baseline[%s] viq28 dest=%u bb=%u trgt=%#x credit=%u rc=%d/%d/%d\n",
+		tag, (unsigned)dest, bb, trgt, credit, r1, r2, r3);
+
+	if (!RNR_MEM_BLOCK.addr || RNR_MEM_BLOCK.addr_count < 2) {
+		pr_warn("xrdp_m3: rnrtrace baseline[%s] copy_pd skipped: RNR_MEM_BLOCK unmapped (n=%u)\n",
+			tag, RNR_MEM_BLOCK.addr_count);
+		return;
+	}
+	va = RNR_MEM_BLOCK.addr[1];
+	if (va < ctx.xrdp_virt) {
+		pr_warn("xrdp_m3: rnrtrace baseline[%s] copy_pd skipped: core1=%#lx not remapped\n",
+			tag, va);
+		return;
+	}
+	p = (u8 __iomem *)va;
+	for (i = 0; i < 4; i++) {
+		unsigned int off = 0x1480 + i * 16;
+		u32 w0 = readl(p + off);
+		u32 w1 = readl(p + off + 4);
+		u32 w2 = readl(p + off + 8);
+		u32 w3 = readl(p + off + 12);
+		unsigned int nonempty = (w0 | w1 | w2 | w3) != 0;
+
+		pr_info("xrdp_m3: rnrtrace baseline[%s] copy_pd[%u] @%03x raw=%08x %08x %08x %08x nonempty=%u valid31=%u valid7=%u\n",
+			tag, i, off, w0, w1, w2, w3, nonempty,
+			(w0 >> 31) & 1, (w0 >> 7) & 1);
+	}
+}
+
+static void xrdp_m3_rnr_trace_dump(void)
+{
+	RDD_RUNNER_PROFILING_TRACE_BUFFER_DTS *tb;
+	unsigned int i, printed = 0;
+	bool all_ff = true;
+
+	if (!rdp_runner_core_addr[1]) {
+		pr_warn("xrdp_m3: rnrtrace dump skipped: rdp_runner_core_addr[1] uninitialized\n");
+		return;
+	}
+	tb = RDD_RUNNER_PROFILING_TRACE_BUFFER_PTR(1);
+	if (!tb) {
+		pr_warn("xrdp_m3: rnrtrace dump skipped: trace buffer pointer is NULL\n");
+		return;
+	}
+	pr_info("xrdp_m3: rnrtrace buffer core=1 va=%#lx off=%#x entries=%u\n",
+		(unsigned long)tb,
+		RDD_RUNNER_PROFILING_TRACE_BUFFER_ADDRESS_ARR[1],
+		RDD_RUNNER_PROFILING_TRACE_BUFFER_SIZE);
+	for (i = 0; i < RDD_RUNNER_PROFILING_TRACE_BUFFER_SIZE; i++) {
+		RDD_TRACE_EVENT_DTS ev;
+		u32 raw, info = 0, task = 0;
+		u16 ts = 0, pc = 0, acc = 0;
+		u8 eid = 0;
+
+		raw = readl((void __iomem *)((u8 *)tb +
+					    i * sizeof(RDD_TRACE_EVENT_DTS)));
+		if (raw == 0xffffffffU) {
+			pr_info("xrdp_m3: rnrtrace TRACE#%u w=ffffffff stop (0xFF fill/end)\n",
+				i);
+			break;
+		}
+		if (raw == 0) {
+			/* Empty/reset slot: skip, keep scanning for non-zero events. */
+			continue;
+		}
+		memcpy(&ev, &raw, sizeof(ev));
+		RDD_TRACE_EVENT_TRACE_EVENT_INFO_READ(info, &ev);
+		RDD_TRACE_EVENT_TIMESTAMP_READ(ts, &ev);
+		RDD_TRACE_EVENT_EVENT_ID_READ(eid, &ev);
+		RDD_TRACE_EVENT_INCOMING_TASK_NUM_READ(task, &ev);
+		RDD_TRACE_EVENT_TASK_PC_READ(pc, &ev);
+		RDD_TRACE_EVENT_ACC_TYPE_READ(acc, &ev);
+		if (info == 0x3ffffU && ts == 0xfffU) {
+			pr_info("xrdp_m3: rnrtrace TRACE#%u w=%08x info=%#x ts=%u stop (sentinel)\n",
+				i, raw, info, ts);
+			break;
+		}
+		all_ff = false;
+		printed++;
+		if (task == 0xfU)
+			pr_info("xrdp_m3: rnrtrace TRACE#%u w=%08x ts=%u ev=%u task=%u(INVALID) pc=%#x acc=%#x\n",
+				i, raw, ts, eid, task,
+				(unsigned int)pc << 2, (unsigned int)acc);
+		else
+			pr_info("xrdp_m3: rnrtrace TRACE#%u w=%08x ts=%u ev=%u task=%u pc=%#x acc=%#x\n",
+				i, raw, ts, eid, task,
+				(unsigned int)pc << 2, (unsigned int)acc);
+	}
+	if (all_ff && !printed)
+		pr_info("xrdp_m3: rnrtrace dump: no valid entries (buffer all 0xFF)\n");
+	pr_info("xrdp_m3: rnrtrace dump done printed=%u all_ff=%u\n",
+		printed, all_ff ? 1U : 0U);
+}
+
+static int xrdp_m3_rnr_trace_run(void)
+{
+	rnr_regs_trace_config tc, rb;
+	rnr_quad_general_config_profiling_config qcfg;
+	struct xrdp_rnr_profiling_cfg cfg;
+	struct xrdp_rnr_profiling_res res;
+	bdmf_boolean profiling_on = 0;
+	uint32_t num_cycles = 0;
+	int rc, r, r2, r3;
+
+	if (!rnr_trace_ms)
+		return 0;
+	pr_info("xrdp_m3: rnrtrace start ms=%u mode=%u task=%u wakeup_log=%u (stage4; RNR core1 profiling trace)\n",
+		rnr_trace_ms, rnr_trace_mode, rnr_trace_task,
+		rnr_trace_wakeup_log);
+	xrdp_m3_rnr_trace_baseline("pre");
+
+	drv_rnr_profiling_core_init(1);
+
+	r = ag_drv_rnr_regs_reset_trace_fifo_set(1, 1);
+	r2 = ag_drv_rnr_regs_clear_trace_fifo_overrun_set(1, 1);
+	pr_info("xrdp_m3: rnrtrace reset_trace_fifo_set rc=%d clear_trace_fifo_overrun_set rc=%d\n",
+		r, r2);
+
+	memset(&tc, 0, sizeof(tc));
+	memset(&rb, 0, sizeof(rb));
+	r = ag_drv_rnr_regs_trace_config_get(1, &tc);
+	pr_info("xrdp_m3: rnrtrace trace_cfg get rc=%d wrap=%u mode=%u dis_wakeup_log=%u dis_idle_in=%u task=%u idle_src=%u reset_fifo=%u clr_overrun=%u\n",
+		r, (unsigned)tc.trace_wraparound, (unsigned)tc.trace_mode,
+		(unsigned)tc.trace_disable_wakeup_log,
+		(unsigned)tc.trace_disable_idle_in, (unsigned)tc.trace_task,
+		(unsigned)tc.idle_counter_source_sel,
+		(unsigned)tc.trace_reset_event_fifo,
+		(unsigned)tc.trace_clear_fifo_overrun);
+	tc.trace_wraparound = 0;
+	tc.trace_mode = rnr_trace_mode ? 1 : 0;
+	tc.trace_disable_wakeup_log = rnr_trace_wakeup_log ? 0 : 1;
+	tc.trace_disable_idle_in = 0;
+	tc.trace_task = (uint8_t)(rnr_trace_task > 15 ? 15 : rnr_trace_task);
+	tc.trace_reset_event_fifo = 1;
+	tc.trace_clear_fifo_overrun = 1;
+	r2 = ag_drv_rnr_regs_trace_config_set(1, &tc);
+	r3 = ag_drv_rnr_regs_trace_config_get(1, &rb);
+	pr_info("xrdp_m3: rnrtrace trace_cfg set rc=%d get rc=%d wrap=%u mode=%u dis_wakeup_log=%u dis_idle_in=%u task=%u idle_src=%u reset_fifo=%u clr_overrun=%u\n",
+		r2, r3, (unsigned)rb.trace_wraparound, (unsigned)rb.trace_mode,
+		(unsigned)rb.trace_disable_wakeup_log,
+		(unsigned)rb.trace_disable_idle_in, (unsigned)rb.trace_task,
+		(unsigned)rb.idle_counter_source_sel,
+		(unsigned)rb.trace_reset_event_fifo,
+		(unsigned)rb.trace_clear_fifo_overrun);
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.enable_quads[0] = 1;
+	cfg.num_cycles = rnr_trace_ms * 1000000U;
+	rc = xrdp_rnr_profiling_set_config(&cfg);
+	pr_info("xrdp_m3: rnrtrace profiling_set_config rc=%d enable_quads={%u,%u,%u,%u} num_cycles=%u ms=%u\n",
+		rc, (unsigned)cfg.enable_quads[0],
+		(unsigned)cfg.enable_quads[1],
+		(unsigned)cfg.enable_quads[2],
+		(unsigned)cfg.enable_quads[3],
+		cfg.num_cycles, rnr_trace_ms);
+	if (!rc) {
+		msleep(rnr_trace_ms);
+	} else {
+		pr_err("xrdp_m3: rnrtrace profiling_set_config failed rc=%d; skipping wait\n",
+			rc);
+	}
+
+	/* Stop profiling, disable all quad0 trace cores, and let the FIFO settle. */
+	r = ag_drv_ubus_slv_profiling_cfg_set(0, 0, 0, 0);
+	memset(&qcfg, 0, sizeof(qcfg));
+	r2 = ag_drv_rnr_quad_general_config_profiling_config_get(0, &qcfg);
+	pr_info("xrdp_m3: rnrtrace stop profiling_cfg_set rc=%d quad0 get rc=%d counter_lsb=%u en=%u/%u/%u/%u\n",
+		r, r2, (unsigned)qcfg.counter_lsb_sel,
+		(unsigned)qcfg.enable_trace_core_0,
+		(unsigned)qcfg.enable_trace_core_1,
+		(unsigned)qcfg.enable_trace_core_2,
+		(unsigned)qcfg.enable_trace_core_3);
+	qcfg.enable_trace_core_0 = 0;
+	qcfg.enable_trace_core_1 = 0;
+	qcfg.enable_trace_core_2 = 0;
+	qcfg.enable_trace_core_3 = 0;
+	r3 = ag_drv_rnr_quad_general_config_profiling_config_set(0, &qcfg);
+	mdelay(2);
+	pr_info("xrdp_m3: rnrtrace quad0 trace disable set rc=%d\n", r3);
+
+	memset(&res, 0, sizeof(res));
+	r = xrdp_rnr_profiling_get_result(&res);
+	r2 = ag_drv_ubus_slv_profiling_status_get(&profiling_on, &num_cycles);
+	pr_info("xrdp_m3: rnrtrace result rc=%d profiling_on=%u total_cnt=%u idle0..3=%u/%u/%u/%u | status rc=%d on=%u cycles=%u\n",
+		r, (unsigned)res.profiling_on, res.total_cnt,
+		res.idle_cnts[0], res.idle_cnts[1], res.idle_cnts[2],
+		res.idle_cnts[3], r2, (unsigned)profiling_on,
+		num_cycles);
+
+	xrdp_m3_rnr_trace_dump();
+	xrdp_m3_rnr_trace_baseline("post");
+	return rc;
+}
+
+static const char *xrdp_m3_various_name(uint32_t id)
+{
+	switch (id) {
+	case 0: return "TM_PD_NOT_VALID_ID";
+	case 1: return "TM_ACTION_NOT_VALID_ID";
+	case 2: return "EPON_TM_PD_NOT_VALID_ID";
+	case 3: return "G9991_TM_PD_NOT_VALID_ID";
+	case 4: return "PROCESSING_ACTION_NOT_VALID_ID";
+	case 5: return "CPU_RECYCLE_RING_CONGESTION";
+	case 6: return "CPU_RX_FEED_RING_CONGESTION";
+	case 7: return "CPU_RX_PSRAM_DROP";
+	case 8: return "IPTV_HASH_LKP_MISS_DROP";
+	case 9: return "IPTV_SIP_VID_LKP_MISS_DROP";
+	case 10: return "IPTV_INVALID_CTX_ENTRY_DROP";
+	case 11: return "IPTV_FPM_ALLOC_NACK_DROP";
+	case 12: return "IPTV_FIRST_REPL_DISP_ALLOC_NACK_DROP";
+	case 13: return "IPTV_EXCEPTION_DROP";
+	case 14: return "IPTV_OTHER_REPL_DISP_ALLOC_NACK_DROP";
+	case 15: return "CPU_TX_COPY_NO_FPM";
+	case 16: return "CPU_TX_COPY_NO_SBPM";
+	case 17: return "CPU_RX_TC_TO_RXQ_MAP_DROP";
+	case 18: return "CPU_RX_VPORT_TO_CPU_OBJ_MAP_DROP";
+	case 19: return "ETHERNET_FLOW_DROP_ACTION";
+	case 20: return "SBPM_ALLOC_EXCEPTION_DROP";
+	case 21: return "DROP_CONNECTION_ACTION_DROP_ID";
+	case 22: return "DROP_RESOURCE_CONGESTION_INGRESS";
+	case 23: return "DROP_RESOURCE_CONGESTION_EGRESS";
+	case 24: return "INGRESS_FILTER_DROP_FIRST_DS";
+	case 48: return "INGRESS_FILTER_DROP_FIRST_US";
+	case 71: return "INGRESS_FILTER_DROP_LAST";
+	case 72: return "CPU_RX_METER_DROP";
+	case 73: return "INGRESS_ISOLATION_DROP";
+	case 74: return "EGRESS_ISOLATION_DROP";
+	case 75: return "DA_LKP_MISS_DROP";
+	case 76: return "SA_LKP_MISS_DROP";
+	case 77: return "BRIDGE_FW_ELIGABILITY_DROP";
+	case 78: return "DA_LKP_MATCH_DROP";
+	case 79: return "SA_LKP_MATCH_DROP";
+	case 80: return "DROP_DISABLED_QUEUE";
+	case 81: return "DROP_DISABLED_TX_FLOW";
+	case 82: return "CPU_FEED_RING_DISP_CONGESTION";
+	case 83: return "SBPM_LIB_DISP_CONG";
+	case 84: return "BRIDGE_FLOODING";
+	case 85: return "DIS_PROTO_DS_IPV4";
+	case 86: return "DIS_PROTO_DS_IPV6";
+	case 87: return "DIS_PROTO_DS_PPPOE";
+	case 88: return "DIS_PROTO_DS_NON_IP";
+	case 89: return "DIS_PROTO_US_IPV4";
+	case 90: return "DIS_PROTO_US_IPV6";
+	case 91: return "DIS_PROTO_US_PPPOE";
+	case 92: return "DIS_PROTO_US_NON_IP";
+	case 93: return "G9991_SOF_AFTER_SOF";
+	case 94: return "G9991_MOF_EOF_WITHOUT_SOF";
+	case 95: return "G9991_REASSEMBLY_ERROR";
+	default:
+		if (id >= 24 && id <= 47)
+			return "INGRESS_FILTER_DROP_DS";
+		if (id >= 49 && id <= 70)
+			return "INGRESS_FILTER_DROP_US";
+		return "UNKNOWN";
+	}
+}
+
+/*
+ * Live stage3-period diagnostics (task-15).  Read-only; called from the
+ * delayed_work timer (diag_ms) or the writable diag_dump parameter.  All
+ * lines carry the "xrdp_m3: live[<tag>]" prefix for easy grep.  No hardware
+ * state is modified and nothing is cleared; CNPL/various counters are only
+ * meaningful in the same module load as data_path_init (stage3).
+ */
+static void xrdp_m3_live_dump(const char *tag)
+{
+	unsigned int i, core;
+	int ds_start, ds_end;
+	static const u16 qs[] = { 160, 256, 257, 258, 267, 268 };
+	static const u8 rnr_groups[] = { 0, 3, 4, 5 };
+
+	mutex_lock(&xrdp_m3_live_lock);
+	pr_info("xrdp_m3: live[%s] stage=%d remapped=%d irqs=%d rx_pkts=%d rx_err=%d printed=%u\n",
+		tag, stage, ctx.remapped, atomic_read(&m3_irq_count),
+		atomic_read(&m3_rx_packets), atomic_read(&m3_rx_errors),
+		m3_printed);
+	if (!ctx.remapped) {
+		pr_warn("xrdp_m3: live[%s] skipped hardware reads: RU blocks not remapped (stage=%d)\n",
+			tag, stage);
+		mutex_unlock(&xrdp_m3_live_lock);
+		return;
+	}
+
+	/* a) CPU ring host read/write indices (data ring0 and feed ring16). */
+	core = get_runner_idx(cpu_rx_runner_image);
+	if (core < GROUPED_EN_SEGMENTS_NUM && rdp_runner_core_addr[core]) {
+		uint32_t dr = 0, dw = 0, fr = 0, fw = 0;
+		int r1, r2, r3, r4;
+
+		r1 = rdd_cpu_get_read_idx(M3_DATA_RING, CPU_IF_RDD_DATA, &dr);
+		r2 = rdd_cpu_get_write_idx(M3_DATA_RING, CPU_IF_RDD_DATA, &dw);
+		r3 = rdd_cpu_get_read_idx(M3_FEED_RING, CPU_IF_RDD_FEED, &fr);
+		r4 = rdd_cpu_get_write_idx(M3_FEED_RING, CPU_IF_RDD_FEED, &fw);
+		pr_info("xrdp_m3: live[%s] ring cpu_rx_core=%u data%u ridx=%u widx=%u feed%u ridx=%u widx=%u feed_entries=%u feed_base=%#llx feed_rw=%#llx rc=%d/%d/%d/%d\n",
+			tag, core, (unsigned)M3_DATA_RING, dr, dw,
+			(unsigned)M3_FEED_RING, fr, fw, g_feed_entries,
+			(unsigned long long)g_feed_base,
+			(unsigned long long)g_feed_rw, r1, r2, r3, r4);
+	} else {
+		pr_warn("xrdp_m3: live[%s] ring skipped: cpu_rx core=%u core_va=%#lx\n",
+			tag, core,
+			core < GROUPED_EN_SEGMENTS_NUM ?
+				(unsigned long)rdp_runner_core_addr[core] : 0UL);
+	}
+	pr_info("xrdp_m3: live[%s] feed chosen_entries=%u base=%#llx rw=%#llx\n",
+		tag, g_feed_entries, (unsigned long long)g_feed_base,
+		(unsigned long long)g_feed_rw);
+	xrdp_m3_diag_feed_ring();
+	xrdp_m3_diag_rnr_core1_mem();
+	if (g_rec17_created || g_rec18_created || recycle_rings)
+		xrdp_m3_diag_rec_rings();
+	else
+		pr_info("xrdp_m3: live[%s] recycle rings not created (recycle_rings=%d freed17=%d freed18=%d)\n",
+			tag, recycle_rings, atomic_read(&g_rec17_freed),
+			atomic_read(&g_rec18_freed));
+
+	/* b) QM TOTAL_VALID_COUNTER: queue*2 = packets, queue*2+1 = bytes. */
+	ds_start = drv_qm_get_ds_start();
+	ds_end = drv_qm_get_ds_end();
+	pr_info("xrdp_m3: live[%s] qm ds_start=%d ds_end=%d\n",
+		tag, ds_start, ds_end);
+	for (i = 0; i < ARRAY_SIZE(qs); i++) {
+		uint32_t pkts = 0, bytes = 0;
+		bdmf_boolean ne = 0;
+		int rc1, rc2, rc3;
+
+		rc1 = ag_drv_qm_total_valid_cnt_get(qs[i] * 2, &pkts);
+		rc2 = ag_drv_qm_total_valid_cnt_get(qs[i] * 2 + 1, &bytes);
+		rc3 = ag_drv_qm_is_queue_not_empty_get(qs[i], &ne);
+		pr_info("xrdp_m3: live[%s] qm q=%u tot_pkts=%u tot_bytes=%u not_empty=%u rc=%d/%d/%d\n",
+			tag, qs[i], pkts, bytes, (unsigned)ne, rc1, rc2, rc3);
+	}
+	{
+		qm_q_context qcfg;
+		int rc;
+
+		memset(&qcfg, 0, sizeof(qcfg));
+		rc = drv_qm_queue_get_config(QM_QUEUE_CPU_RX, &qcfg);
+		pr_info("xrdp_m3: live[%s] qm cfg256 rc=%d wred=%u copy_ddr=%u ddr_copy_dis=%u agg_dis=%u fpm_ug=%u excl=%u res=%u\n",
+			tag, rc, (unsigned)qcfg.wred_profile,
+			(unsigned)qcfg.copy_to_ddr,
+			(unsigned)qcfg.ddr_copy_disable,
+			(unsigned)qcfg.aggregation_disable,
+			(unsigned)qcfg.fpm_ug,
+			(unsigned)qcfg.exclusive_priority,
+			(unsigned)qcfg.res_profile);
+	}
+	{
+		u32 pushed = 0, popped = 0, tokens = 0, head = 0, tail = 0;
+		bdmf_error_t rp, rq, rt, rh, rtl;
+
+		rp = ag_drv_dqm_num_pushed_get(&pushed);
+		rq = ag_drv_dqm_num_popped_get(&popped);
+		rt = ag_drv_dqm_tokens_used_get(&tokens);
+		rh = ag_drv_dqm_head_ptr_get(268, &head);
+		rtl = ag_drv_dqm_tail_ptr_get(268, &tail);
+		pr_info("xrdp_m3: live[%s] dqm pushed=%u popped=%u queued=%u tokens=%u rc=%d/%d/%d q268 head=%#x tail=%#x rc=%d/%d\n",
+			tag, pushed, popped, pushed - popped, tokens,
+			(int)rp, (int)rq, (int)rt, head, tail, (int)rh, (int)rtl);
+	}
+
+	/* c) QM RNR group cfg 0/3/4/5. */
+	for (i = 0; i < ARRAY_SIZE(rnr_groups); i++) {
+		qm_rnr_group_cfg g;
+		int rc;
+
+		memset(&g, 0, sizeof(g));
+		rc = ag_drv_qm_rnr_group_cfg_get(rnr_groups[i], &g);
+		pr_info("xrdp_m3: live[%s] rnr_grp[%u] rc=%d start=%u end=%u pd_base=%#x pd_sz=%u(%u ent) upd_base=%#x upd_sz=%u(%u ent) bb=%u task=%u en=%u\n",
+			tag, rnr_groups[i], rc, g.start_queue, g.end_queue,
+			g.pd_fifo_base, g.pd_fifo_size,
+			2u << (g.pd_fifo_size & 0x3),
+			g.upd_fifo_base, g.upd_fifo_size,
+			8u << (g.upd_fifo_size & 0x7),
+			g.rnr_bb_id, g.rnr_task, (unsigned)g.rnr_enable);
+	}
+
+	/* d) dispatcher global/tsk/rg + VIQ0/VIQ4. */
+	{
+		bdmf_boolean disp_en = 0, rdy = 0, dest0 = 0, dest4 = 0;
+		uint32_t vq_en = 0;
+		uint8_t rg0 = 0, rg1 = 0, rg2 = 0, rg3 = 0;
+		uint8_t rg4 = 0, rg5 = 0, rg6 = 0, rg7 = 0;
+		uint8_t bb0 = 0, bb4 = 0;
+		uint16_t credit0 = 0, credit1 = 0, credit4 = 0, trgt0 = 0, trgt4 = 0;
+		bdmf_boolean lb_mode = 0;
+		uint8_t sp_thrshld = 0;
+		uint16_t ft[16];
+		int ft_rc[8];
+		dsptchr_load_balancing_tsk_to_rg_mapping maps[32];
+		int map_rc[32];
+		dsptchr_debug_glbl_tsk_cnt_0_7 tc07;
+		dsptchr_debug_glbl_tsk_cnt_8_15 tc815;
+		int r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, rlb;
+		int k;
+
+		memset(&tc07, 0, sizeof(tc07));
+		memset(&tc815, 0, sizeof(tc815));
+		memset(ft, 0, sizeof(ft));
+		memset(ft_rc, 0, sizeof(ft_rc));
+		memset(maps, 0, sizeof(maps));
+		memset(map_rc, 0, sizeof(map_rc));
+		r1 = ag_drv_dsptchr_reorder_cfg_dsptchr_reordr_cfg_get(&disp_en, &rdy);
+		r2 = ag_drv_dsptchr_reorder_cfg_vq_en_get(&vq_en);
+		r3 = ag_drv_dsptchr_debug_glbl_tsk_cnt_0_7_get(&tc07);
+		r4 = ag_drv_dsptchr_debug_glbl_tsk_cnt_8_15_get(&tc815);
+		r5 = ag_drv_dsptchr_load_balancing_rg_avlabl_tsk_0_3_get(&rg0, &rg1,
+									 &rg2, &rg3);
+		r6 = ag_drv_dsptchr_load_balancing_rg_avlabl_tsk_4_7_get(&rg4, &rg5,
+									 &rg6, &rg7);
+		r7 = ag_drv_dsptchr_queue_mapping_q_dest_get(0, &dest0);
+		r8 = ag_drv_dsptchr_queue_mapping_q_dest_get(4, &dest4);
+		r9 = ag_drv_dsptchr_queue_mapping_crdt_cfg_get(0, &bb0, &trgt0);
+		r10 = ag_drv_dsptchr_queue_mapping_crdt_cfg_get(4, &bb4, &trgt4);
+		r11 = ag_drv_dsptchr_credit_cnt_get(0, &credit0);
+		r12 = ag_drv_dsptchr_credit_cnt_get(4, &credit4);
+		r13 = ag_drv_dsptchr_credit_cnt_get(1, &credit1);
+		rlb = ag_drv_dsptchr_load_balancing_lb_cfg_get(&lb_mode,
+							       &sp_thrshld);
+		ft_rc[0] = ag_drv_dsptchr_load_balancing_free_task_0_1_get(&ft[0], &ft[1]);
+		ft_rc[1] = ag_drv_dsptchr_load_balancing_free_task_2_3_get(&ft[2], &ft[3]);
+		ft_rc[2] = ag_drv_dsptchr_load_balancing_free_task_4_5_get(&ft[4], &ft[5]);
+		ft_rc[3] = ag_drv_dsptchr_load_balancing_free_task_6_7_get(&ft[6], &ft[7]);
+		ft_rc[4] = ag_drv_dsptchr_load_balancing_free_task_8_9_get(&ft[8], &ft[9]);
+		ft_rc[5] = ag_drv_dsptchr_load_balancing_free_task_10_11_get(&ft[10], &ft[11]);
+		ft_rc[6] = ag_drv_dsptchr_load_balancing_free_task_12_13_get(&ft[12], &ft[13]);
+		ft_rc[7] = ag_drv_dsptchr_load_balancing_free_task_14_15_get(&ft[14], &ft[15]);
+		for (k = 0; k < 32; k++) {
+			map_rc[k] = ag_drv_dsptchr_load_balancing_tsk_to_rg_mapping_get(
+				(uint8_t)k, &maps[k]);
+			if (map_rc[k])
+				memset(&maps[k], 0, sizeof(maps[k]));
+		}
+		pr_info("xrdp_m3: live[%s] dis gbl rc=%d/%d disp_en=%u rdy=%u vq_en=%#010x\n",
+			tag, r1, r2, (unsigned)disp_en, (unsigned)rdy, vq_en);
+		pr_info("xrdp_m3: live[%s] dis tsk rc=%d/%d rnr0..7=%u %u %u %u %u %u %u %u rnr8..15=%u %u %u %u %u %u %u %u\n",
+			tag, r3, r4, tc07.tsk_cnt_rnr_0, tc07.tsk_cnt_rnr_1,
+			tc07.tsk_cnt_rnr_2, tc07.tsk_cnt_rnr_3,
+			tc07.tsk_cnt_rnr_4, tc07.tsk_cnt_rnr_5,
+			tc07.tsk_cnt_rnr_6, tc07.tsk_cnt_rnr_7,
+			tc815.tsk_cnt_rnr_8, tc815.tsk_cnt_rnr_9,
+			tc815.tsk_cnt_rnr_10, tc815.tsk_cnt_rnr_11,
+			tc815.tsk_cnt_rnr_12, tc815.tsk_cnt_rnr_13,
+			tc815.tsk_cnt_rnr_14, tc815.tsk_cnt_rnr_15);
+		pr_info("xrdp_m3: live[%s] dis rg rc=%d/%d rg0..7=%u %u %u %u %u %u %u %u\n",
+			tag, r5, r6, rg0, rg1, rg2, rg3, rg4, rg5, rg6, rg7);
+		pr_info("xrdp_m3: live[%s] dis lb_cfg rc=%d lb_mode=%u sp_thrshld=%u\n",
+			tag, rlb, (unsigned)lb_mode, sp_thrshld);
+		pr_info("xrdp_m3: live[%s] disp free_task rnr0..15=0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x 0x%04x rc=%d,%d,%d,%d,%d,%d,%d,%d\n",
+			tag, ft[0], ft[1], ft[2], ft[3], ft[4], ft[5], ft[6], ft[7],
+			ft[8], ft[9], ft[10], ft[11], ft[12], ft[13], ft[14], ft[15],
+			ft_rc[0], ft_rc[1], ft_rc[2], ft_rc[3], ft_rc[4], ft_rc[5],
+			ft_rc[6], ft_rc[7]);
+		for (k = 0; k < 32; k++) {
+			dsptchr_load_balancing_tsk_to_rg_mapping *m = &maps[k];
+			u32 raw = ((u32)m->tsk0 & 7u) |
+				  (((u32)m->tsk1 & 7u) << 3) |
+				  (((u32)m->tsk2 & 7u) << 6) |
+				  (((u32)m->tsk3 & 7u) << 9) |
+				  (((u32)m->tsk4 & 7u) << 12) |
+				  (((u32)m->tsk5 & 7u) << 15) |
+				  (((u32)m->tsk6 & 7u) << 18) |
+				  (((u32)m->tsk7 & 7u) << 21);
+
+			pr_info("xrdp_m3: live[%s] dis tsk_to_rg[%02d] rc=%d raw=0x%06x tsk0..7=%u %u %u %u %u %u %u %u\n",
+				tag, k, map_rc[k], raw, m->tsk0, m->tsk1,
+				m->tsk2, m->tsk3, m->tsk4, m->tsk5, m->tsk6, m->tsk7);
+		}
+		pr_info("xrdp_m3: live[%s] dis viq0 dest=%u bb=%u trgt=%#x crd=%u rc=%d/%d/%d viq1 crd=%u rc=%d viq4 dest=%u bb=%u trgt=%#x crd=%u rc=%d/%d/%d\n",
+			tag, (unsigned)dest0, bb0, trgt0, credit0, r7, r9, r11,
+			credit1, r13, (unsigned)dest4, bb4, trgt4, credit4, r8, r10, r12);
+	}
+
+	/* e) RNR core0..4 raw registers; second PC/idle sample after 100us. */
+	if (RNR_REGS_BLOCK.addr && RNR_REGS_BLOCK.addr_count) {
+		unsigned int ncores = RNR_REGS_BLOCK.addr_count;
+
+		if (ncores > 5)
+			ncores = 5;
+		for (i = 0; i < ncores; i++) {
+			void __iomem *p = (void __iomem *)rnr_regs_virt(i);
+			u32 gctl = readl(p + RNR_REG_GLOBAL_CTRL);
+			u32 wake = readl(p + RNR_REG_CPU_WAKEUP);
+			u32 ictl = readl(p + RNR_REG_INT_CTRL);
+			u32 imsk = readl(p + RNR_REG_INT_MASK);
+			u32 gcfg = readl(p + RNR_REG_GEN_CFG);
+			u32 pc1 = readl(p + RNR_REG_PC_STS);
+			u32 idle1 = readl(p + RNR_REG_IDLE_CNT1);
+			u32 pc2, idle2;
+
+			udelay(100);
+			pc2 = readl(p + RNR_REG_PC_STS);
+			idle2 = readl(p + RNR_REG_IDLE_CNT1);
+			pr_info("xrdp_m3: live[%s] rnr[%u] gctl=%#010x wake=%#010x int_ctrl=%#010x int_mask=%#010x gen_cfg=%#010x pc=%#010x->%#010x chg=%u idle=%u->%u\n",
+				tag, i, gctl, wake, ictl, imsk, gcfg,
+				pc1, pc2, pc1 != pc2, idle1, idle2);
+			if (i == 1)
+				pr_info("xrdp_m3: live[%s] rnr1 wake raw=%#010x thread_num=%u bit13=%u bit14=%u (CPU_WAKEUP field is 4-bit thread_num, not a bitmap)\n",
+					tag, wake, wake & 0xf, (wake >> 13) & 1,
+					(wake >> 14) & 1);
+		}
+	} else {
+		pr_warn("xrdp_m3: live[%s] rnr skipped: RNR_REGS_BLOCK unmapped\n",
+			tag);
+	}
+
+	/* f) various counters 0..95 (COUNTER_LAST_NON_DHD), non-zero only. */
+	{
+		uint32_t id;
+		int first_err = 0, first_err_id = -1;
+		unsigned int nonzero = 0;
+
+		for (id = 0; id <= 95; id++) {
+			uint16_t v = 0;
+			int rc = drv_cntr_varios_counter_get(id, &v);
+
+			if (rc) {
+				if (!first_err) {
+					first_err = rc;
+					first_err_id = (int)id;
+				}
+				continue;
+			}
+			if (v) {
+				nonzero++;
+				pr_info("xrdp_m3: live[%s] various[%u]=%u (%s)\n",
+					tag, id, (unsigned)v,
+					xrdp_m3_various_name(id));
+			}
+		}
+		if (!nonzero)
+			pr_info("xrdp_m3: live[%s] various all zero\n", tag);
+		if (first_err)
+			pr_warn("xrdp_m3: live[%s] various first_err id=%d rc=%d nonzero=%u\n",
+				tag, first_err_id, first_err, nonzero);
+	}
+	mutex_unlock(&xrdp_m3_live_lock);
+}
+
+static int xrdp_m3_diag_dump_set(const char *val, const struct kernel_param *kp)
+{
+	int v = 0;
+	int rc = kstrtoint(val, 0, &v);
+
+	(void)kp;
+	if (rc)
+		return rc;
+	diag_dump = v;
+	if (v) {
+		xrdp_m3_live_dump("diag_dump");
+		diag_dump = 0;
+	}
+	return 0;
+}
+
+static int xrdp_m3_diag_dump_get(char *buf, const struct kernel_param *kp)
+{
+	(void)kp;
+	return scnprintf(buf, PAGE_SIZE, "0\n");
+}
+
+static const struct kernel_param_ops xrdp_m3_diag_dump_ops = {
+	.set = xrdp_m3_diag_dump_set,
+	.get = xrdp_m3_diag_dump_get,
+};
+module_param_cb(diag_dump, &xrdp_m3_diag_dump_ops, &diag_dump, 0644);
+MODULE_PARM_DESC(diag_dump, "Write any non-zero value to print one live XRDP counter dump immediately (0644; read returns 0)");
+
+static void xrdp_m3_live_workfn(struct work_struct *work)
+{
+	(void)work;
+	if (xrdp_m3_live_stop)
+		return;
+	xrdp_m3_live_dump("timer");
+	if (!xrdp_m3_live_stop && diag_ms > 0)
+		schedule_delayed_work(&xrdp_m3_live_dwork,
+				      msecs_to_jiffies(diag_ms));
+}
+
+static void xrdp_m3_apply_ffc(void)
+{
+	static const unsigned long bases[12] = {
+		0x82300000UL, 0x82320000UL, 0x82340000UL, 0x82360000UL,
+		0x82400000UL, 0x82420000UL, 0x82440000UL, 0x82460000UL,
+		0x82500000UL, 0x82520000UL, 0x82540000UL, 0x82560000UL,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bases); i++) {
+		void __iomem *p = ioremap(bases[i] + 0x1b68, 0x8);
+		u8 old, val;
+
+		if (!p) {
+			pr_err("xrdp_m3: ffc ioremap %#lx failed\n", bases[i] + 0x1b68);
+			continue;
+		}
+		old = readb(p + 4);
+		val = old | 0x80;
+		writeb(val, p + 4);
+		pr_info("xrdp_m3: ffc core%u SYS_CONF@%#lx byte4=%#x -> %#x (rb=%#x)\n",
+			i + 4, bases[i] + 0x1b68, old, val, readb(p + 4));
+		iounmap(p);
+	}
+}
+
+static void xrdp_m3_cg_rmw(const char *tag, unsigned long base, unsigned long off,
+			  u32 mask, u32 val)
+{
+	void __iomem *p = ioremap(base + off, 4);
+	u32 old, nv;
+
+	if (!p) {
+		pr_err("xrdp_m3: clkgate %s ioremap %#lx failed\n", tag, base + off);
+		return;
+	}
+	old = readl(p);
+	nv = (old & ~mask) | (val & mask);
+	writel(nv, p);
+	pr_info("xrdp_m3: clkgate %s @%#lx old=%#x new=%#x rb=%#x\n",
+		tag, base + off, old, nv, readl(p));
+	iounmap(p);
+}
+
+static void xrdp_m3_apply_clock_gates(void)
+{
+	static const unsigned long bbh_rx_bases[] = {
+		0x82d02000UL, 0x82d06000UL, 0x82d0a000UL, 0x82d0e000UL,
+		0x82d12000UL, 0x82d16000UL, 0x82d1a000UL, 0x82d1e000UL,
+	};
+	static const unsigned long bbh_tx_bases[] = {
+		0x82d00000UL, 0x82d04000UL, 0x82d08000UL, 0x82d0c000UL,
+		0x82d10000UL, 0x82d14000UL, 0x82d18000UL, 0x82d1c000UL,
+	};
+	static const unsigned long bac_if_bases[] = {
+		0x82e40000UL, 0x82e41000UL, 0x82e42000UL, 0x82e43000UL,
+		0x82e44000UL,
+	};
+	static const unsigned long rnr_bases[] = {
+		0x82288000UL, 0x82388000UL, 0x82488000UL, 0x82588000UL,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(bbh_rx_bases); i++)
+		xrdp_m3_cg_rmw("bbh_rx", bbh_rx_bases[i], 0x78, 0x0001ff01, 0x0000c801);
+	for (i = 0; i < ARRAY_SIZE(bbh_tx_bases); i++)
+		xrdp_m3_cg_rmw("bbh_tx", bbh_tx_bases[i], 0xb8, 0x0001ff01, 0x0000c801);
+	for (i = 0; i < ARRAY_SIZE(bac_if_bases); i++)
+		xrdp_m3_cg_rmw("bac_if", bac_if_bases[i], 0x0c, 0x0001ff01, 0x0000c801);
+	for (i = 0; i < ARRAY_SIZE(rnr_bases); i++)
+		xrdp_m3_cg_rmw("rnr", rnr_bases[i], 0x570, 0x00000fff, 0x000000c8);
+	xrdp_m3_cg_rmw("qm", 0x82100000UL, 0x500, 0x0000ff01, 0x0000c801);
+	xrdp_m3_cg_rmw("dis", 0x82d20000UL, 0x0c, 0x0000ff01, 0x0000c801);
+	xrdp_m3_cg_rmw("psram", 0x82600000UL, 0x8000c, 0x0000ff01, 0x0000c801);
+}
+
+static int run_stage3(void)
+{
+	int rc, ret;
+
+	if (!ctx.dpi_ok) {
+		pr_err("xrdp_m3: stage3 precheck failed (freq=%d reserves=%d map=%d)\n",
+			ctx.freq_ok, ctx.reserves_ok, ctx.map_ok);
+		return -ENODEV;
+	}
+	ret = xrdp_power_reset(false);
+	if (ret) {
+		pr_err("xrdp_m3: stage3 power/reset failed: %d; NOT calling data_path_init\n",
+			ret);
+		return ret;
+	}
+	ret = remap_ru_blocks_m2();
+	if (ret) {
+		pr_err("xrdp_m3: stage3 remap failed: %d; NOT calling data_path_init\n",
+			ret);
+		return ret;
+	}
+	pr_info("xrdp_m3: stage3: calling data_path_init (first XRDP datapath writes)\n");
+	rc = data_path_init(&ctx.dpi);
+	pr_info("xrdp_m3: stage3: data_path_init returned %d\n", rc);
+	if (rc)
+		return -EIO;
+	if (clk_gate_off)
+		xrdp_m3_apply_clock_gates();
+	if (ffc)
+		xrdp_m3_apply_ffc();
+	xrdp_m3_enable_cpu_queues();
+	if (diag) {
+		uint32_t ic_dbg = 0;
+
+		rdd_ic_debug_mode_enable(1);
+		GROUP_MREAD_8(RDD_IC_DEBUG_COUNTER_MODE_ADDRESS_ARR, 0, ic_dbg);
+		pr_info("xrdp_m3: stage3: rdd_ic_debug_mode_enable(1) called (void); RDD_IC_DEBUG_COUNTER_MODE[core4] readback=%u\n",
+			ic_dbg & 0xff);
+	}
+
+	rc = ag_drv_rnr_quad_ext_flowctrl_config_token_val_set(0,
+						   DECODE_CFG_PID_MEMC, 8);
+	pr_info("xrdp_m3: stage3: rnr_quad ext token cfg rc=%d\n", (int)rc);
+	ret = ubus_master_set_token_credits(MST_PORT_NODE_RQ0,
+					    DECODE_CFG_PID_MEMC, 8);
+	pr_info("xrdp_m3: stage3: UBUS RQ0 MEMC token8 ret=%d\n", ret);
+	rnr_readback("post-datapath");
+	if (rc || ret) {
+		pr_err("xrdp_m3: stage3 post-init credits failed (ag=0x%x ubus=%d)\n",
+			(int)rc, ret);
+		return -EIO;
+	}
+	if (tx_auto_reply || tx_test > 0) {
+		rc = xrdp_m3_tx_setup();
+		if (rc)
+			pr_err("xrdp_m3: stage3: tx setup failed rc=%d; continuing RX/LPORT only\n",
+			       rc);
+	}
+	pr_info("xrdp_m3: stage3 complete: data_path_init + token credits OK\n");
+	rc = run_m3_rx();
+	if (rc)
+		return rc;
+	if (recycle_rings && g_rec17_created && g_rec18_created) {
+		xrdp_m3_rec_stop = false;
+		schedule_delayed_work(&xrdp_m3_rec_dwork,
+				      msecs_to_jiffies(M3_RECYCLE_POLL_MS));
+		pr_info("xrdp_m3: recycle: 20ms fallback work armed (rec17=%d rec18=%d)\n",
+			g_rec17_created, g_rec18_created);
+	}
+	if (tcam_trap) {
+		int trc = xrdp_m3_tcam_setup();
+
+		if (trc)
+			pr_err("xrdp_m3: stage3: tcam_trap setup failed rc=%d; continuing RX/LPORT\n",
+			       trc);
+	}
+	/*
+	 * Physical-port bring-up runs after the RX ring/IRQ are live.  Failure is
+	 * reported but kept non-fatal: returning an error here would make module
+	 * load fail and leave the threaded IRQ registered on unloaded code.
+	 */
+	rc = xrdp_m3_lport_bringup();
+	if (rc)
+		pr_err("xrdp_m3: stage3 finished with LPORT bring-up rc=%d; RX stays armed, module kept loaded (rmmod to stop; reboot to restore LPORT)\n",
+			rc);
+	else
+		pr_info("xrdp_m3: stage3 complete: RX ready + LPORT bring-up OK\n");
+	if (tx_test > 0 && tx.ready)
+		xrdp_m3_tx_send_test();
+	if (sa_flush_ms > 0 && g_sa_mac_valid) {
+		xrdp_m3_sa_stop = false;
+		schedule_delayed_work(&xrdp_m3_sa_dwork,
+				      msecs_to_jiffies(sa_flush_ms));
+		pr_info("xrdp_m3: sa_flush: armed every %u ms mac=%pM vid=0 (ARL delete keeps host frames on SA-miss trap path)\n",
+			sa_flush_ms, g_sa_mac);
+	}
+	if (diag)
+		xrdp_m3_diag_all("stage3");
+	if (diag_ms > 0) {
+		xrdp_m3_live_stop = false;
+		schedule_delayed_work(&xrdp_m3_live_dwork,
+				      msecs_to_jiffies(diag_ms));
+		pr_info("xrdp_m3: live timer armed: every %d ms (echo 1 > /sys/module/xrdp_m3_probe/parameters/diag_dump for an immediate dump)\n",
+			diag_ms);
+	}
+	return 0;
+}
+
+static int __init xrdp_m3_probe_init(void)
+{
+	int ret;
+
+	INIT_DELAYED_WORK(&xrdp_m3_live_dwork, xrdp_m3_live_workfn);
+	xrdp_m3_live_stop = true;
+	INIT_DELAYED_WORK(&xrdp_m3_rec_dwork, xrdp_m3_rec_workfn);
+	xrdp_m3_rec_stop = true;
+	INIT_DELAYED_WORK(&xrdp_m3_sa_dwork, xrdp_m3_sa_workfn);
+	xrdp_m3_sa_stop = true;
+	if (diag_ms < 0) {
+		pr_warn("xrdp_m3: diag_ms=%d < 0 treated as 0 (disabled)\n",
+			diag_ms);
+		diag_ms = 0;
+	} else if (diag_ms > 0 && diag_ms < 1000) {
+		pr_warn("xrdp_m3: diag_ms=%d clamped to minimum 1000 ms\n",
+			diag_ms);
+		diag_ms = 1000;
+	}
+	if (sa_flush_ms > 0 && sa_flush_ms < M3_SA_FLUSH_MIN_MS) {
+		pr_warn("xrdp_m3: sa_flush_ms=%u clamped to minimum %d ms\n",
+			sa_flush_ms, M3_SA_FLUSH_MIN_MS);
+		sa_flush_ms = M3_SA_FLUSH_MIN_MS;
+	}
+	if (rnr_trace_ms && rnr_trace_ms < XRD_RNR_TRACE_MIN_MS) {
+		pr_warn("xrdp_m3: rnr_trace_ms=%u clamped to minimum %d ms\n",
+			rnr_trace_ms, XRD_RNR_TRACE_MIN_MS);
+		rnr_trace_ms = XRD_RNR_TRACE_MIN_MS;
+	} else if (rnr_trace_ms > XRD_RNR_TRACE_MAX_MS) {
+		pr_warn("xrdp_m3: rnr_trace_ms=%u clamped to maximum %d ms\n",
+			rnr_trace_ms, XRD_RNR_TRACE_MAX_MS);
+		rnr_trace_ms = XRD_RNR_TRACE_MAX_MS;
+	}
+	if (rnr_trace_task > 15) {
+		pr_warn("xrdp_m3: rnr_trace_task=%u > 15 clamped to 15\n",
+			rnr_trace_task);
+		rnr_trace_task = 15;
+	}
+	if (rnr_trace_mode > 1) {
+		pr_warn("xrdp_m3: rnr_trace_mode=%u treated as 1 (single task)\n",
+			rnr_trace_mode);
+	}
+	if (rnr_trace_wakeup_log > 1)
+		rnr_trace_wakeup_log = 1;
+	ret = xrdp_m3_sa_parse_params();
+	if (ret)
+		return ret;
+	pr_info("xrdp_m3: %s loaded (kernel %s, gcc %s) stage=%d enable_writes=%d tx_port=%d tx_test=%d tx_auto_reply=%d mtu_size=%d link_cfg=%d diag=%d def_flow=%d def_flow_action=%d diag_ms=%d feed_entries=%d diag87=%d tcam_trap=%d recycle_rings=%d sa_flush_ms=%u sa_mac=%s rnr_trace_ms=%u rnr_trace_mode=%u rnr_trace_task=%u rnr_trace_wakeup_log=%u\n",
+		XRD_M3_VERSION, UTS_RELEASE, __VERSION__, stage, enable_writes,
+		tx_port, tx_test, tx_auto_reply, mtu_size, link_cfg, diag,
+		def_flow, def_flow_action, diag_ms, feed_entries, diag87,
+		tcam_trap, recycle_rings, sa_flush_ms,
+		sa_mac ? sa_mac : "", rnr_trace_ms, rnr_trace_mode,
+		rnr_trace_task, rnr_trace_wakeup_log);
+
+	if (stage < 0 || stage > 5) {
+		pr_err("xrdp_m3: invalid stage=%d (expected 0,1,2,3,4,5)\n", stage);
+		return -EINVAL;
+	}
+	if (lport_ports & ~XRD_LPORT_PORTS_MASK) {
+		pr_err("xrdp_m3: invalid lport_ports=0x%x (allowed bits 0..3, mask 0x%x)\n",
+			lport_ports, XRD_LPORT_PORTS_MASK);
+		return -EINVAL;
+	}
+	if (mtu_size < 64 || mtu_size > 16383) {
+		pr_err("xrdp_m3: invalid mtu_size=%d (allowed 64..16383)\n", mtu_size);
+		return -EINVAL;
+	}
+	if (mtu_size > RDPA_MTU)
+		pr_warn("xrdp_m3: mtu_size=%d exceeds BBH max_pkt_size RDPA_MTU=%d; larger frames may be dropped by BBH_RX\n",
+			mtu_size, RDPA_MTU);
+	if (feed_entries < 64 || feed_entries > 65536 || (feed_entries & 63)) {
+		pr_err("xrdp_m3: invalid feed_entries=%d (allowed 64..65536, multiple of 64; default 16384)\n",
+		       feed_entries);
+		return -EINVAL;
+	}
+	if (def_flow_action != 1 && def_flow_action != 2) {
+		pr_err("xrdp_m3: invalid def_flow_action=%d (allowed 1=forward, 2=host)\n",
+		       def_flow_action);
+		return -EINVAL;
+	}
+	if (tcam_trap < 0 || tcam_trap > 2) {
+		pr_err("xrdp_m3: invalid tcam_trap=%d (allowed 0=off, 1=ARP etype, 2=ARP+vport)\n",
+		       tcam_trap);
+		return -EINVAL;
+	}
+	if (recycle_rings != 0 && recycle_rings != 1) {
+		pr_err("xrdp_m3: invalid recycle_rings=%d (allowed 0=off, 1=on)\n",
+		       recycle_rings);
+		return -EINVAL;
+	}
+	if (recycle_rings && stage != 3)
+		pr_warn("xrdp_m3: recycle_rings=1 only applies to stage=3; stage=%d will not create rings17/18\n",
+			stage);
+	if (sa_flush_ms && stage != 3)
+		pr_warn("xrdp_m3: sa_flush_ms=%u only applies to stage=3; stage=%d will not arm ARL flush work\n",
+			sa_flush_ms, stage);
+	if (rnr_trace_ms && stage != 4)
+		pr_warn("xrdp_m3: rnr_trace_ms=%u only applies to stage=4; stage=%d will not run RNR trace\n",
+			rnr_trace_ms, stage);
+	ret = xrdp_m3_tx_parse_params();
+	if (ret) {
+		pr_err("xrdp_m3: invalid TX params (tx_port=%d tx_test=%d tx_gap_ms=%d board_ip=%s host_ip=%s src_mac=%s)\n",
+			tx_port, tx_test, tx_gap_ms,
+			board_ip ? board_ip : "(null)",
+			host_ip ? host_ip : "(null)",
+			src_mac ? src_mac : "(null)");
+		return -EINVAL;
+	}
+	if ((tx_auto_reply || tx_test > 0) &&
+	    !(lport_ports & (1 << tx_port)))
+		pr_warn("xrdp_m3: TX requested on tx_port=%d but lport_ports=%#x does not enable that port\n",
+			tx_port, lport_ports);
+	if ((stage == 2 || stage == 3 || stage == 5) && !enable_writes) {
+		pr_err("xrdp_m3: stage=%d requires enable_writes=1; refusing to write hardware\n",
+			stage);
+		return -EPERM;
+	}
+
+	precheck_all();
+
+	switch (stage) {
+	case 0:
+		pr_info("xrdp_m3: stage0 read-only precheck complete (no register writes)\n");
+		return 0;
+	case 1:
+		if (!ctx.map_ok)
+			return -ENODEV;
+		ret = remap_ru_blocks_m2();
+		if (ret)
+			return ret;
+		pr_info("xrdp_m3: stage1 software remap complete (no register writes)\n");
+		return 0;
+	case 2:
+		if (!ctx.bpcm_ok)
+			return -ENODEV;
+		ret = xrdp_power_reset(true);
+		if (ret)
+			return ret;
+		pr_info("xrdp_m3: stage2 power/reset complete\n");
+		return 0;
+	case 3:
+		return run_stage3();
+	case 4:
+		if (!ctx.map_ok)
+			return -ENODEV;
+		ret = remap_ru_blocks_m2();
+		if (ret)
+			return ret;
+		/* data_path_init() is not called here; populate the software core VA array. */
+		drv_rnr_cores_addr_init();
+		pr_info("xrdp_m3: stage4 diagnostics (no data_path_init; read-only unless rnr_trace_ms>0 programs RNR profiling)\n");
+		if (rnr_trace_ms) {
+			ret = xrdp_m3_rnr_trace_run();
+			if (ret)
+				pr_warn("xrdp_m3: rnr_trace profile setup returned rc=%d; continuing stage4 diagnostics\n",
+					ret);
+		}
+		xrdp_m3_diag_all("stage4");
+		return 0;
+	case 5:
+		if (!ctx.map_ok)
+			return -ENODEV;
+		ret = remap_ru_blocks_m2();
+		if (ret)
+			return ret;
+		/* Fresh module load: data_path_init() ran in the earlier load, so set core VAs here. */
+		drv_rnr_cores_addr_init();
+		rnr_readback("stage5-pre-rx");
+		pr_warn("xrdp_m3: stage5: assuming data_path_init already ran in this boot; NOT calling it again\n");
+		xrdp_m3_enable_cpu_queues();
+		ret = run_m3_rx();
+		if (diag)
+			xrdp_m3_diag_all("stage5");
+		return ret;
+	default:
+		return -EINVAL;
+	}
+}
+
+static void __exit xrdp_m3_probe_exit(void)
+{
+	bool c17 = g_rec17_created, c18 = g_rec18_created;
+
+	xrdp_m3_live_stop = true;
+	cancel_delayed_work_sync(&xrdp_m3_live_dwork);
+	xrdp_m3_rec_stop = true;
+	cancel_delayed_work_sync(&xrdp_m3_rec_dwork);
+	xrdp_m3_sa_stop = true;
+	cancel_delayed_work_sync(&xrdp_m3_sa_dwork);
+	if (g_rec17_irq_ok || g_rec18_irq_ok) {
+		u32 bits = 0;
+
+		if (g_rec17_irq_ok)
+			bits |= 1u << M3_FEED_RCYCLE_RING;
+		if (g_rec18_irq_ok)
+			bits |= 1u << M3_TX_RCYCLE_RING;
+		xrdp_m3_ier_modify(0, bits, NULL);
+		ag_drv_ubus_slv_rnr_intr_ctrl_isr_set(bits);
+		if (g_rec17_irq_ok) {
+			free_irq(g_rec17_irq, &xrdp_m3_rec_arg17);
+			g_rec17_irq_ok = false;
+		}
+		if (g_rec18_irq_ok) {
+			free_irq(g_rec18_irq, &xrdp_m3_rec_arg18);
+			g_rec18_irq_ok = false;
+		}
+	}
+	/*
+	 * task-34: do NOT call rdp_cpu_ring_delete_ring() for ring17/18.
+	 * The RNR core1/core2 ring descriptors still point at these rings
+	 * while the runner is active, so freeing them risks DMA
+	 * use-after-free; the vendor recycle delete path also frees a
+	 * bogus DMA address (see xrdp_m3_recycle_free_safe()).  Ring17/18
+	 * memory is retained exactly like ring0/feed16; reboot restores
+	 * CFE state and a fresh module load reinitializes the descriptors.
+	 */
+	if (m3_irq_ok) {
+		u32 ier = 0;
+
+		xrdp_m3_ier_modify(0, 1u << M3_RXQ, &ier);
+		ag_drv_ubus_slv_rnr_intr_ctrl_isr_set(1u << M3_RXQ);
+		free_irq(m3_irq, &ctx);
+		m3_irq_ok = false;
+	}
+	pr_info("xrdp_m3: unloaded stage=%d rx_pkts=%d irqs=%d errors=%d "
+		"tx_sent=%u tx_err=%u arp_rep=%u icmp_rep=%u tx_skip=%u "
+		"recycle_rings=%d rec17(created=%d freed=%d irqs=%d poll=%d) "
+		"rec18(created=%d freed=%d irqs=%d poll=%d) "
+		"sa_flush(flushed=%d misses=%d find_err=%d remove_err=%d); "
+		"rings/tables left in place (ring17/18 retained; reboot to restore CFE state)\n",
+		stage, atomic_read(&m3_rx_packets), atomic_read(&m3_irq_count),
+		atomic_read(&m3_rx_errors), tx.sent, tx.errors,
+		tx.arp_replies, tx.icmp_replies, tx.skipped,
+		recycle_rings, c17, atomic_read(&g_rec17_freed),
+		atomic_read(&g_rec17_irqs), atomic_read(&g_rec17_poll_freed),
+		c18, atomic_read(&g_rec18_freed),
+		atomic_read(&g_rec18_irqs), atomic_read(&g_rec18_poll_freed),
+		atomic_read(&g_sa_flushed), atomic_read(&g_sa_misses),
+		atomic_read(&g_sa_find_errors), atomic_read(&g_sa_remove_errors));
+}
+
+module_init(xrdp_m3_probe_init);
+module_exit(xrdp_m3_probe_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("BGW320 mainline port");
+MODULE_DESCRIPTION("M3 staged XRDP/RDD CPU-RX/TX/default-flow/live-counter/RNR-trace probe (default read-only)");
+MODULE_VERSION(XRD_M3_VERSION);
+MODULE_SOFTDEP("pre: bcm_support_probe bdmf_probe bcm_lport_phys");

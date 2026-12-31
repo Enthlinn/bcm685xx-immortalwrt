@@ -1,0 +1,90 @@
+p155 build record (DP3 param-gated ARL write + optional software SA learn)
+Date: 2026-12-26 (Asia/Shanghai)
+TAG selection: p155 (checked: port/owrt-test/k618p155.*, /mnt/c/tftproot/k618p155.*, port/xrdp/logs/*p155* absent before build; no collision; p154 already used by another agent, untouched)
+
+Source:
+- port/xrdp/xrdp_m3_probe_main.c sha256 687325b50478525022a0d4ed60b7a7bad92437666f5e4c22d01e14f30bc6ea3e
+  (only source file changed; all new behavior param-gated and default OFF: arl_add_mac="" arl_learn=0)
+- gen-src unchanged: rdp_drv_hash.c af39708a73506ad89e086f1155d6d737e173997fdb6a5fd5d69376a76c09066f,
+  rdp_cpu_ring.c b2fafb9a953204f4272b98a8185577707e40b3e3a4ed3db0b2f06ede2ca740b2,
+  rdp_cpu_ring.h af7194db3e5243dbd2d68d04a5ca8d64947105b834bf59aad47968f52c354a43
+
+Changes in xrdp_m3_probe_main.c (line numbers in this revision):
+- 96: XRD_M3_VERSION "m3-2026-12-26-p155"
+- 329-346: new module params arl_add_mac (charp ""), arl_add_vid (0), arl_add_vport (2),
+  arl_add_sa_action (0=FWD,1=TRAP,2=DROP), arl_add_da_action (0=FWD,1=TRAP,2=DROP), arl_learn (0)
+- 877-904: ARL write track table + learn workqueue state (ordered workqueue)
+- 2277-2278 / 2344-2345: RX kthread hook xrdp_m3_arl_learn_rx(&info) (both ring and r34 paths; kthread context only)
+- 2682-2688: DIAG ARL cfg line (params + tracked + learn counters); existing DIAG ARL summary valid=X/1024 kept
+- 2738-2760: ARL ext builder / tracked-entry add
+- 2779-2861: xrdp_m3_arl_write(): key {mac_1_2,vid,mac_3_6} -> drv_hash_find -> rule_add (MISS) or
+  modify_context (HIT) -> drv_hash_get_context readback -> prints "ARL add: tag=... mac=... vid=... vport=... sa_act=... da_act=... op=add|modify|none rc=%d match=%d idx=%u ext=... rd=... rd_ok=%d"
+- 2863-2900: param validation (vid 0..4095, vport 0..63, sa/da 0..2, learn 0/1, MAC parse)
+- 2903-3000: learn cache/pending (dedup), xrdp_m3_arl_learn_rx() (non-blocking: enqueue + queue_work),
+  xrdp_m3_arl_learn_workfn() (re-check existence; only adds when absent; SA action fixed FWD; counts
+  arl_learned/fail/skip; log first 8 and every 64th)
+- 3096-3130: cleanup helpers (cancel work, remove only entries this load added via tracked list)
+- 3451-3455: xrdp_m3_init_flow_vport() tail (after bridge hash writes): static ARL write when arl_add_mac set
+- 4244-4255: run_m3_rx(): alloc_ordered_workqueue("xrdp_m3_arl") when arl_learn=1
+- 9655-9660, 9667: parse params at init; loaded line extended with arl_* fields
+- 9966 / 10031-10034: exit cleanup + unloaded line learn counters
+
+Build (linux-6.18.69 out-of-tree module, incremental):
+- module built: xrdp_m3_probe.ko, BUILD_RC=0
+- vermagic 6.18.69 SMP mod_unload aarch64; license GPL; depends bcm_lport_phys,bcm_support_probe,bdmf_probe; softdep pre bcm_support_probe bdmf_probe bcm_lport_phys
+- modpost: only expected missing MODULE_DESCRIPTION warning; unresolved=0; main.c warnings=0
+- nm -u count: 112 (p152 108; +4 net new: alloc_workqueue_noprof, cancel_work_sync, destroy_workqueue, queue_work_on, removed=0; all 4 are exported by vmlinux in Module.symvers: first three EXPORT_SYMBOL_GPL, queue_work_on EXPORT_SYMBOL; module license GPL -> loadable, unresolved=0)
+- modules.order: moved aside with mv before make, restored byte-identically after make; sha256 ee7e0f27674dc9f27f23112b9f1d4d4df92f4bc423cf741d3c3bc29c298e7400 (content: xrdp_poc_probe.o)
+- build log: port/xrdp/logs/m3-build-p155.log (sha256 eba8b5b7c7d57524a31223cd6e630963a70f34864d63f0ab10cdfffb08b85588)
+
+Module sizes and strip decision:
+- built ko (UNSTRIPPED): port/xrdp/m3-build/xrdp_m3_probe.ko
+  size 6522216 bytes, sha256 8560f3fcfc240481260e1558a47ff4c279a8640518ebdff89b07de6bf1e9f049
+  (p152 ko was 6456016, delta +66200 bytes; p152 slack was only 35844 bytes -> unstripped would exceed capacity by ~30 KB)
+- DECISION (approved by lead): embed `strip --strip-debug` copy to free ~4.8 MB for DP3/ND1 headroom.
+  Tool: /home/enthlinn/BGW320/immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin/aarch64-openwrt-linux-musl-strip --strip-debug
+- stripped/embedded ko: port/xrdp/xrdp_m3_probe.ko
+  size 1611344 bytes, sha256 89c4242e3ef05c84bd1e3404def7aedec11a83938d715217caff8d3ed17c7262
+- Tradeoff: `--strip-debug` removes 13 .debug_* DWARF sections (no line-number/source-level debug info),
+  but KEEPS .symtab/.strtab: `nm` still lists xrdp_m3_arl_* symbols and kallsyms/stack traces keep
+  function symbols. Module metadata (vermagic/depends/softdep/license) unchanged. This differs from p152
+  (which embedded unstripped ko); unstripped p155 ko retained at port/xrdp/m3-build/xrdp_m3_probe.ko.
+  Future p155-dev records should follow "build unstripped -> strip --strip-debug -> embed" unless slack allows otherwise.
+- p152 embedded ko size: 6456016 bytes; delta (embedded) -4844672 bytes
+
+Repack (repack_m3.py, base k618p152.elf, dest lib/modules/6.18.69/xrdp_m3_probe.ko):
+- base ELF sha256 0e3747588d0c370dacada62076ea9b40a026d4f14a6ae9c2a04aff347b53faed
+- base archive entries=795 raw=31534588 padded=31534592
+- new archive entries=795 raw=26689916 padded=26690048
+- capacity 31570436, used 26690048, repack slack/余量 4880388 bytes
+- __initramfs_size 31534592 -> 26690048 at offset 42147168; post-initramfs preserved 1274528 bytes
+- verification: ELF prefix OK; cpio entries OK; post-initramfs bytes OK
+- embedded xrdp_m3_probe.ko in new ELF: size 1611344 bytes sha256 89c4242e3ef05c84bd1e3404def7aedec11a83938d715217caff8d3ed17c7262
+- embedded ko sha read back from p155 ELF cpio entry == stripped ko sha == port/xrdp/xrdp_m3_probe.ko sha (match)
+
+Artifacts / checksums:
+- port/owrt-test/k618p155.elf sha256 f10defae5ac292ba4e37239028268ef30badbb8dd0c4b1819f6641910bea7532 (size 43425800)
+- port/owrt-test/k618p155.dtb sha256 621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15 (copy of p152 dtb)
+- /mnt/c/tftproot/k618p155.elf sha256 f10defae5ac292ba4e37239028268ef30badbb8dd0c4b1819f6641910bea7532 (matches source)
+- /mnt/c/tftproot/k618p155.dtb sha256 621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15 (matches source)
+- port/xrdp/xrdp_m3_probe.ko sha256 89c4242e3ef05c84bd1e3404def7aedec11a83938d715217caff8d3ed17c7262 (stripped/embedded)
+- port/xrdp/m3-build/xrdp_m3_probe.ko sha256 8560f3fcfc240481260e1558a47ff4c279a8640518ebdff89b07de6bf1e9f049 (unstripped original)
+- runner: port/owrt-test/p155_run.py (derived from p152_run.py; TAG=p155; default = p152 baseline regression params P1-P5 unchanged; recommended ARL/learn param lines documented in header comments)
+- p140-p154 artifacts not modified; p152 ELF sha256 still 0e3747588d0c370dacada62076ea9b40a026d4f14a6ae9c2a04aff347b53faed; p154 ELF sha256 still cffe836f4d499fbf8d5c3b6bb41b0bc26b731991e1ac8dc5f6b24179bbd5ac87
+- no board access performed by this agent (no ssh/serial/HA/TFTP server)
+
+Recommended p155 parameter sets for board-b1 (append to P1..P5 in p155_run.py):
+- [A] baseline regression (default p155_run.py, ARL params absent): same P1-P5 as p152.
+- [B] static ARL hit: add `arl_add_mac=20:78:52:c9:7d:3c arl_add_vport=2 arl_add_sa_action=0 arl_add_da_action=0`
+  expect loaded line arl_add_mac=20:78:52:c9:7d:3c arl_add_vport=2 arl_add_sa_action=0 arl_add_da_action=0 arl_learn=0,
+  `ARL add: tag=static ... op=add rc=0 match=1 idx=<n> ... rd_ok=1`, `DIAG ARL summary valid=` count +1 (if base has room).
+- [C] software SA learn: add `arl_learn=1` (keep `arl_add_mac` unset to test dynamic path, or combine to test static+learn).
+  expect `arl_learn=1: software SA learn armed` at Stage3 and `ARL add: tag=learn ... op=add rc=0 match=1 ... rd_ok=1`,
+  diag `learn(learned=1 fail=0 skip=...)` (skip increments when existing entry seen).
+  Do NOT combine with sa_mac/sa_flush_ms (those are existing software SA flush paths) for clean attribution.
+- [D] trap variant (optional): `arl_add_mac=20:78:52:c9:7d:3c arl_add_vport=3 arl_add_sa_action=1 arl_add_da_action=0` to test reason/queue change on SA hit.
+- [E] DA miss variant (optional): add existing `vport_da_miss=1` or `tcam_trap=2 tcam_post_lport=1` with [B].
+
+Embedded-module quick check:
+  grep '89c4242e3ef05c84bd1e3404def7aedec11a83938d715217caff8d3ed17c7262' port/owrt-test/p155-build.txt
+  embedded ko sha256 computed from cpio entry == stripped ko sha256 == above value (match)

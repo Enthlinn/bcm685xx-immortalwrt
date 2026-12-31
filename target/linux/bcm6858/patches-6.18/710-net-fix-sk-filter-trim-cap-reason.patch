@@ -1,0 +1,11 @@
+--- a/net/core/filter.c
++++ b/net/core/filter.c
+@@ -137,6 +137,8 @@
+ 	int err;
+ 	struct sk_filter *filter;
+ 
++	*reason = SKB_NOT_DROPPED_YET;
++
+ 	/*
+ 	 * If the skb was allocated from pfmemalloc reserves, only
+ 	 * allow SOCK_MEMALLOC sockets to use it as this socket is

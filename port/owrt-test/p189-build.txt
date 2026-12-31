@@ -1,0 +1,78 @@
+p189 build record (2026-12-30, M8 WAN port0 netdev generalization C1-C6)
+=====================================================================
+Purpose : allow LPORT port0 (WAN RJ45, flow295 -> vport1, q160/sched0/tx_flow1)
+          in netdev_mode=1 (m3lan0) and in tx_setup mask; no flow-table or
+          register-sequence change; p188 DP3b parser fixes kept.
+Host    : local build only (no board access, no scp, no reboot, no eMMC write).
+
+Source (stripped into ko)
+-------------------------
+port/xrdp/xrdp_m3_probe_main.c  (11289 lines) sha256 afd53f10d752440a728a8ae6944ffa765f0b0170540118c929b94ff0216d6758
+port/xrdp/xrdp_m3_netdev.c      (  766 lines) sha256 6056338e4a15860d9b83945f43eb46dae166178f41e2469e9777a0a9d61898f1
+XRD_M3_VERSION "m3-2026-12-30-p189"
+Changes:
+  xrdp_m3_netdev.c:6-7,67,173-174,602-604,607,613   (lport0..4 / mask 0x1f)
+  xrdp_m3_probe_main.c:98,2162,2164,2168,11069-11070 (version, tx_setup mask/loop 0x1f)
+
+Compiler
+--------
+/home/enthlinn/BGW320/immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin/aarch64-openwrt-linux-musl-gcc
+aarch64-openwrt-linux-musl-gcc (OpenWrt GCC 15.3.0 toolchain-01f0ddbcf6) 15.3.0
+KDIR = /home/enthlinn/BGW320/immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69
+build script: port/owrt-test/p189_build.sh  (log: logs/p189-m3-build.log, logs/p189-build-run.out)
+build time: 2026-12-30 20:08:33 - 20:10:13 local, exit 0 (BUILD_RC=0)
+
+Module (sources -> GPL ko)
+--------------------------
+port/xrdp/m3-build/xrdp_m3_probe.ko  full     6704968 bytes  sha256 a6b67735b6113a9b3e71091497c2d459f9af6a06352b6f650235113658e25283
+port/xrdp/xrdp_m3_probe.ko            stripped 1664560 bytes  sha256 b748df56d519bfb83de611a16b70d9c572afccb53e699a4adbae750d00a3362b  md5 4626e78d7a624438e96d97a3a794699b
+size(stripped): text 607631  data 198026  bss 33805
+modinfo: license GPL, vermagic "6.18.69 SMP mod_unload aarch64",
+         depends "bcm_lport_phys,bcm_support_probe,bdmf_probe"
+nm -u: 140 undefined symbols; identical (after stripping " U " prefix) to p188 log port/xrdp/logs/p188-nm-u.txt (p189 log port/xrdp/logs/p189-nm-u.txt)
+warnings: 195 total, all from gen-src/SDK headers or gen-src sources
+          (99x FIELD_GET redefined, 70x qualifiers, casts, prototypes);
+          zero warnings emitted in xrdp_m3_probe_main.c / xrdp_m3_netdev.c
+          (grep of CC blocks: only header-origin qualifiers at bdmf_system_common.h:254).
+modules.order guard: port/xrdp/m3-build/modules.order restored to "xrdp_m3_probe.o" (16 bytes).
+
+Baseline (unchanged; not overwritten)
+-------------------------------------
+port/owrt-test/k618p188.elf  43425800 bytes  sha256 27951f4519244cc13eda06015bb6ac79609bc071ab115b1f2cc01abdba6ed63e
+port/owrt-test/k618p188.dtb      7665 bytes  sha256 621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15
+port/owrt-test/k618p187.elf  unchanged (mtime 2026-12-30 15:39)
+
+p189 outputs
+------------
+port/owrt-test/k618p189.elf  43425800 bytes  sha256 31c11b29ec55b04422427fabfc86feeca6a3015764dbe622b1987a473e1923b5  md5 00484aa043142e80cab6a4640dcc15d9
+port/owrt-test/k618p189.dtb      7665 bytes  sha256 621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15  md5 84d44c9ac9ef4344a505c319de996ba7
+  DTB = byte-identical to k618p188.dtb (no DTS/DTS change in p189; preserved).
+  ELF = p188 ELF with entry lib/modules/6.18.69/xrdp_m3_probe.ko repacked
+        (removed 1664576 -> new 1664560 bytes).
+repack_m3.py: entries 795, raw 26743132 -> padded 26743296, capacity 31570436,
+              slack 4827140, __initramfs_size 26743296 preserved (offset 42147168),
+              post-initramfs preserved 1274528 bytes;
+              verification: ELF prefix OK, cpio entries OK, post-initramfs bytes OK.
+independent readback (parse_cpio of k618p189.elf+0x1000):
+  entry lib/modules/6.18.69/xrdp_m3_probe.ko size 1664560
+  sha256 b748df56d519bfb83de611a16b70d9c572afccb53e699a4adbae750d00a3362b == stripped ko (match=True).
+
+tftproot (for board-b1; CFE/TFTP loading is board-b1's action, not done here)
+-----------------------------------------------------------------------------
+/mnt/c/tftproot/k618p189.elf  sha256 31c11b29ec55b04422427fabfc86feeca6a3015764dbe622b1987a473e1923b5
+/mnt/c/tftproot/k618p189.dtb  sha256 621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15
+
+Runner
+------
+port/owrt-test/p189_run.py (based on p188_run.py; p188_run.py untouched)
+  default (P5 netdev): stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13
+      phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1
+      tcam_trap=2 tcam_post_lport=1 context_cfg=1 def_flow=1 def_flow_action=2
+      netdev_mode=1 tx_test=0 tx_auto_reply=0 diag=1 diag_ms=0
+  P1A=1 (P5 static port0 TX test):
+      ... netdev_mode=0 tx_port=0 tx_test=8 tx_delay_ms=10000 tx_auto_reply=1
+      src_mac=20:78:52:c9:7d:37 board_ip=192.168.1.77 host_ip=192.168.1.100 diag=1 diag_ms=0
+  P5_OVERRIDE takes highest precedence; P2_EXTRA default max_pkts=0; GO_AFTER_LPORT supported.
+  Host capture still p188_arp.ps1; outputs logs/p189-*; LOADED_MARKER "m3-2026-12-30-p189 loaded".
+  py_compile OK.
+NOT TESTED ON BOARD AT BUILD TIME. p188/p189 board results are pending board-b1.

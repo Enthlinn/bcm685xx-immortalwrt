@@ -1,0 +1,126 @@
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -284,6 +284,55 @@
+ union bpf_attr;
+ struct skb_ext;
+ struct ts_config;
++struct blog_t;
++
++/*
++ * BGW320/BCM6858 mainline port compatibility definitions.
++ * These were added by the Broadcom 4.1 kernel patches; the source-only
++ * driver port keeps the same names so vendor code compiles unchanged.
++ */
++typedef void (*RecycleFuncP)(void *nbuff_p, unsigned long context, uint32_t flags);
++#define SKB_DATA_RECYCLE	(1 << 0)
++#define SKB_RECYCLE		(1 << 1)
++#define SKB_DATA_NO_RECYCLE	(~SKB_DATA_RECYCLE)
++#define SKB_NO_RECYCLE		(~SKB_RECYCLE)
++#define SKB_RECYCLE_NOFREE	(1 << 2)
++#define SKB_RECYCLE_FPM_DATA	(1 << 3)
++#define SKB_RNR_FLOOD		(1 << 4)
++#define SKB_BPM_PRISTINE	(1 << 5)
++
++typedef union wlFlowInf {
++	uint32_t u32;
++	union {
++		union {
++			struct {
++				uint32_t is_ucast:1;
++				uint32_t wl_prio:4;
++				uint32_t nic_reserved1:11;
++				uint32_t nic_reserved2:8;
++				uint32_t wl_chainidx:8;
++			};
++			struct {
++				uint32_t overlayed_field:16;
++				uint32_t ssid_dst:16;
++			};
++		} nic;
++		struct {
++			uint32_t is_ucast:1;
++			uint32_t wl_prio:4;
++			uint32_t flowring_idx:10;
++			uint32_t dhd_reserved:13;
++			uint32_t ssid:4;
++		} dhd;
++	} ucast;
++	struct {
++		uint32_t is_ucast:1;
++		uint32_t wl_prio:4;
++		uint32_t flowring_idx:10;
++		uint32_t mcast_reserved:1;
++		uint32_t ssid_vector:16;
++	} mcast;
++} wlFlowInf_t;
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+ struct nf_bridge_info {
+@@ -606,6 +655,8 @@
+ 	};
+ 	unsigned int	gso_type;
+ 	u32		tskey;
++	/* BCM6858/BCM port compatibility (4.1 KF NBUFF) */
++	__u8		*dirty_p;
+ 
+ 	/*
+ 	 * Warning : all fields before dataref are cleared in __alloc_skb()
+@@ -1103,6 +1154,30 @@
+ 	/* only usable after checking ->active_extensions != 0 */
+ 	struct skb_ext		*extensions;
+ #endif
++#ifdef __KERNEL__
++	/*
++	 * BCM6858 mainline-port compatibility fields (4.1 BCM KF NBUFF/BLOG).
++	 * Kept at the end so all standard sk_buff offsets stay untouched.
++	 */
++	union {
++		u32			recycle_and_rnr_flags;
++		u32			recycle_flags;
++	};
++	void			*fkbInSkb;
++	struct blog_t		*blog_p;
++	wlFlowInf_t		wl;
++	void			*queue;
++	RecycleFuncP		recycle_hook;
++	union {
++		unsigned long	recycle_context;
++		struct sk_buff	*next_free;
++		u32		fpm_num;
++	};
++	unsigned char		*clone_wr_head;
++	unsigned char		*clone_fc_head;
++	__u16			pktc_flags;
++	unsigned char		pktc_cb[16];
++#endif
+ };
+ 
+ /* if you move pkt_type around you also must adapt those constants */
+--- /tmp/k6139orig2/linux-6.18.69/include/linux/netdevice.h	2026-12-19 20:48:43.000000000 +0800
++++ linux-6.18.69/include/linux/netdevice.h	2026-12-20 23:23:00.776281622 +0800
+@@ -2112,6 +2112,15 @@
+  *	moves out.
+  */
+ 
++/* BCM6858 mainline-port compatibility (4.1 CONFIG_BCM_KF_NETDEV_PATH). */
++struct netdev_path {
++	struct net_device *next_dev;
++	int refcount;
++	unsigned int hw_port;
++	unsigned int hw_port_type;
++	unsigned int hw_subport_mcast_idx;
++};
++
+ struct net_device {
+ 	/* Cacheline organization can be found documented in
+ 	 * Documentation/networking/net_cachelines/net_device.rst.
+@@ -2594,6 +2603,9 @@
+ 
+ 	struct hwtstamp_provider __rcu	*hwprov;
+ 
++	/* BCM6858/BCM port compatibility (4.1 KF NETDEV_PATH) */
++	struct netdev_path path;
++
+ 	u8			priv[] ____cacheline_aligned
+ 				       __counted_by(priv_len);
+ } ____cacheline_aligned;

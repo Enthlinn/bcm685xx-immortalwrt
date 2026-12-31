@@ -1,0 +1,128 @@
+p179 build record (DP3b steady-state DA/FWD path: multi static ARL via arl_add_extra CSV,
+multicast/broadcast ARL entries via arl_mcast_fwd, optional arl_del_mac; all new params default OFF)
+Date: 2026-12-26 (Asia/Shanghai)
+TAG selection: p179 (checked port/owrt-test/, /mnt/c/tftproot/ (p172..p178 used by board-b1,
+  no p179), port/owrt-test/logs/ and port/xrdp/logs/: no p179 / k618p179 artifact existed before
+  writing. p179 was collision-free. No existing p152/p155/p171 artifact was modified; p171 ELF/DTB
+  and p171_run.py remain untouched. No /mnt/c/tftproot write; no board/serial/HA/TFTP access.)
+
+Source (gen-src/ NOT modified):
+- port/xrdp/xrdp_m3_probe_main.c sha256 fab8f87faf06b383ae34581d816559e5b7b938374dfae9f048af42e61fdd0a88
+- port/xrdp/xrdp_m3_netdev.c     sha256 ed884e2f8204e68a8163c038f4576d275d20b3a1c89a9e93cec04ceaf77c8dff
+  (identical to p171)
+- port/xrdp/xrdp_m3_netdev.h     sha256 1b2806b0fc7a5e6b810eb767c94d0721df76bb76c73918f652ad79be281839ed
+  (identical to p171)
+- port/xrdp/Makefile             sha256 91bf2e93976db6716015403613843dfa76ba89d9f489e88a4fee1e88b13e9aac
+  (unchanged; XRDP_BUILD_M3=1 two-object build as p171)
+
+Changes (see docs/plans/M8-dp3b-design.md for full details/parameter table/line map):
+- main.c 98: XRD_M3_VERSION "m3-2026-12-26-p179".
+- main.c 349-357: new params arl_add_extra="" (charp), arl_mcast_fwd=0 (int),
+  arl_del_mac="" (charp) + MODULE_PARM_DESC.
+- main.c 740-742: M3_ARL_TRACK_MAX 256 -> 512; M3_ARL_EXTRA_MAX 16; M3_ARL_DEL_MAX 16.
+- main.c 899-920: struct xrdp_m3_arl_static_req / xrdp_m3_arl_del_req; g_arl_static_armed,
+  g_arl_extra[16]/g_arl_extra_cnt, g_arl_del[16]/g_arl_del_cnt, 128-byte summaries,
+  g_arl_add_fail/g_arl_del_err atomics.
+- main.c 2785-2794: DIAG ARL cfg line appended after existing fields:
+  ` extra=%u mcast_fwd=%d keep=%u keep_max=%u add_fail=%d del_err=%d`
+  (all pre-existing fields keep original order/names; keep=tracked count so far,
+  keep_max=512).
+- main.c 2969-3208: strict CSV helpers: parse_dec (digits only, bound-checked),
+  parse_mac_tok (exactly 17 chars xx:xx:xx:xx:xx:xx, hex case-insensitive),
+  csv_summary, parse_extra (1..16 entries, 5 fields max, defaults from
+  arl_add_vid/vport/sa_action/da_action, rejects empty/extra/trailing/out-of-range
+  with -EINVAL + pr_err reason), parse_del (1..16 entries mac[:vid]).
+- main.c 3210-3273: parse_params validates arl_mcast_fwd in {0,1}, calls
+  parse_extra/parse_del, fills summaries, computes g_arl_static_armed;
+  existing arl_add_mac/arl_add_vid/vport/sa_action/da_action/arl_learn parsing unchanged.
+- main.c 3533: cleanup summary printed when tracked entries n || errs ||
+  g_arl_static_armed (so static/extra/mcast/del-only loads still print
+  `ARL exit cleanup: tracked=.. removed=.. errors=..`); cleanup logic itself unchanged.
+- main.c 3542-3653: new xrdp_m3_arl_apply_static(): (1) arl_del_mac find ->
+  drv_hash_rule_remove_index (logs `ARL del: tag=del ... op=absent|remove|find_err|remove_err
+  rc= match= idx=`), (2) single arl_add_mac via xrdp_m3_arl_write(..., "static") unchanged,
+  (3) extra entries via xrdp_m3_arl_write(..., "static1".."static16"), (4) arl_mcast_fwd=1
+  auto-adds ff:ff:ff:ff:ff:ff (tag=mcast), 01:00:5e:00:00:00 (tag=mcast2),
+  33:33:00:00:00:00 (tag=mcast3) with vid=arl_add_vid, vport=arl_add_vport, sa=da=0 (FWD).
+  Every failure only increments g_arl_add_fail/g_arl_del_err and logs pr_err; never panics
+  or aborts init. All writes reuse xrdp_m3_arl_write() (same `ARL add: tag=.. op=add|modify
+  rc= match= idx= ext= rd= rd_ok=` log line and track-add).
+- main.c 3937-3938: xrdp_m3_init_flow_vport() tail calls apply_static when g_arl_static_armed.
+- main.c 10238-10268: module loaded line appended after nd_name:
+  ` arl_add_extra=%s arl_add_extra_cnt=%u arl_mcast_fwd=%d arl_del_mac=%s`
+  (full CSV if <128 chars else `<NB>` length summary).
+- main.c 10635: xrdp_m3_arl_cleanup_tracked() call on exit unchanged (removes only entries
+  added this load incl. static/extra/mcast/learned; pre-existing entries persist).
+- phy_scan guard `DIAG phy_scan skipped: lport_ports=0` retained at main.c 6541.
+- keep-list: M3_ARL_TRACK_MAX raised 256 -> 512 = 16 extra + 3 mcast + 1 static + 256
+  learned + margin; g_arl_track still keyed by (mac,vid) dedup; tracked entries written
+  with track=true go through existing xrdp_m3_arl_track_add().
+
+Default equivalence with p171 (default arl_add_extra="" arl_mcast_fwd=0 arl_del_mac=""):
+- arl_add_mac single-entry write path: identical call (mac, vid, vport, sa, da, true,
+  true, "static") at same init point; same failure pr_err text; only additive diag counters
+  and the required DIAG/loaded line appended fields differ.
+- arl_learn, vport_sa/da_miss, phy_scan guard, netdev paths unchanged.
+- p179_run.py body byte-identical to p171_run.py except p171->p179 / P171->P179 and new
+  DP3b header comments; P1..P5 default values identical to p155/p171.
+
+Build (linux-6.18.69 out-of-tree module, incremental, main.c only):
+- command: PATH=<toolchain>/bin:$PATH make -C <linux-6.18.69> ARCH=arm64
+  CROSS_COMPILE=aarch64-openwrt-linux-musl- M=/home/enthlinn/BGW320/port/xrdp
+  MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 modules
+  (port/xrdp/modules.order moved aside before make, restored byte-identically after:
+  sha256 ee7e0f27674dc9f27f23112b9f1d4d4df92f4bc423cf741d3c3bc29c298e7400)
+- toolchain: immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin
+  (STAGING_DIR unset => same pre-existing gcc env warning as p171)
+- BUILD_RC=0; log: port/xrdp/logs/m3-build-p179.log 36 lines, sha256
+  ceac3048cae55f9146642adb1b63c9fa6d6c7e7262c337beb7c6f42e5e392942
+  (identical byte-for-byte to m3-build-p171.log: same 36-line single-object rebuild output)
+- warnings in xrdp_m3_probe_main.c = 0 (only pre-existing warnings from included
+  vendor/bdmf_system_common.h and gen-src/access_macros.h inside main.c TU, same as p171);
+  xrdp_m3_netdev.c not recompiled; modpost only expected missing MODULE_DESCRIPTION().
+- unresolved=0 (all undefined symbols resolve to kernel/vendor exports); nm -u count:
+  140 (p171 138; +memchr +strchr from new CSV parsing), saved at
+  port/xrdp/logs/p179-nm-u.txt sha256 52517466c945043aed05d70058a7421f128979e585fc28efbc1f8261ff7a414f
+- modinfo: name=xrdp_m3_probe, vermagic=6.18.69 SMP mod_unload aarch64,
+  depends=bcm_lport_phys,bcm_support_probe,bdmf_probe,
+  softdep=pre: bcm_support_probe bdmf_probe bcm_lport_phys, license=GPL;
+  new param symbols present (arl_add_extra, arl_mcast_fwd, arl_del_mac).
+
+Module sizes and strip:
+- unstripped (kept): port/xrdp/m3-build/xrdp_m3_probe.ko size 6669296 sha256
+  7ce5d601e1353c1de6dc0b42fd4ba83dea547ba7f8b8bc6fbd502841129bcff0
+- strip: aarch64-openwrt-linux-musl-strip --strip-debug (same as p171)
+- stripped/embedded: port/xrdp/xrdp_m3_probe.ko size 1643704 sha256
+  c13d02021a341770a377511619dd0c5e890e245b237af0ac315c62f0f977341f
+  (section sizes: text=0x5cf68=380776, data=0x30220=197152, bss=0x834d=33613)
+- p171 stripped ko was 1636240 bytes; delta +7464 bytes (DP3b code + params + strings).
+
+Repack (repack_m3.py, base k618p152.elf, dest lib/modules/6.18.69/xrdp_m3_probe.ko):
+- base ELF sha256 0e3747588d0c370dacada62076ea9b40a026d4f14a6ae9c2a04aff347b53faed (unchanged)
+- base archive entries=795 raw=31534588 padded=31534592
+- new archive entries=795 raw=26722276 padded=26722304 (no entries added/removed; only
+  the embedded xrdp_m3_probe.ko replaced)
+- capacity 31570436, used 26722304, slack 4848132 bytes (p171 slack 4855300; -7168 padded)
+- __initramfs_size 31534592 -> 26722304 at offset 42147168; post-initramfs preserved 1274528 bytes
+- verification: ELF prefix OK; cpio entries OK; post-initramfs bytes OK
+- embedded xrdp_m3_probe.ko readback from k618p179.elf: size 1643704,
+  sha256 c13d02021a341770a377511619dd0c5e890e245b237af0ac315c62f0f977341f == stripped ko sha
+  (independent repack_m3 parse_cpio readback match=True)
+
+Artifacts / checksums:
+- port/owrt-test/k618p179.elf size 43425800 sha256
+  0c172864a1fad839da60ad0f331ffcd0632d21468044f276f2266db9a0bec0a6
+- port/owrt-test/k618p179.dtb size 7665 sha256
+  621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15 (copy of k618p152.dtb)
+- port/owrt-test/p179_run.py (copied from p171_run.py; TAG=p179; markers P179/p179;
+  P1..P5 defaults identical to p171; python3 -m py_compile OK; DP3b P5 recommendation
+  lines in header)
+- port/owrt-test/p179-build.txt (this file)
+- docs/plans/M8-dp3b-design.md (parameter table, line map, default equivalence, risks,
+  board-b1 recommended tests/observations)
+- port/xrdp/xrdp_m3_probe_main.c sha256
+  fab8f87faf06b383ae34581d816559e5b7b938374dfae9f048af42e61fdd0a88
+- logs: port/xrdp/logs/m3-build-p179.log sha256 ceac3048...392942;
+  port/xrdp/logs/p179-nm-u.txt sha256 52517466...7a414f
+- No /mnt/c/tftproot write performed; no board access, no serial/HA/TFTP. p152/p155/p171
+  artifacts unchanged.

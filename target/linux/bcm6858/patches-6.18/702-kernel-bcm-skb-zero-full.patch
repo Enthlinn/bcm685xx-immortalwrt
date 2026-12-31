@@ -1,0 +1,47 @@
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -367,7 +367,7 @@
+ 		skbs[i] = nc->skb_cache[base + i];
+ 
+ 		kasan_mempool_unpoison_object(skbs[i], cache_size);
+-		memset(skbs[i], 0, offsetof(struct sk_buff, tail));
++		memset(skbs[i], 0, sizeof(struct sk_buff));
+ 	}
+ 
+ 	nc->skb_count -= n;
+@@ -434,7 +434,7 @@
+ 	if (unlikely(!skb))
+ 		return NULL;
+ 
+-	memset(skb, 0, offsetof(struct sk_buff, tail));
++	memset(skb, 0, sizeof(struct sk_buff));
+ 	data = __slab_build_skb(data, &size);
+ 	__finalize_skb_around(skb, data, size);
+ 
+@@ -486,7 +486,7 @@
+ 	if (unlikely(!skb))
+ 		return NULL;
+ 
+-	memset(skb, 0, offsetof(struct sk_buff, tail));
++	memset(skb, 0, sizeof(struct sk_buff));
+ 	__build_skb_around(skb, data, frag_size);
+ 
+ 	return skb;
+@@ -547,7 +547,7 @@
+ 	if (unlikely(!skb))
+ 		return NULL;
+ 
+-	memset(skb, 0, offsetof(struct sk_buff, tail));
++	memset(skb, 0, sizeof(struct sk_buff));
+ 	__build_skb_around(skb, data, frag_size);
+ 
+ 	return skb;
+@@ -698,7 +698,7 @@
+ 	 * actually initialise below. Hence, don't put any more fields after
+ 	 * the tail pointer in struct sk_buff!
+ 	 */
+-	memset(skb, 0, offsetof(struct sk_buff, tail));
++	memset(skb, 0, sizeof(struct sk_buff));
+ 	__build_skb_around(skb, data, size);
+ 	skb->pfmemalloc = pfmemalloc;
+ 

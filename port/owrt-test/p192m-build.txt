@@ -1,0 +1,39 @@
+p192m build record (all-port netdev overlay variant of p192; no module recompile)
+Date: 2026-12-31
+Tag: p192m
+Purpose: all-port (lport0..4) netdev + per-port TX setup using phy_init=0/phy_poll=0 fast overlay; same p192 module/version m3-2026-12-31-p192
+Base image: port/owrt-test/k618p190.elf sha256 9ebb17358d7ab3338b52a0eae065561bd59a1696c499628b3519cedbd960a66f
+DTB:       port/owrt-test/k618p192m.dtb = k618p190.dtb = k618p192.dtb
+           sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5 md5 3e9ecab17c3cfdecfec12f151f0342bc (7661 B)
+Embedded module override:
+  lib/modules/6.18.69/xrdp_m3_probe.ko  port/xrdp/xrdp_m3_probe.p192.ko
+     1679416 B sha256 d02b4467a74a215bd118150b683c31503bac8b0fc4098abccedf89e7ac4f2767
+  lib/modules/6.18.69/bcm_lport_phys.ko port/owrt-test/bcm_lport_phys.p191.ko
+     1735840 B sha256 ab17a5c4b8701a276072c271fda3a61b740975ba6512d23928f67cb21c55ba4a
+Overlay: port/owrt-test/p192m_overlay (copy of p190_overlay with only etc/modules.d/60-xrdp-m3 changed)
+  etc/modules.d/60-xrdp-m3 143 B sha256 5d2d839b30f1d9863495253739a76e1580fada341de0ff443a0669d61f262b0c
+    bcm_lport_phys
+    xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x1f nd_lport_mask=0x1f phy_init=0 phy_poll=0 link_cfg=1 netdev_mode=1 diag=0
+  etc/board.d/02_network 839 B sha256 8f4acca58626d032bcbf678fd2f07b60fb758535365cba64d867ce5c68bbc631 (raw-identical to p190)
+  diff vs p190_overlay: only the xrdp_m3_probe params line (lport_ports/nd_lport_mask 0x13->0x1f, phy_init 1->0, phy_poll 60->0, dropped phy_poll_interval_ms/phy_wait_ms; link_cfg stays 1)
+  why link_cfg=1 is safe with phy_init=0: xrdp_m3_phy_bringup() returns early and xrdp_m3_phys[0..4] stay NULL; xrdp_m3_lport_bringup() then logs "LINKCFG port=N skipped: no PHY handle (phy_init=0)" for each port and never calls xrdp_m3_link_cfg_retry()/xrdp_m3_phy_watch_start(); no 30s wait, no PHY polling, no MDIO spam.
+
+Output: port/owrt-test/k618p192m.elf 43,425,800 B
+        sha256 dcb7f26f1af55dda6c51060e05e648e389a8d7081d010243d8cf661a7180a75e
+        md5    09a1ac9252b8c46d72e1bbb0bc85a5a2
+Output: port/owrt-test/k618p192m.dtb 7,661 B (same bytes as p192.dtb)
+        sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+        md5    3e9ecab17c3cfdecfec12f151f0342bc
+Archive: entries=801 real=800 raw=28735832 padded=28736000 slack=2834436
+  vs p192: 797/800 entries raw-identical; only content change is etc/modules.d/60-xrdp-m3 (187 -> 143 B); xrdp/lport ko data identical to p192 (cpio headers/inode/mtime differ for the 3 replaced entries)
+  readback xrdp ko  : 1679416 B sha256 d02b4467... matches_input=True
+  readback lport ko : 1735840 B sha256 ab17a5c4... matches_input=True
+  readback 60-xrdp-m3: 143 B sha256 5d2d839b... matches_input=True
+  readback 02_network: 839 B sha256 8f4acca5... raw-identical to p190
+Build script: port/owrt-test/p192m_build.py
+Repack log: port/owrt-test/logs/p192m-repack.log (sha256 2fab5af96010a10ddcb3305936a00461f19fbe8330fe7631b6030a5f2cae41f2)
+No module recompile; no .ko changed; no eMMC/TFTP/board access.
+Unchanged verified: k618p190.elf/dtb, k618p190w.elf, k618p191.elf/dtb, k618p192.elf (md5 431491b390d7bada198f4aea35ad4b38) / k618p192.dtb, bcm_lport_phys.p191.ko, xrdp_m3_probe.p192.ko
+Expected boot logs (board-b1): lport_ports=0x1f, mac_dev_add for 0..4, LPORT bring-up done enabled=5, 5x "tx: ready port=0..4 vport=1..5 qm_q=160..164", 5x "LINKCFG port=0..4 skipped: no PHY handle (phy_init=0)", tx: netdev setup mask=0x1f ready_mask=0x1f, netdev register m3lan0..m3lan4, stage3 complete, debugfs ready. No "PHY bring-up start" / "PHY port=... poll" lines.
+Note: 02_network still binds LAN to "m3lan0 m3lan1 m3lan4" (p190 unchanged); m3lan2/m3lan3 are created but not in the LAN bridge. Port4 EXT3 PHY firmware is not loaded with phy_init=0; carrier/link may stay down, but mac/TX flow setup and netdev creation are completed for all 5.
+Runner: use p192_run.py unchanged (LOADED marker m3-2026-12-31-p192 loaded; TAG override p192m if desired); no overlay path is read by the runner.

@@ -1,0 +1,1 @@
+obj-m := ffc.o

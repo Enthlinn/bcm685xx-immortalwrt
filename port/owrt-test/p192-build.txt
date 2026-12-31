@@ -1,0 +1,60 @@
+p192 build record (DP4-TX debugfs TX injection + FPM/BBH counters)
+Date: 2026-12-31
+Module version: m3-2026-12-31-p192
+Tag: p192
+Base image: port/owrt-test/k618p190.elf sha256 9ebb17358d7ab3338b52a0eae065561bd59a1696c499628b3519cedbd960a66f
+Base dtb:   port/owrt-test/k618p190.dtb sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+Lport ko:   port/owrt-test/bcm_lport_phys.p191.ko sha256 ab17a5c4b8701a276072c271fda3a61b740975ba6512d23928f67cb21c55ba4a (reused, unchanged from p191)
+Overlay:    p190 overlay kept raw-identical; NO p192 overlay needed (no new module params; netdev_mode=1 already in 60-xrdp-m3)
+Source:     port/xrdp/xrdp_m3_probe_main.c sha256 1f22a0e3fc826e66282fa50d1ad1756abba8e28662486b97b7ca55730d082dd9b (11733 lines)
+Changed:    port/xrdp/xrdp_m3_probe_main.c only (plus p192_build.py / p192_run.py / docs/plans/M8-dp4-code.md)
+Not changed: gen-src/, work/m9-build/, p152..p191 artifacts, p190 overlay
+
+Changes (line map):
+- main.c:101         version m3-2026-12-31-p192
+- main.c:1322-1340   txp fields alloc_fail/db_err/free_fail; global atomics; tx_frame_lock; debugfs state
+- main.c:2055-2193   xrdp_m3_tx_frame_port(): spin_lock_irqsave around FPM alloc/copy/desc/doorbell/free; failure counters; same descriptor semantics as p191
+- main.c:2399-2490   FPM snapshot/format + read-only m9_tx_fpm (0444)
+- main.c:2490-2696   m9_tx_test write (0200): port[0..4] count[1..1000] len[60..1522] batches[1..1000], count*batches<=100000; ARP request frames; before/after SW/BBH_TX/FPM deltas
+- main.c:2708-2748   debugfs init/exit (/sys/kernel/debug/xrdp_m3)
+- main.c:11526-11540 init wiring (only stage=3 && netdev_mode=1)
+- main.c:11581       exit cleanup
+- main.c:11684       tx exit per-port/FPM stats
+
+Build:
+  BUILD_RC=0
+  main.c warnings=0
+  modpost unresolved=0 (only existing "WARNING: modpost: missing MODULE_DESCRIPTION() in xrdp_m3_probe.o")
+  build log: port/owrt-test/logs/p192-m3-build.log (35 lines, sha256 8f5847448c0982248739d620ce59857af6325c306cdb85a720b39ffd8ea9ebf3)
+  unstripped: port/xrdp/m3-build/xrdp_m3_probe.ko 6,758,096 B sha256 9990669c937aa60501ed25b05d84b6f5d23dc93d3e5159fa8d84f7ece6a240fa
+  strip: aarch64-openwrt-linux-musl-strip --strip-debug
+  stripped: port/xrdp/xrdp_m3_probe.p192.ko 1,679,416 B sha256 d02b4467a74a215bd118150b683c31503bac8b0fc4098abccedf89e7ac4f2767
+            (copied to port/xrdp/xrdp_m3_probe.ko as latest)
+  size (stripped): text=616177 data=198074 bss=33909 dec=848160
+  nm -u: 149 lines, port/xrdp/logs/p192-nm-u.txt sha256 0dd802d7a6af448a32ca1fccc60f74bf458454bb802b9545bd8263c874feb4cc
+         debugfs_create_dir / debugfs_create_file_full / debugfs_remove all exported by vmlinux (Module.symvers)
+  modinfo: depends=bcm_lport_phys,bcm_support_probe,bdmf_probe; vermagic 6.18.69 SMP mod_unload aarch64; existing params only (no new params)
+
+Repack: port/owrt-test/p192_build.py (RC=0, refuses overwrite)
+  output: port/owrt-test/k618p192.elf 43,425,800 B
+          sha256 70f7f1df717789a0eb79721e59f288492fd2075d678619f89af08d071212a360
+          md5    431491b390d7bada198f4aea35ad4b38
+  output: port/owrt-test/k618p192.dtb 7,661 B (copy of k618p190.dtb)
+          sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+          md5    3e9ecab17c3cfdecfec12f151f0342bc
+  archive: entries=801 real=800 raw=28735876 padded=28736000 slack=2834436
+  embedded xrdp ko readback: 1,679,416 B sha256 d02b4467... matches=True
+  embedded lport ko readback: 1,735,840 B sha256 ab17a5c4... matches=True
+  60-xrdp-m3 raw-identical; params: stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0
+  Earlier images verified unchanged: k618p190.elf/dtb, k618p190w.elf, k618p191.elf/dtb, bcm_lport_phys.p191.ko
+
+Runner: port/owrt-test/p192_run.py (based on p189_run.py)
+  TAG default p192; LOADED marker m3-2026-12-31-p192 loaded
+  markers P189* renamed P192*; GO_AFTER_LPORT/P2_EXTRA/P5_OVERRIDE retained; GO_AFTER_LPORT optional
+  added DBG_TX_CMD='port [count [len [batches]]]' -> writes /sys/kernel/debug/xrdp_m3/m9_tx_test after stage3 complete
+  added DBG_FPM_READ=1 (default) -> cats m9_tx_fpm before/after to logs/<TAG>-fpm-before.txt / -after.txt
+  example: DBG_TX_CMD='1 10 60' python3 p192_run.py
+  py_compile OK
+
+Tftproot: NOT copied by dp3b (board-b1/lead handles delivery)
+Unverified: p192 not yet run on board; debugfs write path, BBH_TX counter delta semantics, port0 injection under lan=1/flow=1, concurrent/high-rate FPM exhaustion pending board test.

@@ -1,0 +1,158 @@
+# p154 build record — COEX E1 lean ELF (plan A)
+
+Build time: 2026-12-26 19:37 +08:00
+Builder: coex-build (offline only; no board/ssh/serial/TFTP service/HA/port make)
+Build script: `port/owrt-test/p154_build.py` (uses `repack_m3.py` helpers read-only)
+Logs: `port/owrt-test/logs/p154-repack.txt`, `port/owrt-test/logs/p154-independent-verify.txt`
+
+## 1. TAG check
+
+- Before build: no `port/owrt-test/k618p154.*`, no `/mnt/c/tftproot/k618p154.*` → **p154 free**, used p154.
+- Old p140–p153 ELF/dtb not modified; base p152 sha256 re-checked unchanged after build.
+- Script refuses to overwrite if any p154 output exists (no `--force`).
+
+## 2. Base
+
+- `port/owrt-test/k618p152.elf`
+  - size 43,425,800 B; sha256 `0e3747588d0c370dacada62076ea9b40a026d4f14a6ae9c2a04aff347b53faed`
+  - entries 795 (794 files/links + `TRAILER!!!`), raw 31,534,588 B, padded/`__initramfs_size` 31,534,592 B, capacity 31,570,436 B, slack 35,844 B
+  - contains `lib/modules/6.18.69/xrdp_m3_probe.ko` 6,456,016 B sha256 `31277ec52b1ed42af6b936d1a9b9b63bb7b08c9e2782f946a4c56db846e4b6e5` (same as p152 record; feed default 2048, PH2 code)
+- `port/owrt-test/k618p152.dtb`
+  - size 7,665 B; sha256 `621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15`
+
+## 3. Removed entries (all existed exactly once in p152; none duplicated)
+
+| cpio entry | size (B) | raw record (B) | mode | ino | sha256 of data |
+|---|---:|---:|---|---:|---|
+| `usr/lib/libcrypto.so.3` | 4,969,440 | 4,969,576 | 0100644 | 1400 | `e35cb34b5a3adb82fb84d1a70ebd1cc52b9347cedb58869d762e806ff2b3d5e2` |
+| `usr/lib/libssl.so.3` | 1,095,460 | 1,095,592 | 0100644 | 1423 | `83de8499660b6a704eac4b51436fa5fccbf4425753318aee9167dc002308e4b2` |
+| `opt/wifi/native/bin/hostapd` | 514,281 | 514,424 | 0100755 | 1253 | `7c8c24bd7556be870bf1be80797ca115d6dcb7df22c2f44a5915c97bc0b6c6c3` |
+| `opt/wifi/native/bin/wpa_supplicant` | 473,337 | 473,488 | 0100755 | 1255 | `0dc223d555de96a03a08810004e8c873a09781d3f7d09d8b4562506ad314c9b8` |
+| `opt/wifi/native/bin/hostapd_cli` | 45,155 | 45,300 | 0100755 | 1254 | `eec2454ccc666fddafb997a359cd9b44139838c65a627a87f77a9c6a435800b3` |
+| `usr/sbin/dropbear` | 238,787 | 238,916 | 0100755 | 1457 | `c76454fbdde008c6215e9ee59d953d00c85d1ca8d6a053bc8373856dd7b77729` |
+| **sum** | **7,336,460** | **7,337,296** | | | |
+
+## 4. Added entries (both inserted before `TRAILER!!!`, after all kept entries)
+
+Source paths and hashes (both `files/` and `build_dir/.../root-bcm6858/` copies verified identical):
+
+| cpio entry | source file(s) | size (B) | data sha256 | raw record (B) |
+|---|---|---:|---|---:|
+| `lib/modules/6.18.69/dhd.ko` | `immortalwrt/files/lib/modules/6.18.69/dhd.ko` AND `immortalwrt/build_dir/target-aarch64_cortex-a53_musl/root-bcm6858/lib/modules/6.18.69/dhd.ko` | 6,357,776 | `d77e25da021e0cb6df14330953082297db88a59e0c867e15d2c34357a235f7e8` | 6,357,916 |
+| `lib/modules/6.18.69/gbpmdiag.ko` | `immortalwrt/files/lib/modules/6.18.69/gbpmdiag.ko` AND `immortalwrt/build_dir/target-aarch64_cortex-a53_musl/root-bcm6858/lib/modules/6.18.69/gbpmdiag.ko` | 44,640 | `590f1104c5cbc71f0c442e2aa495fc9fddab28c8ca7370b6d59a6b65d42dd3dc` | 44,784 |
+| **sum** | | **6,402,416** | | **6,402,700** |
+
+New cpio metadata: mode `0100664`, uid/gid 0, nlink 1, mtime `1797328469` (same convention as p152 `xrdp_m3_probe.ko` and p65 `dhd.ko`/`gbpmdiag.ko`), ino 1517 (`dhd.ko`) and 1518 (`gbpmdiag.ko`) = p152 max ino 1516 + 1/+2 (unique).
+
+Module metadata (`modinfo`):
+- `dhd.ko`: name `dhd`, vermagic `6.18.69 SMP mod_unload aarch64`, license `GPL and additional rights`, `depends: bcm_support_probe`, alias `pci:v000014E4d*sv*sd*bc02sc80i*`; has params `dhd_mac_base:charp`, etc.
+- `gbpmdiag.ko`: name `gbpmdiag`, vermagic `6.18.69 SMP mod_unload aarch64`, license `GPL`, `depends: bcm_support_probe`.
+- Both are aarch64 ELF relocatable `.ko` with debug_info (unstripped).
+
+## 5. modules.d / modules-boot.d check (unchanged from p152)
+
+- `etc/modules.d/40-bcm6858-drivers` (29 B) raw-identical to p152, content exactly:
+  ```
+  bcm_support_probe
+  bdmf_probe
+  ```
+- No enet/rdpa auto-load entries in `/etc/modules.d` or `/etc/modules-boot.d`. Full `modules.d` list: `02-crypto-hash`, `09-crypto-sha1`, `40-bcm6858-drivers`, `lib-crc-ccitt`, `macvlan`, `mppe`, `nf-*`, `nft-*`, `ppp`, `pppoe`.
+- `etc/modules-boot.d` only contains symlink `02-crypto-hash -> ../modules.d/02-crypto-hash`.
+- Boot logs from earlier images (e.g. `port/owrt-test/logs/p126-insmod-dmesg.txt`) show `kmodloader` loads `/etc/modules-boot.d/*` at ~4.9 s and `/etc/modules.d/*` at ~17–18 s; p152 postcheck showed `bcm_support_probe` and `bdmf_probe` loaded without manual insmod. p154 keeps this unchanged, so E1 group (a) should start with `bcm_support_probe` + `bdmf_probe` only (no enet/rdpa), and `dhd.ko`/`gbpmdiag.ko` are **not** auto-loaded (manual `insmod` only).
+
+## 6. p154 archive metrics / capacity
+
+| metric | p152 (base) | p154 (new) |
+|---|---:|---:|
+| cpio entries (incl. TRAILER) | 795 | 791 |
+| cpio entries (real) | 794 | 790 (788 kept + 2 added) |
+| raw | 31,534,588 | 30,599,992 |
+| padded / `__initramfs_size` | 31,534,592 | 30,600,192 |
+| capacity (`SIZE_OFF - CPIO_START`) | 31,570,436 | 31,570,436 |
+| slack | 35,844 | **970,244** |
+| ELF file size (fixed) | 43,425,800 | 43,425,800 |
+
+- `__initramfs_size` at payload offset 42,147,168: `31,534,592 -> 30,600,192`.
+- Hard cap satisfied: raw 30,599,992 ≤ 31,570,436; padded 30,600,192 ≤ 31,570,436; slack **970,244 B** (~947.5 KiB).
+- Slack note: ~970 KB (slightly below a decimal 1 MB), not ~1,003,108 B estimated in wifi-prep §4.3 from p140. Reasons: p152 base slack is 35,844 B (vs p140 69,064 B, -33,220 B), added raw records add 284 B of header/padding overhead beyond data bytes, and 512-B trailer padding grows from 4 B to 200 B (-196 B). All 6 plan-A entries were still deleted; no extra entries were removed. Hard constraint has ~948 KiB margin.
+
+## 7. Verification output
+
+From `port/owrt-test/logs/p154-repack.txt`:
+```
+ELF prefix OK
+kernel prefix OK
+cpio entries OK
+post-initramfs bytes OK
+no shadowed/duplicate names OK
+OK
+new archive: entries=791 raw=30599992 padded=30600192 capacity=31570436 slack=970244
+__initramfs_size: 31534592 -> 30600192 (offset 42147168)
+post-write verification: ELF prefix OK; cpio entries OK; post-initramfs bytes OK
+```
+Independent re-parse (`logs/p154-independent-verify.txt`):
+```
+entries: p152=795 (real 794) -> p154=791 (real 790)
+raw: p152=31534588 -> p154=30599992; padded: 31534592 -> 30600192; slack=970244
+ELF prefix identical to base: True
+kernel prefix identical to base: True
+post-initramfs identical to base: True
+trailer raw identical: True
+archive order = base kept order + 2 modules: True
+name uniqueness: True
+kept_entries=788; removed=6; new=2; kept_modified=0
+lib/modules/6.18.69/xrdp_m3_probe.ko PRESENT 6456016 31277ec52b1ed42af6b936d1a9b9b63bb7b08c9e2782f946a4c56db846e4b6e5
+lib/modules/6.18.69/dhd.ko PRESENT 6357776 d77e25da021e0cb6df14330953082297db88a59e0c867e15d2c34357a235f7e8
+lib/modules/6.18.69/gbpmdiag.ko PRESENT 44640 590f1104c5cbc71f0c442e2aa495fc9fddab28c8ca7370b6d59a6b65d42dd3dc
+lib/modules/6.18.69/bcm_support_probe.ko PRESENT 146504 95132b2831434a2eea4e66cbce225a5f6f245add241c8398e5da630541ef7c97
+lib/modules/6.18.69/bdmf_probe.ko PRESENT 340160 4c64f9b2d34c8f766c86297eac7b41fe9e4a24a52ba43f197e1ec19c47929a32
+lib/modules/6.18.69/bcm_lport_phys.ko PRESENT 1703504 b72567272c57557ef061247701a68541df8facea26267e04e7f80834fa060a0c
+usr/lib/libcrypto.so.3 ABSENT
+usr/lib/libssl.so.3 ABSENT
+opt/wifi/native/bin/hostapd ABSENT
+opt/wifi/native/bin/wpa_supplicant ABSENT
+opt/wifi/native/bin/hostapd_cli ABSENT
+usr/sbin/dropbear ABSENT
+etc/modules.d/40-bcm6858-drivers 29 raw_same_as_base=True b'bcm_support_probe\nbdmf_probe\n'
+base sha unchanged: True
+```
+(`p140–p153` files were not written by this build; only `k618p154.*` outputs and p154 logs/scripts were created.)
+
+## 8. Output artifacts
+
+| path | size (B) | sha256 |
+|---|---:|---|
+| `port/owrt-test/k618p154.elf` | 43,425,800 | `cffe836f4d499fbf8d5c3b6bb41b0bc26b731991e1ac8dc5f6b24179bbd5ac87` |
+| `/mnt/c/tftproot/k618p154.elf` | 43,425,800 | `cffe836f4d499fbf8d5c3b6bb41b0bc26b731991e1ac8dc5f6b24179bbd5ac87` |
+| `port/owrt-test/k618p154.dtb` | 7,665 | `621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15` (copy of p152 dtb) |
+| `/mnt/c/tftproot/k618p154.dtb` | 7,665 | `621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15` |
+
+Also produced: `port/owrt-test/p154_build.py`, `port/owrt-test/logs/p154-repack.txt`, `port/owrt-test/logs/p154-independent-verify.txt`, `port/owrt-test/p154_note.md`.
+
+## 9. dhd load reminders (from p65 record / wifi-prep §4.4)
+
+```sh
+insmod /lib/modules/6.18.69/dhd.ko iface_name=wl dhd_mac_base=20:78:52:c9:7d:37
+sleep 10
+```
+- Always check baselines with `gbpmdiag.ko` before/after; do not auto-load dhd via modules.d (per E1 procedure).
+- `dhd.ko` modinfo `depends: bcm_support_probe`; `gbpmdiag.ko` `depends: bcm_support_probe`. Verify `lsmod | grep -E 'bcm_support_probe|bdmf_probe'` before E1; if missing, `insmod /lib/modules/6.18.69/bcm_support_probe.ko` (and `bdmf_probe.ko` for xrdp) manually.
+- Full E1 group (a)/(b) commands are in `port/owrt-test/p154_note.md`.
+
+## 10. Diff from p152
+
+- Removed 6 entries: `usr/lib/libcrypto.so.3`, `usr/lib/libssl.so.3`, `opt/wifi/native/bin/hostapd`, `opt/wifi/native/bin/wpa_supplicant`, `opt/wifi/native/bin/hostapd_cli`, `usr/sbin/dropbear`.
+- Added 2 entries: `lib/modules/6.18.69/dhd.ko`, `lib/modules/6.18.69/gbpmdiag.ko`.
+- 788 kept entries raw-identical (including `xrdp_m3_probe.ko`, `40-bcm6858-drivers`, all other configs/scripts).
+- ELF prefix and all post-initramfs bytes identical; archive boundary padding updated; `__initramfs_size` updated.
+- Same embedded `xrdp_m3_probe.ko` (feed default 2048, PH2 code); dtb byte-identical to p152.
+
+## 11. Risks / deviations
+
+- **Plan A applied exactly** (all 6 deletions, 2 additions, modules.d untouched). Only deviation from the numeric estimate: slack is 970,244 B rather than "~1 MB+"; hard cap met (see §6).
+- **No `/etc/init.d/rcS` in p152/p65/p140/p150** (checked): boot does not run `/etc/rc.d` service scripts; it reaches serial shell via `etc/inittab` `::askconsole:/usr/libexec/login.sh` (confirmed by p152 run logs). Therefore deleting `usr/sbin/dropbear` is not boot-blocking and does not create procd respawn spam in this image. `etc/config/dropbear`, `etc/init.d/dropbear`, `etc/rc.d/{S19,K50}dropbear` remain but are dormant; `lib/preinit/99_10_failsafe_dropbear` runs only in failsafe mode.
+- **dropbear-dependent symlinks** `usr/bin/{dbclient,dropbearkey,scp,ssh,ssh-keygen}` remain but dangle → SSH/key tools unavailable. E1 uses serial console only; no boot dependency.
+- **libcrypto/libssl removal**: non-boot tools linked against them (`usr/bin/apk`, `lib/libustream-ssl.so`, wget/uclient-fetch SSL) will fail to load; `etc/uci-defaults/16_migrate-profile-d` mentions `apk` but uci-defaults are applied by `/etc/init.d/boot` (S10boot via rc.d), which is not run without `rcS`; even if run, failure is non-fatal in that loop. E1 does not use apk/SSL.
+- **WiFi userspace wrappers remain**: `usr/sbin/hostapd` (314 B), `usr/sbin/wpa_supplicant` (328 B), `usr/sbin/hostapd_cli` (322 B) still exist and exec now-deleted `/opt/wifi/native/bin/*`; they are not invoked at boot and E1 does not use AP userland. W1/W2 AP tests must use a different image (p152/p153 or later) rather than p154.
+- **boot dependency check**: no other kept init/preinit script hard-depends on the 6 removed files; `modules.d` unchanged so bcm_support_probe/bdmf_probe/bcm_lport_phys etc. remain. `xrdp_m3_probe.ko` is untouched and still requires manual insmod.
+- Not verified on board (offline task): boot smoke test of p154 is left to board subagent; if boot shows any `rcS`/init error caused by removed entries (unexpected), fallback is p152 base + revert one deletion (keep dropbear) or p153 as known-good.

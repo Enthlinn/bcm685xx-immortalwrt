@@ -1,0 +1,45 @@
+p152 build record (DP2 feed fix + observability; PH2 code compiled but OFF in p152_run.py)
+Date: 2026-12-26 (Asia/Shanghai)
+TAG selection: p152 (checked: /mnt/c/tftproot/k618p152.* and port/owrt-test/k618p152.* absent; no collision; p153 not needed)
+
+Source:
+- port/xrdp/xrdp_m3_probe_main.c sha256 6b69886505cb5a2f8fbea6db620c17412462e5b5cad6a870be8f3417280cb3bb
+- port/xrdp/gen-src/rdp_subsystem/rdp_cpu_ring.c sha256 b2fafb9a953204f4272b98a8185577707e40b3e3a4ed3db0b2f06ede2ca740b2
+- port/xrdp/gen-src/rdp_subsystem/rdp_cpu_ring.h sha256 af7194db3e5243dbd2d68d04a5ca8d64947105b834bf59aad47968f52c354a43
+
+Build (linux-6.18.69 out-of-tree module, incremental):
+- module built: xrdp_m3_probe.ko, BUILD_RC=0
+- vermagic 6.18.69 SMP mod_unload aarch64; license GPL; depends bcm_lport_phys,bcm_support_probe,bdmf_probe; softdep pre bcm_support_probe bdmf_probe bcm_lport_phys
+- modpost: only expected missing MODULE_DESCRIPTION warning; unresolved=0; main.c warnings=0
+- nm -u count: 108 (p140 106; +2 gbpm_get_total_bufs / gbpm_get_avail_bufs, CONFIG_BCM_KF_NBUFF; embedded bcm_support_probe.ko carries __ksymtab exports for both)
+- modules.order: moved aside with mv before make, restored byte-identically after make; sha256 ee7e0f27674dc9f27f23112b9f1d4d4df92f4bc423cf741d3c3bc29c298e7400 (content: xrdp_poc_probe.o)
+- build log: port/xrdp/logs/m3-build.log
+
+Module sizes:
+- built ko (unstripped, used for repack, matches p140 unstripped baseline): size 6456016 bytes
+- built ko sha256: 31277ec52b1ed42af6b936d1a9b9b63bb7b08c9e2782f946a4c56db846e4b6e5
+- strip --strip-debug preview size (not used for repack): 1596344 bytes
+- p140 embedded ko size: 6422800 bytes; delta +33216 bytes
+
+Repack (repack_m3.py, base k618p140.elf, dest lib/modules/6.18.69/xrdp_m3_probe.ko):
+- base ELF sha256 e7ff4c9101fbfb59fd3f7bf6bdac484f9e69b9b3f8fef0ceb15eb2ca98be16d2
+- base archive entries=795 raw=31501372 padded=31501824
+- new archive entries=795 raw=31534588 padded=31534592
+- capacity 31570436, used 31534592, repack slack/余量 35844 bytes (p140 baseline slack was 68612; delta -32768)
+- __initramfs_size 31501824 -> 31534592 at offset 42147168; post-initramfs preserved 1274528 bytes
+- verification: ELF prefix OK; cpio entries OK; post-initramfs bytes OK
+- embedded xrdp_m3_probe.ko in new ELF: size 6456016 bytes sha256 31277ec52b1ed42af6b936d1a9b9b63bb7b08c9e2782f946a4c56db846e4b6e5
+
+Artifacts / checksums:
+- port/owrt-test/k618p152.elf sha256 0e3747588d0c370dacada62076ea9b40a026d4f14a6ae9c2a04aff347b53faed (size 43425800)
+- port/owrt-test/k618p152.dtb sha256 621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15 (copy of p140 dtb; p140/p138 dtb identical)
+- /mnt/c/tftproot/k618p152.elf sha256 0e3747588d0c370dacada62076ea9b40a026d4f14a6ae9c2a04aff347b53faed (matches source)
+- /mnt/c/tftproot/k618p152.dtb sha256 621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15 (matches source)
+- port/xrdp/xrdp_m3_probe.ko sha256 31277ec52b1ed42af6b936d1a9b9b63bb7b08c9e2782f946a4c56db846e4b6e5
+- runner: port/owrt-test/p152_run.py (derived from p140_run.py; TAG=p152; default feed_entries=2048; PH2 params kept OFF link_cfg=0 phy_init=0 phy_poll=0)
+- verify.sh: not present in repo (ls port/owrt-test/verify.sh -> no such file); skipped, not board-touching
+- p140-p151 artifacts not modified; p140 ELF sha256 still e7ff4c9101fbfb59fd3f7bf6bdac484f9e69b9b3f8fef0ceb15eb2ca98be16d2
+
+Embedded-module quick check:
+  grep '31277ec52b1ed42af6b936d1a9b9b63bb7b08c9e2782f946a4c56db846e4b6e5' port/owrt-test/p152-build.txt
+  embedded ko sha256 computed from cpio entry == built ko sha256 == above value (match)

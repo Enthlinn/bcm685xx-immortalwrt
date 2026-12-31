@@ -1,0 +1,170 @@
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/Makefile
+@@ -9,7 +9,8 @@ dtb-$(CONFIG_ARCH_BCMBCA) += \
+ 				bcm4912-asus-gt-ax6000.dtb \
+ 				bcm94912.dtb \
+ 				bcm963158.dtb \
+ 				bcm96858.dtb \
++				bcm96858-bgw320-505.dtb \
+ 				bcm963146.dtb \
+ 				bcm96856.dtb \
+ 				bcm96813.dtb
+--- /dev/null
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm96858-bgw320-505.dts
+@@ -0,0 +1,156 @@
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * Nokia BGW320-505 (BCM96858 / BCM6858) - M0 bring-up device tree
++ *
++ * Baseline: bcm96858.dts (upstream "BCM96858 Reference Board"), which only
++ * enables uart0/hsspi/nand and declares 128 MiB of DRAM.  The BGW320-505
++ * differs in two ways that matter for M0:
++ *
++ *   1. DDR is 1 GiB, not 128 MiB.  CFE prints
++ *      "Total Memory: 1073741824 bytes (1024MB)" on every cold boot and the
++ *      shipped 4.1.45 kernel manages ~973 MiB, so the memory node has to be
++ *      overridden here.
++ *   2. Only UART0 (0xff800640, GIC SPI 32) is needed for M0.  eMMC/PCIe/NAND
++ *      stay disabled: M0 = serial console + initramfs shell only.
++ *
++ * Vendor cross-checks (both live in this workspace):
++ *   - work/sdk-build-41/kernel/dts/96858.dts (4.1 SDK board dts): UART0 at
++ *     0x640 / SPI 32, same as upstream.  Its "uart_clk = 29491200" applies to
++ *     a bcm6345-uart node kept status="disabled" (the vendor kernel used
++ *     CONFIG_BCM_SERIAL), so it is NOT evidence for the mainline clock.
++ *   - work/fw-unpack/dtbs/3175_bgw320_500.dtb (U-Boot-era vendor DTB): the
++ *     live serial0 node is clocked from periph-osc = 200 MHz, which is
++ *     exactly the upstream bcm6858.dtsi periph_clk.  Hence no clock override.
++ *
++ * The RDPA Runner stack (rdpa.ko / data_path_init) needs the vendor
++ * reserved-memory nodes below; they were deliberately omitted during the
++ * M0-only stage and are restored now that the BCM driver stack builds.
++ */
++
++#include "bcm96858.dts"
++
++/*
++ * CFE keeps the ARM bootstrap / spin-table release code in the first 128 KiB
++ * of DRAM (0xfff8 is the shared spin-table release address).  Reserve it so
++ * the mainline kernel does not allocate over the secondary-CPU mailbox.
++ */
++/ {
++	model = "Nokia BGW320-505 (BCM96858)";
++	compatible = "nokia,bgw320-505", "brcm,bcm96858", "brcm,bcm6858", "brcm,bcmbca";
++
++	/*
++	 * BGW320 CFE does not implement PSCI/SMCCC: an SMC call traps.  The
++	 * vendor 4.1 DTB instead boots secondary Brahma-B53 cores through the
++	 * spin-table at 0xfff8.  Drop the inherited PSCI node (psci_dt_init()
++	 * ignores status="disabled") and switch CPUs 1..3 to spin-table, as in
++	 * vendor dts/bcm_b53_template.dtsi.
++	 */
++	/delete-node/ psci;
++
++	chosen {
++		/*
++		 * console=ttyS0 selects drivers/tty/serial/bcm63xx_uart.c
++		 * ("brcm,bcm6345-uart", uart_driver dev_name "ttyS").
++		 * "earlycon" without arguments resolves through stdout-path and
++		 * the driver's OF_EARLYCON_DECLARE.  ignore_loglevel keeps the
++		 * full boot log on the console for M0 forensics; panic=10 makes a
++		 * failed boot fall back to a normal CFE autoboot (production slot)
++		 * instead of hanging forever.
++		 */
++		bootargs = "console=ttyS0,115200 earlycon ignore_loglevel panic=10 clk_ignore_unused pd_ignore_unused";
++		stdout-path = "serial0:115200n8";
++	};
++
++	/*
++	 * Vendor 4.1 DTS reserved-memory layout.  BcmMemReserveGetByName() in
++	 * the ported support layer looks these up by the stripped node name
++	 * ("fpm_pool", "rnr_tbls", ...).
++	 */
++	reserved-memory {
++		#address-cells = <0x2>;
++		#size-cells = <0x2>;
++		ranges;
++
++		dt_reserved_arm_boot {
++			reg = <0x0 0x0 0x0 0x20000>;
++			no-map;
++		};
++
++		dt_reserved_fpm_pool {
++			reg = <0x0 0x1e000000 0x0 0x2000000>; /* 32 MiB */
++		};
++		dt_reserved_rnr_tbls {
++			reg = <0x0 0x1dc00000 0x0 0x800000>; /* 8 MiB */
++		};
++		/* CFE patches these regs at boot (vendor placeholders). */
++		dt_reserved_dhd0 {
++			reg = <0x0 0x0 0x0 0xe00000>;
++		};
++		dt_reserved_dhd1 {
++			reg = <0x0 0x0 0x0 0xe00000>;
++		};
++		dt_reserved_dhd2 {
++			reg = <0x0 0x0 0x0 0xe00000>;
++		};
++		/*
++		 * CFE's XRDP CPU rings/descriptors and packet buffers live in
++		 * DDR 0x01000000..0x04000000.  CFE's ether_close is a no-op, so
++		 * the runner can still DMA to those pages after handoff; keep
++		 * them out of the kernel allocator until bcm_enet reinitialises
++		 * the rings.
++		 */
++		dt_reserved_cfe_rdp {
++			reg = <0x0 0x1000000 0x0 0x3000000>;
++			no-map;
++		};
++	};
++
++	/*
++	 * Trigger the ported 4.1 bcm_legacy_io_map init: maps bcm_legacy_irq_map
++	 * and bcm_io_block_address[] used by lport/rdpa register accessors.
++	 */
++	brcm_legacy: legacy {
++		compatible = "brcm,brcm-legacy";
++		interrupt-parent = <&gic>;
++	};
++};
++
++/*
++ * 1 GiB of DDR at 0x0.  This replaces the reference board's 128 MiB node.
++ * (Address/size cells come from bcm6858.dtsi: #address-cells = #size-cells = 2.)
++ */
++&{/memory@0} {
++	reg = <0x0 0x0 0x0 0x40000000>;
++};
++
++&B53_0 {
++	/delete-property/ enable-method;
++};
++
++&B53_1 {
++	enable-method = "spin-table";
++	cpu-release-addr = <0x0 0xfff8>;
++};
++
++&B53_2 {
++	enable-method = "spin-table";
++	cpu-release-addr = <0x0 0xfff8>;
++};
++
++&B53_3 {
++	enable-method = "spin-table";
++	cpu-release-addr = <0x0 0xfff8>;
++};
++
++&uart0 {
++	status = "okay";
++};
++
++/* Not part of M0; keep the reference-board peripherals quiet. */
++&hsspi {
++	status = "disabled";
++};
++
++&nand_controller {
++	status = "disabled";
++};

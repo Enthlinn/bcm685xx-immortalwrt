@@ -1,0 +1,120 @@
+p190 build record (2026-12-30, M8 WAN port0 OpenWrt overlay images; TENTATIVE, not board-tested)
+============================================================================================
+Purpose : production-like M8 images with WiFi/overlay userland from p187 + p189 stripped ko
+          (port0 netdev generalization, LOADED_MARKER "m3-2026-12-30-p189 loaded").
+          Two role variants from the same base:
+            k618p190.elf/.dtb  = LAN role (default): wan jack (m3lan0) joins br-lan
+            k618p190w.elf/.dtb = WAN role: m3lan0 is OpenWrt "wan" (static 192.168.77.1/24)
+          TODO: TENTATIVE -- confirm only after board-b1 P1b (p189b) passes; if the p189
+          ko needs a fix, re-run p190_build.py with the rebuilt stripped ko (see below).
+Host    : local build only (no board access, no serial/HA/TFTP actions).
+
+Script
+------
+port/owrt-test/p190_build.py  (21665 B, sha256 33d28eefc6da7f89c602739be92cc4282ee690192a1c23d5c1112f02650385c1)
+usage: python3 p190_build.py [--dry-run]     (refuses to overwrite existing p190 outputs;
+       refuses if base/ko/dtb/p187/p188/p189 shas changed; writes both variants atomically;
+       independent post-write readback + embedded-ko sha check in the same run)
+log  : port/owrt-test/logs/p190-build-run.out  (exit 0)
+
+Base (k618p187.elf = P3/WiFi image, 801 entries / 800 real, p187-before-run sha verified)
+--------------------------------------------------------------------------------------
+k618p187.elf 43425800 B  sha256 4e59a08c71482c7ade885a33adc56d289a02e04a0508aaf8424647c4925ee64a  (unchanged after build)
+  contains: 60-xrdp-m3 (0x12), board.d/02_network (m3lan1 m3lan4), uci-defaults/99-xrdp-m3-br-mac,
+            50-dhd, dhd.ko (6362216 B), 40-bcm6858-drivers, wifi-autostart.sh / start-wifi.sh,
+            etc/config/{firewall,dhcp}, etc/rc.local, board.d/99-default_network, lib/functions,
+            bin/config_generate, bin/board_detect, lib/preinit/82_config_generate.
+  base archive: entries=801 real=800 raw=28687668 padded=28687872 slack=2882564 (capacity 31570436)
+  replaced ko: 1663752 B -> p189 stripped ko 1664560 B (see below)
+DTB: k618p187.dtb 7661 B sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+     (== k618p186.dtb; p188/p189 dtb 621fdcc9... differs only in /chosen/bootargs:
+      loglevel=4 [p187] vs ignore_loglevel [p189]). p187 dtb chosen: it is the pairing
+      already board-tested with the p187 rootfs and is more conservative.
+     dtmd5 3e9ecab17c3cfdecfec12f151f0342bc.
+KO : port/xrdp/xrdp_m3_probe.ko (p189 stripped) 1664560 B
+     sha256 b748df56d519bfb83de611a16b70d9c572afccb53e699a4adbae750d00a3362b
+
+Overlays (only these files are replaced; everything else raw-identical to p187 base)
+-----------------------------------------------------------------------------------
+common to p190 and p190w:
+  ~ etc/modules.d/60-xrdp-m3 (size 187 -> 187, mode 0644, sha256 68f9b310a46ef7706a473964d25601a8e36979a8865c6767fdf597d9d6fa4f6e):
+        bcm_lport_phys
+        xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0
+        (p187 had lport_ports=0x12 nd_lport_mask=0x12; all other params byte-identical)
+  ~ lib/modules/6.18.69/xrdp_m3_probe.ko (1663752 -> 1664560, mode 0664, sha256 b748df56...)
+p190 (LAN role, p190_overlay):
+  ~ etc/board.d/02_network (632 -> 839, mode 0600, sha256 8f4acca58626d032bcbf678fd2f07b60fb758535365cba64d867ce5c68bbc631):
+        ucidef_set_interface "lan" device "m3lan0 m3lan1 m3lan4" protocol static ipaddr 192.168.1.77 netmask 255.255.255.0
+        (comment updated: WAN RJ45=lport0->m3lan0, LAN4=m3lan1 7d:3c, LAN1-5G=m3lan4 7d:3e, all br-lan)
+p190w (WAN role, p190w_overlay):
+  ~ etc/board.d/02_network (632 -> 1058, mode 0600, sha256 af3c9bfd2d23597ee9dcb6f88b1235fbbb836b7e35a76ea8189de49f34cda9bd):
+        ucidef_set_interface "lan" device "m3lan1 m3lan4" protocol static ipaddr 192.168.1.77 netmask 255.255.255.0
+        ucidef_set_interface "wan" device "m3lan0" protocol static ipaddr 192.168.77.1 netmask 255.255.255.0
+        (comment documents runtime switch to dhcp; see docs/plans/M8-wan-port0-openwrt.md)
+unchanged (raw-identical, sha256 in p190/p190w):
+  = etc/uci-defaults/99-xrdp-m3-br-mac 675 B  daf34f3c615a6e5adbd74bea993580cf48a5be68dae200e6b4635221bc4079e3  (pins br-lan MAC 20:78:52:c9:7d:3c = m3lan1; m3lan1 stays in br-lan in both roles)
+  = etc/config/firewall 4096 B  055145fdee5960d65cb71b7027c24633a265e3cd2fad4ca12cd83ca1c8527ec9
+  = etc/config/dhcp 1325 B      869cb3c245e3db7c405371ac26ae8fa0e88da60d3ddcfbaf15978fb6cfd55795
+  = etc/rc.local 382 B          544673ff8d8ee78ad1b84059439ed04bf9dc427199024654ed7d14c86575c305
+  = etc/modules.d/50-dhd 49 B   a1bc1941d44f8b76732270fe46a0a19175d6327caf6a0317e0589ae83a0e527a
+  = lib/modules/6.18.69/dhd.ko 6362216 B 43536b941858f5a63139707efa6e7f4fcbe7f3d9fc4a48bf93b1a99dd022c986
+  = usr/sbin/wifi-autostart.sh 1871 B 10a1197d00f274f0e83466f7811880fd43c6e072e35bc33bcc28ede81158d7fa
+  = lib/modules/6.18.69/bcm_lport_phys.ko 1703504 B b72567272c57557ef061247701a68541df8facea26267e04e7f80834fa060a0c
+
+Firewall check (read from real k618p187.elf entry, not assumed) -- NO firewall overlay needed
+----------------------------------------------------------------------------------------------
+base etc/config/firewall already contains:
+  zone lan   : network 'lan', input ACCEPT, output ACCEPT, forward ACCEPT
+  zone wan   : network 'wan' + 'wan6', input REJECT, output ACCEPT, forward DROP, masq 1, mtu_fix 1
+  forwarding : src lan -> dest wan
+  rules      : Allow-Ping (src wan, proto icmp, icmp_type echo-request, ipv4, ACCEPT), Allow-DHCP-Renew
+               (src wan, udp dest_port 68, ACCEPT), Allow-IGMP, v6 rules...
+  defaults   : flow_offloading 1 / flow_offloading_hw 1, but NO "config flowtable" section -> those
+               options are inert (no flowtable offload; no bypass of m3lan0 netdev path).
+/etc/config/network is NOT in the image; /etc/board-base.json is NOT in the image;
+/etc/board.json is a symlink to /tmp/sysinfo/board.json.
+Boot chain (p187 rootfs): lib/preinit/82_config_generate preinit hook -> /bin/board_detect
+  (board-base.json absent -> runs /etc/board.d/* in order, incl. 02_network) -> /bin/config_generate
+  (no /etc/config/network -> generates it from board.json; "wan" single device becomes
+   network.wan.device='m3lan0', proto='static', list ipaddr='192.168.77.1/24', ip6assign=60)
+  -> init.d/boot S10 uci_apply_defaults runs 99-xrdp-m3-br-mac (sets br-lan macaddr 7d:3c, commits,
+   removes the script) -> S20 network (netifd). "lan" with ports -> bridge device br-lan.
+  => 02_network changes in p190/p190w take effect on first boot of the image (no stale board.json).
+  Note: 02_network only matters at first boot; after /etc/config/network exists, edit with uci.
+
+p190 results (LAN role)
+-----------------------
+k618p190.elf  43425800 B  sha256 9ebb17358d7ab3338b52a0eae065561bd59a1696c499628b3519cedbd960a66f  md5 0c6c793501474798b0104ee1990a566f
+k618p190.dtb      7661 B  sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  md5 3e9ecab17c3cfdecfec12f151f0342bc
+  archive: entries=801 real=800 raw=28688684 padded=28688896 slack=2881540 (capacity 31570436)
+  __initramfs_size 28687872 -> 28688896 (offset 42147168); post-initramfs preserved
+  verification: ELF prefix OK; cpio entries OK; post-initramfs bytes OK; unchanged entries raw-identical OK;
+                replaced entries OK; key retained OK; base+p187/p188/p189 unchanged OK
+  readback: embedded ko size 1664560 sha256 b748df56... == stripped ko file True;
+            60-xrdp-m3 0x13/0x13; 02_network == overlay (839 B); 99-xrdp/firewall/dhcp/rc.local/dhd/wifi raw-identical
+p190w results (WAN role)
+------------------------
+k618p190w.elf 43425800 B  sha256 ead2e6ee606505233ced50ba4913744f5e38bfc5b4e864513ffb8035cf86e07c  md5 1b1bb450206e6a7e485a7e4e3432b12c
+k618p190w.dtb     7661 B  sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5  md5 3e9ecab17c3cfdecfec12f151f0342bc
+  archive: entries=801 real=800 raw=28688904 padded=28689408 slack=2881028
+  __initramfs_size 28687872 -> 28689408 (offset 42147168); post-initramfs preserved
+  same verification/readback as p190; 02_network 1058 B readback shows lan (m3lan1 m3lan4) + wan (m3lan0, 192.168.77.1/24)
+
+tftproot copies (p187/p188/p189 untouched; CFE/TFTP actions are board-b1's)
+--------------------------------------------------------------------------
+/mnt/c/tftproot/k618p190.elf   sha256 9ebb1735...  md5 0c6c7935...
+/mnt/c/tftproot/k618p190.dtb   sha256 910816d4...
+/mnt/c/tftproot/k618p190w.elf  sha256 ead2e6ee...  md5 1b1bb450...
+/mnt/c/tftproot/k618p190w.dtb  sha256 910816d4...
+Earlier artifacts verified unchanged at end of build:
+  k618p187.elf 4e59a08c... / k618p187.dtb 910816d4... / k618p188.elf 27951f45... / k618p188.dtb 621fdcc9...
+  k618p189.elf 31c11b29... / k618p189.dtb 621fdcc9...
+
+Not done here / pending
+-----------------------
+- p190_run.py NOT written (wait for board-b1 p189a/p189b results per lead).
+- No board/flash/TFTP action. TENTATIVE until board-b1 P1b confirms p189 ko in netdev_mode=1.
+- Rebuild recipe if p189 ko changes: rm k618p190*.elf/.dtb then rerun p190_build.py after updating
+  KO_SHA/KO_SIZE (and BASE_KO_SIZE if base changes); script refuses existing outputs/sha drift.
+- First-boot-only nature of 02_network: if testing with a persistent overlay that already has
+  /etc/config/network, the new 02_network is ignored (use uci or delete /etc/config/network).

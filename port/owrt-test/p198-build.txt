@@ -1,0 +1,46 @@
+==== p198: overlay p198_overlay/etc/modules.d/60-xrdp-m3 509 B sha256=d8fbc7796e6d4ae570f1c92ed77dba11fa99543b2425f7f5a27ebebb6fc3372f
+       xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1
+     input support bcm_support_probe.p198.ko 195656 B sha256=ff01d1094b7bf98931fefb77ebbd2381f7a9adf04eb602ecf42320f2dbba50db
+     input xrdp    xrdp_m3_probe.p198.ko 1683512 B sha256=ae381c8c1b47ef29ace09405a12964cb2d92a37db931e4d69308cbe6540cb816
+     input lport   bcm_lport_phys.p191.ko 1735840 B sha256=ab17a5c4b8701a276072c271fda3a61b740975ba6512d23928f67cb21c55ba4a
+     OUT k618p198.elf: 43425800 B md5=12b9c37df1f3aa46998358bb810a4c0c sha256=9eb78b16f404d64d7358943089c451e995b8cecbf28219ec2f75e22844d9a0e8
+     OUT k618p198.dtb: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+     entries=801 real=800 raw=28789448 padded=28789760 slack=2780676
+     replaced lib/modules/6.18.69/bcm_support_probe.ko: 146504 -> 195656 sha256=ff01d1094b7bf98931fefb77ebbd2381f7a9adf04eb602ecf42320f2dbba50db
+     replaced lib/modules/6.18.69/xrdp_m3_probe.ko: 1664560 -> 1683512 sha256=ae381c8c1b47ef29ace09405a12964cb2d92a37db931e4d69308cbe6540cb816
+     replaced lib/modules/6.18.69/bcm_lport_phys.ko: 1703504 -> 1735840 sha256=ab17a5c4b8701a276072c271fda3a61b740975ba6512d23928f67cb21c55ba4a
+     replaced etc/modules.d/60-xrdp-m3: 187 -> 509 sha256=d8fbc7796e6d4ae570f1c92ed77dba11fa99543b2425f7f5a27ebebb6fc3372f
+     = etc/board.d/02_network size=839 sha256=8f4acca58626d032bcbf678fd2f07b60fb758535365cba64d867ce5c68bbc631 (raw-identical to base: True)
+     = etc/uci-defaults/99-xrdp-m3-br-mac size=675 sha256=daf34f3c615a6e5adbd74bea993580cf48a5be68dae200e6b4635221bc4079e3 (raw-identical to base: True)
+     = etc/config/firewall size=4096 sha256=055145fdee5960d65cb71b7027c24633a265e3cd2fad4ca12cd83ca1c8527ec9 (raw-identical to base: True)
+     = etc/config/dhcp size=1325 sha256=869cb3c245e3db7c405371ac26ae8fa0e88da60d3ddcfbaf15978fb6cfd55795 (raw-identical to base: True)
+     = etc/rc.local size=382 sha256=544673ff8d8ee78ad1b84059439ed04bf9dc427199024654ed7d14c86575c305 (raw-identical to base: True)
+     = etc/modules.d/50-dhd size=49 sha256=a1bc1941d44f8b76732270fe46a0a19175d6327caf6a0317e0589ae83a0e527a (raw-identical to base: True)
+     = lib/modules/6.18.69/dhd.ko size=6362216 sha256=43536b941858f5a63139707efa6e7f4fcbe7f3d9fc4a48bf93b1a99dd022c986 (raw-identical to base: True)
+     = usr/sbin/wifi-autostart.sh size=1871 sha256=10a1197d00f274f0e83466f7811880fd43c6e072e35bc33bcc28ede81158d7fa (raw-identical to base: True)
+     = lib/functions/uci-defaults.sh size=16919 sha256=0beb4b6804be940290cc91f978677bcf473004fe9c1543ea599992545eb5f8fb (raw-identical to base: True)
+     = bin/config_generate size=13111 sha256=1bb41f01de51f6dc095ce7b226f65b83dde3d992ac5aee99488fbcae7ab40f76 (raw-identical to base: True)
+==== p198off: overlay p198off_overlay/etc/modules.d/60-xrdp-m3 359 B sha256=4b2ea3000b4792fead93b78ca9921d120a601aea1aadc4aa01a6425205396925
+       xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=off pon_laser=0
+     input support bcm_support_probe.p198.ko 195656 B sha256=ff01d1094b7bf98931fefb77ebbd2381f7a9adf04eb602ecf42320f2dbba50db
+     input xrdp    xrdp_m3_probe.p198.ko 1683512 B sha256=ae381c8c1b47ef29ace09405a12964cb2d92a37db931e4d69308cbe6540cb816
+     input lport   bcm_lport_phys.p191.ko 1735840 B sha256=ab17a5c4b8701a276072c271fda3a61b740975ba6512d23928f67cb21c55ba4a
+     OUT k618p198off.elf: 43425800 B md5=a358e12eafdf74521c91f6fae89300c2 sha256=71bf86c6e8bcc042e992789f328043ee519d7ef8ff35ac8a7ecffcc829bf2404
+     OUT k618p198off.dtb: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+     entries=801 real=800 raw=28789296 padded=28789760 slack=2780676
+     replaced lib/modules/6.18.69/bcm_support_probe.ko: 146504 -> 195656 sha256=ff01d1094b7bf98931fefb77ebbd2381f7a9adf04eb602ecf42320f2dbba50db
+     replaced lib/modules/6.18.69/xrdp_m3_probe.ko: 1664560 -> 1683512 sha256=ae381c8c1b47ef29ace09405a12964cb2d92a37db931e4d69308cbe6540cb816
+     replaced lib/modules/6.18.69/bcm_lport_phys.ko: 1703504 -> 1735840 sha256=ab17a5c4b8701a276072c271fda3a61b740975ba6512d23928f67cb21c55ba4a
+     replaced etc/modules.d/60-xrdp-m3: 187 -> 359 sha256=4b2ea3000b4792fead93b78ca9921d120a601aea1aadc4aa01a6425205396925
+     = etc/board.d/02_network size=839 sha256=8f4acca58626d032bcbf678fd2f07b60fb758535365cba64d867ce5c68bbc631 (raw-identical to base: True)
+     = etc/uci-defaults/99-xrdp-m3-br-mac size=675 sha256=daf34f3c615a6e5adbd74bea993580cf48a5be68dae200e6b4635221bc4079e3 (raw-identical to base: True)
+     = etc/config/firewall size=4096 sha256=055145fdee5960d65cb71b7027c24633a265e3cd2fad4ca12cd83ca1c8527ec9 (raw-identical to base: True)
+     = etc/config/dhcp size=1325 sha256=869cb3c245e3db7c405371ac26ae8fa0e88da60d3ddcfbaf15978fb6cfd55795 (raw-identical to base: True)
+     = etc/rc.local size=382 sha256=544673ff8d8ee78ad1b84059439ed04bf9dc427199024654ed7d14c86575c305 (raw-identical to base: True)
+     = etc/modules.d/50-dhd size=49 sha256=a1bc1941d44f8b76732270fe46a0a19175d6327caf6a0317e0589ae83a0e527a (raw-identical to base: True)
+     = lib/modules/6.18.69/dhd.ko size=6362216 sha256=43536b941858f5a63139707efa6e7f4fcbe7f3d9fc4a48bf93b1a99dd022c986 (raw-identical to base: True)
+     = usr/sbin/wifi-autostart.sh size=1871 sha256=10a1197d00f274f0e83466f7811880fd43c6e072e35bc33bcc28ede81158d7fa (raw-identical to base: True)
+     = lib/functions/uci-defaults.sh size=16919 sha256=0beb4b6804be940290cc91f978677bcf473004fe9c1543ea599992545eb5f8fb (raw-identical to base: True)
+     = bin/config_generate size=13111 sha256=1bb41f01de51f6dc095ce7b226f65b83dde3d992ac5aee99488fbcae7ab40f76 (raw-identical to base: True)
+
+p198_build.py OK: k618p198.elf/.dtb + k618p198off.elf/.dtb (base/p190-p197 untouched)

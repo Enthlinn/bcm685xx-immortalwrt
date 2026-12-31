@@ -1,0 +1,49 @@
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -199,6 +199,11 @@
+ 
+ #define PCIE_MSI_INTR2_BASE		0x4500
+ 
++/* BCM6858/BCM96858 PCIe wrapper CPU_INTR1 MSI gate */
++#define BCM6858_CPU_INTR1_INTR_MASK_CLEAR	0x940c
++#define BCM6858_CPU_INTR1_PCIE_INTR_CPU_INTR	BIT(5)
++#define BCM6858_CPU_INTR1_PCIE_MSI_INTR_CPU_INTR	BIT(9)
++
+ /* Offsets from INTR2_CPU and MSI_INTR2 BASE offsets */
+ #define  MSI_INT_STATUS			0x0
+ #define  MSI_INT_CLR			0x8
+@@ -697,6 +702,7 @@
+ {
+ 	struct brcm_msi *msi;
+ 	int irq, ret;
++	u32 val;
+ 	struct device *dev = pcie->dev;
+ 
+ 	irq = irq_of_parse_and_map(dev->of_node, 1);
+@@ -740,6 +746,26 @@
+ 	irq_set_chained_handler_and_data(msi->irq, brcm_pcie_msi_isr, msi);
+ 
+ 	brcm_msi_set_regs(msi);
++
++	if (pcie->cfg->soc_base == BCM6858) {
++		/*
++		 * The BCM96858 PCIe wrapper gates the MSI interrupt to the L2
++		 * interrupt controller with a separate enable in CPU_INTR1.
++		 * Clear that mask bit, as the vendor driver does, so MSI
++		 * vectors reach the GIC.
++		 */
++		val = readl(pcie->base + BCM6858_CPU_INTR1_INTR_MASK_CLEAR);
++		/*
++		 * Legacy cores gate MSI on bit 5; rev >= 0x0303 (this board's
++		 * 0x320) routes MSI_INTR2 through the bit 9 gate instead.
++		 */
++		if (msi->legacy)
++			val |= BCM6858_CPU_INTR1_PCIE_INTR_CPU_INTR;
++		else
++			val |= BCM6858_CPU_INTR1_PCIE_MSI_INTR_CPU_INTR;
++		writel(val, pcie->base + BCM6858_CPU_INTR1_INTR_MASK_CLEAR);
++	}
++
+ 	pcie->msi = msi;
+ 
+ 	return 0;

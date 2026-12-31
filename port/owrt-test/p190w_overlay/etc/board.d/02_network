@@ -1,0 +1,23 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# BGW320-505 M8 p190w (WAN role): WAN RJ45 jack = lport0 -> m3lan0 is the
+# OpenWrt "wan" interface.  Default is static 192.168.77.1/24 for direct host
+# tests (no DHCP server needed on the Windows side).  With a real upstream
+# DHCP server switch it at runtime:
+#   uci set network.wan.proto=dhcp; uci delete network.wan.ipaddr;
+#   uci delete network.wan.netmask; uci commit network;
+#   /etc/init.d/network restart
+# m3lan1 (LAN4) + m3lan4 (LAN1-5G) stay on br-lan ("lan", 192.168.1.77/24).
+# The stock image firewall already has zone "wan" (network 'wan'/'wan6',
+# masq, mtu_fix, Allow-Ping, Allow-DHCP-Renew) and forwarding lan -> wan,
+# so no firewall overlay is needed.  PON/SFP and 2.5G remain future work.
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+ucidef_set_interface "lan" device "m3lan1 m3lan4" protocol static ipaddr 192.168.1.77 netmask 255.255.255.0
+ucidef_set_interface "wan" device "m3lan0" protocol static ipaddr 192.168.77.1 netmask 255.255.255.0
+board_config_flush
+
+exit 0

@@ -1,0 +1,2 @@
+bcm_lport_phys
+xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x1f nd_lport_mask=0x1f phy_init=0 phy_poll=0 link_cfg=1 netdev_mode=1 diag=0

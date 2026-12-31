@@ -1,0 +1,3 @@
+# BGW320-505 M8 p200off: p200 modules but pon_mode=off pon_laser=0 sfp_dp=0 (zero SFP AE/PON writes; p198-off-equivalent LAN/WiFi behaviour + sfp rescan fix).
+bcm_lport_phys
+xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=off pon_laser=0 sfp_dp=0

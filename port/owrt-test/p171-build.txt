@@ -1,0 +1,100 @@
+p171 build record (PH3 per-lport TX state + `tx_port` + ND1 Stage B thin netdev; all new params default OFF)
+Date: 2026-12-26 (Asia/Shanghai)
+TAG selection: p171 (checked port/owrt-test/, /mnt/c/tftproot/, port/owrt-test/logs/: no p171/k618p171
+  artifact existed before writing. p161-p165 were already occupied by concurrent agents; p171 was
+  chosen collision-free. No existing p152/p155/p160-p165 artifact was modified.)
+
+Source:
+- port/xrdp/xrdp_m3_probe_main.c sha256 9a81723c081bdc14bcecedf06b706eeab204a8ee6d802718561acd8961eebd7b
+- port/xrdp/xrdp_m3_netdev.c     sha256 ed884e2f8204e68a8163c038f4576d275d20b3a1c89a9e93cec04ceaf77c8dff
+- port/xrdp/xrdp_m3_netdev.h     sha256 1b2806b0fc7a5e6b810eb767c94d0721df76bb76c73918f652ad79be281839ed
+- port/xrdp/Makefile: added `ifeq ($(XRDP_BUILD_M3),1) $(XRDP_PROBE_MOD)-y += xrdp_m3_netdev.o endif`
+- gen-src/ NOT modified (no file under gen-src/ written).
+
+Changes (see docs/plans/M8-nd1-design.md for full details/line map):
+- main.c 98: XRD_M3_VERSION "m3-2026-12-26-p171"; 96: include xrdp_m3_netdev.h.
+- main.c 707: XRD_TX_FRAME_MAX 512 -> 1522 (tx_frame_port buffers/limit; short-frame pad to 60
+  done in netdev start_xmit via skb_put_padto(ETH_ZLEN), legacy tx_frame unchanged).
+- main.c 1277: per-port TX state `struct xrdp_m3_tx_port txp[XRD_LPORT_PORT_NUM]` (port, qm_q, ready,
+  sent, errors).
+- main.c 1988-2036: xrdp_m3_tx_frame_port(port, frame, len) — uses txp[port].qm_q, writes
+  desc.first_level_q=txp[port].qm_q, desc.wan_flow_source_port=port+1, per-port sent/errors stats;
+  tx_frame() wrapper calls tx_frame_port(tx.port, ...) (legacy log lines unchanged).
+- main.c 2043-2109: xrdp_m3_tx_port_setup_one(port) — per-lport DS queue qbase+port, flow enable
+  port+1, scheduler/queue cfg, sets txp[port].ready and tx.ready/tx.qm_q only when port==tx.port.
+- main.c 2111-2137: xrdp_m3_tx_setup() — legacy: single tx_port (unchanged); netdev_mode=1: loop
+  i=1..3 where nd_lport_mask & lport_ports & 0x0e, log `tx: netdev setup mask= ready_mask=`.
+- main.c 2311 / 2378: hard IRQ handlers call xrdp_m3_netdev_napi_schedule(ring); return IRQ_HANDLED
+  when scheduled, else IRQ_WAKE_THREAD (legacy path unchanged).
+- main.c 2337-2341 / 2410-2414: kthread RX handlers, after dump, if xrdp_m3_netdev_enabled() ->
+  xrdp_m3_netdev_rx_one(ring, &info, false) + continue (no legacy auto-reply/arl/recycle; netdev owns it).
+- main.c 4203-4213 / 4242-4249: in netdev_mode && rx_mode=1 use request_irq (shared, no thread);
+  otherwise request_threaded_irq as before.
+- main.c 4747/4753/4768/4947/4949: PHY link callbacks -> xrdp_m3_netdev_link_update(port, up) on
+  watcher link up, LINKCFG fail, watcher timeout, and lport_bringup link_cfg success/fail.
+- main.c 6131-6136: diag_phy_scan guard `if (!lport_ports) { pr_warn(...skipped...); return; }`
+  (p157a Oops fix: no MDIO/lport handle dereference when lport_ports==0).
+- main.c 9466: tx_setup condition `tx_auto_reply || tx_test > 0 || netdev_mode`.
+- main.c 9524-9530: after stage3 LPORT OK, if netdev_mode -> xrdp_m3_netdev_init().
+- main.c 9594-9662: main-side netdev hooks (ring_active, lport_ports_get, lport_ready,
+  tx_port_ready, src_mac_get, arl_hook, rx_count, rx_err, isr_ack).
+- main.c 9828-9834: netdev_mode forces tx_auto_reply=false, tx_test=0 before tx_parse_params; loaded
+  log (9835-9854) extended with netdev_mode/nd_lport_mask/rx_mode/napi_budget/nd_mac/nd_name.
+- main.c 10033-10050: netdev param validation + netdev_mode requires stage=3, lport_ports!=0,
+  nd_lport_mask & lport_ports & 0x0e != 0.
+- main.c 10229: exit calls xrdp_m3_netdev_exit() after all IRQs freed (rec17/18, feed, ring34, ring0)
+  and before xrdp_m3_arl_cleanup_tracked().
+- new xrdp_m3_netdev.c/.h: params (netdev_mode=0, nd_lport_mask=0x2, rx_mode=0, napi_budget=64,
+  nd_mac="", nd_name="m3lan"), m3lanN single-queue netdevs (open/stop/start_xmit/get_stats64/
+  change_mtu/validate_addr), shared NAPI per ring (added when rx_mode=1, anchored on first netdev),
+  per-netdev carrier, RX vport->lport dispatch to skb/netif_rx (rx_mode=0) or netif_receive_skb
+  (rx_mode=1), mandatory recycle to feed, MAC via kerSysGetMacAddress ulId {0,4,3,2} with nd_mac
+  override for lport1 and deterministic fallback, unregister/free cleanup and exit summary.
+
+Build (linux-6.18.69 out-of-tree module, incremental):
+- command: make -C <linux-6.18.69> ARCH=arm64 CROSS_COMPILE=<aarch64-openwrt-linux-musl-> \
+    M=/home/enthlinn/BGW320/port/xrdp MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 modules
+  (modules.order moved aside before make, restored byte-identically after make)
+- BUILD_RC=0; log: port/xrdp/logs/m3-build-p171.log sha256 ceac3048cae55f9146642adb1b63c9fa6d6c7e7262c337beb7c6f42e5e392942
+- modpost: only expected "missing MODULE_DESCRIPTION()" warning; unresolved=0; warnings in
+  xrdp_m3_probe_main.c / xrdp_m3_netdev.c = 0
+- vermagic 6.18.69 SMP mod_unload aarch64; license GPL; depends bcm_lport_phys,bcm_support_probe,bdmf_probe;
+  softdep pre: bcm_support_probe bdmf_probe bcm_lport_phys
+- nm -u count: 138 (p155 112; +26 net new, 0 removed):
+  __napi_schedule __netdev_alloc_skb __netif_napi_del_locked __pskb_pull_tail __skb_pad
+  alloc_etherdev_mqs dev_addr_mod dev_kfree_skb_any_reason eth_type_trans eth_validate_addr
+  free_netdev kerSysGetMacAddress napi_complete_done napi_disable napi_enable napi_schedule_prep
+  netif_carrier_off netif_carrier_on netif_napi_add_weight_locked netif_receive_skb netif_rx
+  register_netdev skb_put strlen synchronize_net unregister_netdev
+
+Module sizes and strip:
+- unstripped (kept): port/xrdp/m3-build/xrdp_m3_probe.ko size 6646536 sha256
+  ec18902898e3525b2d739156a60eacfedce0f3eb9bc06789597f1de2b4b181c9
+- strip: aarch64-openwrt-linux-musl-strip --strip-debug (preserves .symtab/.strtab)
+- stripped/embedded: port/xrdp/xrdp_m3_probe.ko size 1636240 sha256
+  85d7eacad80cac6bb401f7b53fb4fe14105d336e2b82e43587f5b209d99ff255
+  (size: text=591641 data=198010 bss=30973)
+- p155 embedded was 1611344 bytes; delta +24896 bytes (new netdev.c/.h + PH3).
+
+Repack (repack_m3.py, base k618p152.elf, dest lib/modules/6.18.69/xrdp_m3_probe.ko):
+- base ELF sha256 0e3747588d0c370dacada62076ea9b40a026d4f14a6ae9c2a04aff347b53faed (unchanged)
+- base archive entries=795 raw=31534588 padded=31534592
+- new archive entries=795 raw=26714812 padded=26715136
+- capacity 31570436, used 26715136, slack 4855300 bytes
+- __initramfs_size 31534592 -> 26715136 at offset 42147168; post-initramfs preserved 1274528 bytes
+- verification: ELF prefix OK; cpio entries OK; post-initramfs bytes OK
+- embedded xrdp_m3_probe.ko readback from k618p171.elf: size 1636240,
+  sha256 85d7eacad80cac6bb401f7b53fb4fe14105d336e2b82e43587f5b209d99ff255 == stripped ko sha
+
+Artifacts / checksums:
+- port/owrt-test/k618p171.elf size 43425800 sha256
+  2f9aff8e887f5b9cbbe97e3fe72d0add19e04cead82ecf44c45ea9de5a8e3dbf
+- port/owrt-test/k618p171.dtb size 7665 sha256
+  621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15 (copy of k618p152.dtb)
+- port/owrt-test/p171_run.py (derived from p155_run.py; P1..P5 default values identical to p155;
+  TAG=p171; markers/output names P171/p171; python3 -m py_compile OK; P5 recommended lines in header)
+- port/owrt-test/p171-build.txt (this file)
+- docs/plans/M8-nd1-design.md (implementation/line map/deviations/risks)
+- logs/m3-build-p171.log sha256 ceac3048cae55f9146642adb1b63c9fa6d6c7e7262c337beb7c6f42e5e392942
+- No /mnt/c/tftproot write performed (per instruction not to touch TFTP/tftproot); no board access,
+  no serial/HA/TFTP. p152 ELF sha 0e374758... and p155 ELF sha f10defae... unchanged.

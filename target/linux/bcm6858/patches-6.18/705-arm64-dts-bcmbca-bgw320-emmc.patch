@@ -1,0 +1,40 @@
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm96858-bgw320-505.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm96858-bgw320-505.dts
+@@ -154,3 +154,37 @@
+ &nand_controller {
+ 	status = "disabled";
+ };
++
++/*
++ * eMMC / SDHCI controller at 0xff858000 (bus@ff800000 offset 0x58000).
++ *
++ * The BGW320-505 eMMC is soldered and the boardparm table has no SD card
++ * detect external IRQ, so the host is non-removable and has no card-detect
++ * or write-protect GPIO.  Keep the vendor 8-bit, 3.3V-only (no-1-8-v)
++ * setup.  Register windows match the vendor DTB exactly:
++ *   sdhci-base       0xff858000 (SDHCI core)
++ *   sdhci-topcfg     0xff858100 (EMMC_TOP_CFG)
++ *   sdhci-boot       0xff858200 (EMMC_BOOT)
++ *   sdhci-ahbss-ctrl 0xff858300 (AHBSS_CTRL)
++ * The vendor 4.19 DTS has no clock-frequency and the vendor PMC has no
++ * BCM96858 SDHCI PLL entry, so the driver uses the hardware CAPS base
++ * clock; periph_clk is the 200 MHz fixed-clock feeding the SDHCI block.
++ */
++&{/bus@ff800000} {
++	sdhci: sdhci@58000 {
++		compatible = "brcm,bcm63xx-sdhci";
++		reg = <0x58000 0x100>,
++		      <0x58100 0x100>,
++		      <0x58200 0x40>,
++		      <0x58300 0x100>;
++		reg-names = "sdhci-base", "sdhci-topcfg", "sdhci-boot",
++			    "sdhci-ahbss-ctrl";
++		interrupts = <GIC_SPI 95 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&periph_clk>;
++		clock-names = "core";
++		bus-width = <8>;
++		non-removable;
++		no-1-8-v;
++		status = "okay";
++	};
++};

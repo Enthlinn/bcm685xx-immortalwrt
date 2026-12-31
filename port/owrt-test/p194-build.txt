@@ -1,0 +1,77 @@
+p194 / p194m build record (M8 DP4 p194 fixes: RX ISR end-clear race, BBH diagnostic
+mapping, safe tx_test defaults, early loaded marker; overlay recycle_rings=1 ring34=0)
+Date: 2026-12-31 (Asia/Shanghai)
+
+Source (gen-src/ NOT modified):
+- port/xrdp/xrdp_m3_probe_main.c 11814 lines sha256 f19255f01450f48650aa4c32302cdb61ec13a76b3e2f575deed798bcb0849e03
+- port/xrdp/xrdp_m3_netdev.c and xrdp_m3_netdev.h unchanged from p192
+- changed only in main.c:
+  101 version m3-2026-12-31-p194
+  227-245 board_ip default 192.168.1.77; src_mac default ""; new tx_board_ip, tx_src_mac
+  1311-1330 tx state auto_src_mac/test_board_ip/test_board_ip_override
+  2012-2075 tx_get_lport_mac, bbh_block_for_lport (0<->4), parse_params auto/override
+  2272-2434 reply funcs take smac; rx_reply per-vport lport MAC; tx_send_test prints src_from/board_ip_from
+  2643-2742 m9_tx_test per-port MAC/test_board_ip, BBH reads via bbh_blk, print bbh_tx[block] lport=port
+  2865-2870 RXQ0 threaded handler end W1C removed (hard handler start clear kept)
+  2942-2943 ring34 threaded handler end W1C removed
+  11130-11140 netdev_src_mac_get fallback safe default in auto mode
+  11185-11188 short early pr_info marker at top of xrdp_m3_probe_init
+
+Build (linux-6.18.69 out-of-tree, incremental main.c only):
+- toolchain: immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin
+- command: PATH=<toolchain>/bin:$PATH make -C .../linux-bcm6858_generic/linux-6.18.69 ARCH=arm64
+  CROSS_COMPILE=aarch64-openwrt-linux-musl- M=/home/enthlinn/BGW320/port/xrdp
+  MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 modules
+- BUILD_RC=0; main.c warning=0 (only pre-existing include/modpost warnings, STAGING_DIR unset,
+  missing MODULE_DESCRIPTION modpost warning)
+- log: port/xrdp/logs/m3-build-p194.log 36 lines, sha256 f19cca6678209ce0dd6681928d3fa9f59b826317e094fbb94bab410db15ea53b
+- unstripped: port/xrdp/m3-build/xrdp_m3_probe.ko 6,766,072 B
+  sha256 1cbebe0e3480459f738ec15a3764fc28a3e4956562b158dd35764e2e235e0422
+- stripped: port/xrdp/xrdp_m3_probe.p194.ko 1,681,936 B
+  sha256 d3b41648dde8fbbf68c9dc40a5ddb027bf4483517464be14d845fee327cffc05
+  via aarch64-openwrt-linux-musl-strip --strip-debug
+- nm -u: 149 lines, port/xrdp/logs/p194-nm-u.txt sha256 0dd802d7a6af448a32ca1fccc60f74bf458454bb802b9545bd8263c874feb4cc
+  (identical symbol list to p192; no new unresolved symbols)
+- modinfo vermagic 6.18.69 SMP mod_unload aarch64; parm tx_board_ip/tx_src_mac present
+
+Repack (p194_build.py, base k618p190.elf, lport bcm_lport_phys.p191.ko):
+- base elf k618p190.elf sha256 9ebb17358d7ab3338b52a0eae065561bd59a1696c499628b3519cedbd960a66f
+- base dtb k618p190.dtb sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+- lport ko bcm_lport_phys.p191.ko 1,735,840 B sha256 ab17a5c4b8701a276072c271fda3a61b740975ba6512d23928f67cb21c55ba4a
+- p194_overlay/60-xrdp-m3 424 B sha256 c99aafd9d8ab659d788d6fa4a0048c109efaffda1db8a5124a094be8cebf25c9
+  line: stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60
+        phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0
+        recycle_rings=1 ring34=0 feed_entries=2048
+- p194m_overlay/60-xrdp-m3 355 B sha256 3c33264538c070d30b9f8413ba2166afa5d7df55f6653b10d1f29e0b8d0c0943
+  line: stage=3 enable_writes=1 lport_ports=0x1f nd_lport_mask=0x1f phy_init=0 phy_poll=0
+        link_cfg=1 netdev_mode=1 diag=0 recycle_rings=1 ring34=0 feed_entries=2048
+
+p194:
+- output port/owrt-test/k618p194.elf 43,425,800 B
+  sha256 183ffbf2d47556dea15e0b850d5180c98c638770a1b6258216428b568a8d124b
+  md5    7a43723c6e895f7f2bdc78d02772cd77
+- dtb k618p194.dtb 7,661 B sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  md5 3e9ecab17c3cfdecfec12f151f0342bc
+- archive entries=801 real=800 raw=28,738,632 padded=28,739,072 slack=2,831,364
+- embedded readback xrdp ko: 1,681,936 B sha256 d3b41648... matches_input=True
+- embedded readback lport ko: 1,735,840 B sha256 ab17a5c4... matches_input=True
+- embedded readback 60-xrdp-m3: 424 B sha256 c99aafd9... matches_input=True
+- retained entries raw-identical to base (all non-replaced); 02_network raw-identical to p190
+
+p194m:
+- output port/owrt-test/k618p194m.elf 43,425,800 B
+  sha256 4c01cfbb1aa1b2445b9667917d959ffb2257eb5a6dc83b7fad37719f64f6d223
+  md5    552e62f3bf158438c3bc06408a3a9cef
+- dtb k618p194m.dtb 7,661 B sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  md5 3e9ecab17c3cfdecfec12f151f0342bc
+- archive entries=801 real=800 raw=28,738,564 padded=28,739,072 slack=2,831,364
+- embedded readback xrdp ko: 1,681,936 B sha256 d3b41648... matches_input=True
+- embedded readback lport ko: 1,735,840 B sha256 ab17a5c4... matches_input=True
+- embedded readback 60-xrdp-m3: 355 B sha256 3c332645... matches_input=True
+- retained entries raw-identical to base; 02_network raw-identical to p190
+
+Verification: python3 p194_build.py RC=0; refuses overwrite; earlier p187/p188/p189/p190/p190w/p191/p192/p192m hashes verified
+unchanged; p194/p194m embedded readbacks match; no other package added/removed.
+
+Note: final build log is the 36-line incremental main.c rebuild (the initial
+full rebuild log was overwritten). Early full build also RC=0 with same compiler flags.

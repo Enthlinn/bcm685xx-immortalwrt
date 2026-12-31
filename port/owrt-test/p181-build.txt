@@ -1,0 +1,137 @@
+p181 build record (M8-WF2 Phase 1: W3 ready-poll dhd + W4 boot WiFi autostart; Phase 2 board test NOT done)
+Date: 2026-12-30 10:23 CST (Asia/Shanghai)
+TAG selection: p181 (checked port/owrt-test/: no k618p181.elf/.dtb or p181-build existed before
+  writing; k618p180.elf/.dtb/p180-build/p180_build.py and all other TAGs untouched.
+  Note: M8-WRAPUP.md §3 item 1's old label "p181 护栏补测" refers to a planned direct run of
+  k618p171.elf (no image artifact); this WF2 TAG p181 owns k618p181.elf. Distinguish by ELF path.
+  /mnt/c/tftproot NOT written. No board/serial/HA/TFTP access in Phase 1. Zero eMMC write.)
+Docs: docs/plans/M8-wifi-boot.md (W3 mechanism / W4 integration / manifest / Phase 2 plan / risks);
+  M8-WRAPUP.md rows updated (section 1, 2.6, 3.1, 3.7, 5).
+
+1) Base (verified before build and re-verified unchanged after):
+- port/owrt-test/k618p180.elf size 43425800 sha256
+  fa0f2bc372009bbe1938669a596be6e48687568e001ef0f47101a81c9102b30b (base unchanged True)
+- p180 base archive: entries=796 (real 795) raw=28650376 padded=28650496
+  capacity=31570436 slack=2919940
+- p180 embedded dhd.ko: size 6357776 sha256
+  d77e25da021e0cb6df14330953082297db88a59e0c867e15d2c34357a235f7e8
+  (baseline; /tmp backup /tmp/wf2-backup/dhd.ko)
+- p180 embedded xrdp_m3_probe.ko: 1636240 sha256
+  85d7eacad80cac6bb401f7b53fb4fe14105d336e2b82e43587f5b209d99ff255 == p171-build record
+- base modules retained: bcm_support_probe.ko 146504, bdmf_probe.ko 340160,
+  bcm_lport_phys.ko 1703504, gbpmdiag.ko 44640
+- base WiFi/SSH retained: dropbear 238787; libcrypto.so.3 4969440; libssl.so.3 1095460;
+  /opt/wifi/native/bin/{hostapd 514281, wpa_supplicant 473337, hostapd_cli 45155} + native libs;
+  start-wifi.sh 14541; etc/wifi/hostapd-{wpa2,5g-wpa2,5g,2g}.conf; etc/wlan/dhd/43684b0/
+  {rtecdc.bin 1957473, nvram*.txt}; etc/modules.d/40-bcm6858-drivers (29).
+
+2) W3 source/build (port/wifi/hnd17-src, Kbuild port/wifi/Kbuild, build entry port/wifi/probe.sh):
+- Baseline p180 dhd provenance: STAGE=BC (`./probe.sh -s BC -n ...`; log p64ioctl-round1.log),
+  6,357,776 B == immortalwrt/files/lib/modules/6.18.69/dhd.ko; modinfo vermagic
+  6.18.69 SMP mod_unload aarch64; depends=bcm_support_probe; 33 params incl iface_name,
+  dhd_mac_base, bgw_dfs_ap_ignore, passive_channel_skip.
+- Changes: dhd_proto.h adds `extern bool dhd_prot_wait_ready(dhd_pub_t *dhd, uint *elapsed_ms);`;
+  dhd_msgbuf.c implements polling of h2dring_ctrl_subn rd vs wr
+  (dhd_prot_dma_indx_get(H2D_DMA_INDX_RD_UPD, ring->id) when dma_d2h_ring_upd_support, else
+  dhd_bus_cmn_readshared(bus, &rd, RING_RD_UPD, ring->id)); sets ring->rd=rd on ready;
+  DHD17_READY_POLL_MS=10, DHD17_READY_KICK_MS=20, DHD17_READY_TIMEOUT_MS=2000; re-kicks
+  ctrl doorbell every 20 ms (IDMA_ACTIVE && mb_2_ring_fn: mb_2_ring_fn(bus,
+  (DMA_TYPE_IDMA<<DMA_TYPE_SHIFT)|ring->idma_index, TRUE); else mb_ring_fn(bus, ring->wr));
+  logs drained/timeout; fixed msleep(2000) fallback if !dhd/!prot/!bus, !ring->inited,
+  wr==0, or !mb_ring_fn. dhd_linux.c calls dhd_prot_wait_ready(dhd, &waited_ms) after
+  dhd_os_sdunlock and before DHD_LOCK in place of msleep(2000) (after dhd_prot_init, before
+  dhd_sync_with_dongle). No module param/interface changes.
+- Build command (workdir port/wifi): `./probe.sh -s BC -n w3-ready-round3`
+  log port/wifi/logs/w3-ready-round3-round1.log (compiled 1 object, rc=0).
+- New module: port/wifi/dhd.ko size 6362216 sha256
+  43536b941858f5a63139707efa6e7f4fcbe7f3d9fc4a48bf93b1a99dd022c986
+  md5 dcc47b2530e32baee9add2d91165dbf2 (+4440 B vs baseline).
+  modinfo: vermagic 6.18.69 SMP mod_unload aarch64; depends=bcm_support_probe; parameter set
+  identical to baseline (33 params, iface_name/dhd_mac_base retained). New strings
+  dhd_prot_wait_ready, "ctrl ring drained after %u ms", "timeout after %u ms (rd=%u wr=%u),
+  continuing"; baseline lacked them.
+
+3) W4 rootfs changes (all via p181_build.py, no removals):
+- Replaced etc/rc.local: size 132 -> 382 B, mode 0100664, ino 1519, sha256
+  544673ff8d8ee78ad1b84059439ed04bf9dc427199024654ed7d14c86575c305. Same header + background
+  hook: `if [ -x /usr/sbin/wifi-autostart.sh ]; then /usr/sbin/wifi-autostart.sh </dev/null
+  >/dev/null 2>&1 & fi` before exit 0. Executed by etc/init.d/done (S95done) boot().
+- Replaced lib/modules/6.18.69/dhd.ko: 6357776 -> 6362216 B, mode 0100664, ino 1520, sha256
+  43536b941858f5a63139707efa6e7f4fcbe7f3d9fc4a48bf93b1a99dd022c986.
+- Added etc/modules.d/50-dhd: size 49 B, mode 0100644, ino 1521, sha256
+  a1bc1941d44f8b76732270fe46a0a19175d6327caf6a0317e0589ae83a0e527a; content:
+  `dhd iface_name=wl dhd_mac_base=20:78:52:c9:7d:37\n`.
+  kmodloader (boot S10) reads 40-bcm6858-drivers first (bcm_support_probe, bdmf_probe) then
+  50-dhd; split at first space -> module dhd + opts; load_modprobe at end.
+- Added usr/sbin/wifi-autostart.sh: size 1327 B, mode 0100755, ino 1522, sha256
+  758f5cd3a59e384d73d768506107cb04510b653bf5dbed0c8f46886a6d5a324b.
+  Logs /tmp/wifi-autostart.log with /proc/uptime; waits up to 10 s for /sys/class/net/wl0
+  (ERROR+exit if missing); starts:
+    wl0: start-wifi.sh -i wl0 -m 5g -p bgwtest1234 -C 36 -w 12 -b br-lan start
+    wl1: start-wifi.sh -i wl1 -m 5g -p bgwtest1234 -C 149 -w 8 -b br-lan start
+    wl2: start-wifi.sh -i wl2 -m 2g -p bgwtest1234 -C 6 -w 8 -b br-lan start
+  logs rc + hostapd pid per iface, then done. All start-wifi.sh/hostapd templates untouched.
+  No auto xrdp load (E4 needs manual xrdp insmod params). No bridge auto-create (start-wifi
+  skips addif if br-lan absent; WARN logged).
+
+4) Repack layout (port/owrt-test/p181_build.py, read-only repack_m3 helpers, atomic write,
+   refuses existing outputs; runs post-write re-read validation):
+- No entries removed. All 793 unchanged entries keep byte-identical raw newc records/order.
+- New archive: entries=798 (real 797) raw=28656720 padded=28657152 capacity=31570436
+  slack=2913284 B (used 28657152; +6624 B vs p180; still 2.91 MB free).
+- New inos 1519..1522 (max base ino 1518 + 1..4).
+- __initramfs_size at payload offset 42147168: 28650496 -> 28657152 (LE uint64).
+- padding and gap (to SIZE_OFF) zero-filled; ELF prefix 0x1000 unchanged; kernel payload
+  0..10576732 unchanged; post-initramfs bytes (SIZE_OFF+8..EOF) unchanged; ELF size 43425800.
+- DTB rebuilt from port/owrt-test/logs/p180d.dts via dtc (loglevel=4, no ignore_loglevel):
+  k618p181.dtb size 7661 sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  md5 3e9ecab17c3cfdecfec12f151f0342bc == /mnt/c/tftproot/k618p180d.dtb (read never; sha
+  known from prior task record; dtb source has no tftproot dependency).
+
+5) Verification:
+- p181_build.py in-memory + post-write: ELF prefix OK; kernel prefix OK; cpio entries OK;
+  post-initramfs bytes OK; all unchanged records raw-identical OK; WiFi/SSH/xrdp/dep entries
+  retained OK; no duplicate names OK; base unchanged True.
+- Independent verifier port/owrt-test/p181_verify.py (standalone newc parser, no repack_m3
+  import): logs/p181-verify.txt => checks=67 passed=67 failed=0 OVERALL PASS. Includes ELF/dtb
+  sha/size, p180 unchanged, prefix/post-initramfs, size field/capacity/slack, cpio entry count/
+  unique names+inos, zero pad/gap, 793 kept records raw-identical, replaced/added data/mode/ino,
+  rc.local + autostart `/bin/sh -n` syntax, key retained hashes (xrdp 85d7eaca…, gbpmdiag
+  590f1104…, dropbear, libcrypto/libssl, hostapd/wpa_supplicant/hostapd_cli, start-wifi.sh,
+  rtecdc.bin), dhd modinfo vs baseline (vermagic/depends/33 params), W3 marker strings.
+- logs: port/owrt-test/logs/p181-repack.txt (build output), logs/p181-verify.txt.
+
+6) Artifacts / checksums:
+- port/owrt-test/k618p181.elf size 43425800
+  sha256 b6f6146eea4554e70d84b6c76df44991742c3770e1a0f9741b53032020add4e8
+  md5 63d6fb7c000d5f9e002136852dbe9d99
+- port/owrt-test/k618p181.dtb size 7661
+  sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  md5 3e9ecab17c3cfdecfec12f151f0342bc
+- port/owrt-test/p181_build.py size 18980
+  sha256 d5cf25f6c07d65d83c2f789d270ff3bcfe63f89c4cf92e48eeb1e5fdc9d8e339
+- port/owrt-test/p181_verify.py size 13544
+  sha256 c50cb4dfc1a680efeeaa59ebfbc265850d9016aef3b9ef0347ea280e750a8d77
+- port/owrt-test/logs/p181-repack.txt size 3410
+  sha256 7704a8afe1fe3440eecf47796053b4ddb1a041e1739e9924ff51ee4618964107
+- port/owrt-test/logs/p181-verify.txt size 4446
+  sha256 b7725994db016639843aa0ea07d1aaa825ffdb2e0352a01ddb197c4fa0e240a7
+- port/owrt-test/p181-build.txt (this file)
+- port/wifi/dhd.ko size 6362216 (source module embedded; W3 build)
+  sha256 43536b941858f5a63139707efa6e7f4fcbe7f3d9fc4a48bf93b1a99dd022c986
+- docs/plans/M8-wifi-boot.md (mechanism/integration/manifest/Phase 2 plan/risks)
+  size 19449 sha256 51c8fd60d5bafff45d50787e238a4a314c703c94d2a56db2cb344e7ca030ec24
+- docs/plans/M8-WRAPUP.md updated (WF2 Phase 1 rows; naming note for old p181 guard label)
+  sha256 e37699784b2471a11177561d348af0ba3531023ce42da62019dd18f4209e1473
+- /mnt/c/tftproot NOT written; Phase 1 no board/serial/HA/TFTP access.
+
+7) Phase 2 (pending lead green light; board currently held by WF1):
+- Before boot: copy k618p181.elf/.dtb to /mnt/c/tftproot (Phase 2 only), then run runner with
+  TAG=p181 DTB=k618p181.dtb ELF=k618p181.elf (e.g. p125_boot.py, parameter names per runner).
+- Acceptance: cold boot; within 40 s `lsmod` dhd, `ip link` wl0/1/2, hostapd AP-ENABLED on
+  wl0 (ch36, bgwtest1234); dmesg read `ctrl ring drained after X ms`; compare boot->wl0 ready
+  vs p180d manual (expect >=1.5 s saving; fallback/timeout path also recorded); phone connects
+  (BSSID 20:78:52:c9:7d:39) + 60 s throughput regression; 0 oops/WARN; optional E4 xrdp manual
+  load with max_pkts=0 dump_limit=0 rx_budget=256 ring34=1; finish HA off, zero eMMC.
+- Rollback: p180 ELF unchanged; remove/ignore 50-dhd or rc.local hook, or boot p180d and do
+  manual insmod/start-wifi.

@@ -1,0 +1,164 @@
+#include <linux/module.h>
+#include <linux/export-internal.h>
+#include <linux/compiler.h>
+
+MODULE_INFO(name, KBUILD_MODNAME);
+
+__visible struct module __this_module
+__section(".gnu.linkonce.this_module") = {
+	.name = KBUILD_MODNAME,
+	.init = init_module,
+#ifdef CONFIG_MODULE_UNLOAD
+	.exit = cleanup_module,
+#endif
+	.arch = MODULE_ARCH_INIT,
+};
+
+KSYMTAB_FUNC(bdmf_register_aggregate_types, "", "");
+KSYMTAB_FUNC(bdmf_register_plugins, "", "");
+KSYMTAB_FUNC(bdmf_unregister_aggregate_types, "", "");
+KSYMTAB_FUNC(bdmf_unregister_plugins, "", "");
+KSYMTAB_FUNC(bdmf_attr_by_name, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_get_as_buf, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_set_as_buf, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_get_as_num, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_set_as_num, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_get_as_string, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_set_as_string, "", "");
+KSYMTAB_FUNC(bdmf_configure, "", "");
+KSYMTAB_FUNC(bdmf_attr_get_hlp, "", "");
+KSYMTAB_FUNC(bdmf_attr_get_num_hlp, "", "");
+KSYMTAB_FUNC(bdmf_attr_get_enum_val_hlp, "", "");
+KSYMTAB_FUNC(bdmf_attr_get_enum_hlp, "", "");
+KSYMTAB_FUNC(bdmf_attr_get_enum_text_hlp, "", "");
+KSYMTAB_FUNC(bdmf_attr_help, "", "");
+KSYMTAB_FUNC(bdmf_attr_help_compact, "", "");
+KSYMTAB_FUNC(bdmf_attr_aggregate_type_register, "", "");
+KSYMTAB_FUNC(bdmf_attr_aggregate_type_unregister, "", "");
+KSYMTAB_FUNC(bdmf_attr_aggregate_type_find, "", "");
+KSYMTAB_FUNC(bdmf_attr_aggr_type_put, "", "");
+KSYMTAB_FUNC(bdmf_attr_aggregate_type_get_next, "", "");
+KSYMTAB_FUNC(bdmf_mattr_set, "", "");
+KSYMTAB_FUNC(bdmf_mattr_get, "", "");
+KSYMTAB_FUNC(bdmf_mattr_alloc, "", "");
+KSYMTAB_FUNC(bdmf_mattr_free, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_add_as_num, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_add_as_string, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_add_as_buf, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_delete, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_get_next, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_find_by_string, "", "");
+KSYMTAB_FUNC(bdmf_attrelem_find, "", "");
+KSYMTAB_FUNC(bdmf_attr_val_to_s_object, "", "");
+KSYMTAB_FUNC(bdmf_attr_s_to_val_object, "", "");
+KSYMTAB_FUNC(bdmf_strhex, "", "");
+KSYMTAB_FUNC(bdmf_type_register_ext, "", "");
+KSYMTAB_FUNC(bdmf_type_register, "", "");
+KSYMTAB_FUNC(bdmf_type_unregister, "", "");
+KSYMTAB_FUNC(bdmf_type_get_next, "", "");
+KSYMTAB_FUNC(bdmf_type_find_get, "", "");
+KSYMTAB_FUNC(bdmf_type_get, "", "");
+KSYMTAB_FUNC(bdmf_type_put, "", "");
+KSYMTAB_FUNC(bdmf_type_info, "", "");
+KSYMTAB_FUNC(bdmf_type_num_attrs, "", "");
+KSYMTAB_FUNC(bdmf_lock, "", "");
+KSYMTAB_FUNC(bdmf_unlock, "", "");
+KSYMTAB_FUNC(bdmf_get, "", "");
+KSYMTAB_FUNC(bdmf_put, "", "");
+KSYMTAB_FUNC(bdmf_new_and_configure, "", "");
+KSYMTAB_FUNC(bdmf_new_and_set, "", "");
+KSYMTAB_FUNC(bdmf_destroy, "", "");
+KSYMTAB_FUNC(bdmf_find_get, "", "");
+KSYMTAB_FUNC(bdmf_get_next, "", "");
+KSYMTAB_FUNC(bdmf_get_next_child, "", "");
+KSYMTAB_FUNC(bdmf_help, "", "");
+KSYMTAB_FUNC(bdmf_object_name, "", "");
+KSYMTAB_FUNC(bdmf_object_parent_set, "", "");
+KSYMTAB_FUNC(bdmf_is_linked, "", "");
+KSYMTAB_FUNC(bdmf_link, "", "");
+KSYMTAB_FUNC(bdmf_unlink, "", "");
+KSYMTAB_FUNC(bdmf_get_next_us_link, "", "");
+KSYMTAB_FUNC(bdmf_get_next_ds_link, "", "");
+KSYMTAB_FUNC(bdmf_ds_link_to_object, "", "");
+KSYMTAB_FUNC(bdmf_us_link_to_object, "", "");
+KSYMTAB_FUNC(bdmf_find_get_by_name, "", "");
+KSYMTAB_FUNC(bdmf_reference_add, "", "");
+KSYMTAB_FUNC(bdmf_reference_free, "", "");
+KSYMTAB_FUNC(bdmf_trace_session_add, "", "");
+KSYMTAB_FUNC(bdmf_trace_session_delete, "", "");
+KSYMTAB_FUNC(bdmf_trace_level, "", "");
+KSYMTAB_FUNC(bdmf_trace_level_set, "", "");
+KSYMTAB_FUNC(bdmf_trace, "", "");
+KSYMTAB_DATA(bdmf_global_trace_level, "", "");
+KSYMTAB_FUNC(bdmf_session_open, "", "");
+KSYMTAB_FUNC(bdmf_session_close, "", "");
+KSYMTAB_FUNC(bdmf_session_write, "", "");
+KSYMTAB_FUNC(bdmf_session_vprint, "", "");
+KSYMTAB_FUNC(bdmf_session_print, "", "");
+KSYMTAB_FUNC(bdmf_session_access_right, "", "");
+KSYMTAB_FUNC(bdmf_session_data, "", "");
+KSYMTAB_FUNC(bdmf_session_name, "", "");
+KSYMTAB_FUNC(bdmf_session_hexdump, "", "");
+KSYMTAB_FUNC(bdmf_error_range_register, "", "");
+KSYMTAB_FUNC(bdmf_error_range_unregister, "", "");
+KSYMTAB_FUNC(bdmf_strerror, "", "");
+KSYMTAB_FUNC(bdmf_alloc, "", "");
+KSYMTAB_FUNC(bdmf_free, "", "");
+KSYMTAB_FUNC(bdmf_alloc_uncached, "", "");
+KSYMTAB_FUNC(bdmf_free_uncached, "", "");
+KSYMTAB_FUNC(bdmf_task_create, "", "");
+KSYMTAB_FUNC(bdmf_task_destroy, "", "");
+KSYMTAB_FUNC(bdmf_task_get_name, "", "");
+KSYMTAB_FUNC(bdmf_task_get_current, "", "");
+KSYMTAB_FUNC(bdmf_mutex_init, "", "");
+KSYMTAB_FUNC(bdmf_mutex_lock, "", "");
+KSYMTAB_FUNC(bdmf_mutex_unlock, "", "");
+KSYMTAB_FUNC(bdmf_ta_mutex_init, "", "");
+KSYMTAB_FUNC(bdmf_ta_mutex_lock, "", "");
+KSYMTAB_FUNC(bdmf_ta_mutex_unlock, "", "");
+KSYMTAB_FUNC(bdmf_ta_mutex_delete, "", "");
+KSYMTAB_FUNC(bdmf_reent_fastlock_init, "", "");
+KSYMTAB_FUNC(bdmf_reent_fastlock_lock, "", "");
+KSYMTAB_FUNC(bdmf_reent_fastlock_unlock, "", "");
+KSYMTAB_FUNC(bdmf_vprint, "", "");
+KSYMTAB_FUNC(bdmf_print, "", "");
+KSYMTAB_FUNC(bdmf_file_open, "", "");
+KSYMTAB_FUNC(bdmf_file_close, "", "");
+KSYMTAB_FUNC(bdmf_file_read, "", "");
+KSYMTAB_FUNC(bdmf_file_write, "", "");
+KSYMTAB_FUNC(bdmf_timer_init, "", "");
+KSYMTAB_FUNC(bdmf_int_disconnect, "", "");
+KSYMTAB_FUNC(bdmf_queue_create, "", "");
+KSYMTAB_FUNC(bdmf_queue_delete, "", "");
+KSYMTAB_FUNC(bdmf_queue_send, "", "");
+KSYMTAB_FUNC(bdmf_queue_receive, "", "");
+KSYMTAB_FUNC(bdmf_semaphore_create, "", "");
+KSYMTAB_FUNC(bdmf_semaphore_give, "", "");
+KSYMTAB_FUNC(bdmf_semaphore_take, "", "");
+KSYMTAB_DATA(sysb_recycle_to_feed_cb, "", "");
+KSYMTAB_FUNC(bdmf_sysb_headroom_size_set, "", "");
+KSYMTAB_FUNC(bdmf_sysb_databuf_recycle, "", "");
+KSYMTAB_FUNC(bdmf_sysb_recycle, "", "");
+KSYMTAB_FUNC(bdmf_int_connect, "", "");
+KSYMTAB_FUNC(bdmf_int_enable, "", "");
+KSYMTAB_FUNC(bdmf_int_disable, "", "");
+KSYMTAB_FUNC(bdmfmon_dir_add, "", "");
+KSYMTAB_FUNC(bdmfmon_dir_find, "", "");
+KSYMTAB_FUNC(bdmfmon_token_name, "", "");
+KSYMTAB_FUNC(bdmfmon_cmd_add, "", "");
+KSYMTAB_FUNC(bdmfmon_session_open, "", "");
+KSYMTAB_FUNC(bdmfmon_session_close, "", "");
+KSYMTAB_FUNC(bdmfmon_parse, "", "");
+KSYMTAB_FUNC(bdmfmon_stop, "", "");
+KSYMTAB_FUNC(bdmfmon_is_stopped, "", "");
+KSYMTAB_FUNC(bdmfmon_dir_get, "", "");
+KSYMTAB_FUNC(bdmfmon_dir_set, "", "");
+KSYMTAB_FUNC(bdmfmon_parm_number, "", "");
+KSYMTAB_FUNC(bdmfmon_parm_is_set, "", "");
+KSYMTAB_FUNC(bdmfmon_enum_parm_stringval, "", "");
+KSYMTAB_FUNC(bdmfmon_token_destroy, "", "");
+KSYMTAB_DATA(bdmfmon_enum_bool_table, "", "");
+KSYMTAB_FUNC(bdmfmon_find_named_parm, "", "");
+
+MODULE_INFO(depends, "bcm_support_probe");
+

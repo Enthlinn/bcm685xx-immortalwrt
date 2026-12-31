@@ -1,0 +1,112 @@
+p188 build record (DP3b steady-state DA/FWD path, parser fix release for p179)
+Date: 2026-12-30 (Asia/Shanghai)
+Base: p179 source (m3-2026-12-26-p179) + fixes to arl_add_extra / arl_del_mac CSV parsers
+TAG selection: p188 requested by lead; no k618p188/p188 artifacts existed in port/owrt-test/,
+  port/owrt-test/logs/, port/xrdp/logs/ or /mnt/c/tftproot before writing. p179 artifacts
+  (k618p179.elf/.dtb, p179_run.py, p179-build.txt) preserved untouched.
+Scope: only port/xrdp/xrdp_m3_probe_main.c + new runner files (p188_run.py, p188_arp.ps1,
+  p188_parser_test.py). Did not touch gen-src/, netdev.c/.h, Makefile; did not write eMMC;
+  did not access board/serial/HA/TFTP; copied p188 ELF/DTB to /mnt/c/tftproot per task.
+NOTE: shared workspace main.c/netdev.c/.h contain concurrent XFI/per-lport changes from other
+  agents (XFI p2: lport_ports bits 0..4, tx_port 0..4, netdev mask 0x1e, etc.) which were
+  preserved as-is. p188 therefore also includes those shared-HEAD changes vs p179.
+
+Source checksums:
+- port/xrdp/xrdp_m3_probe_main.c sha256 c245262a07314e5b9d04f56de8f145010ce94257e2263c2cfb46759969fd316a
+- port/xrdp/xrdp_m3_netdev.c     sha256 898ba79d1b8db11a102e78dfc64222de68b853cefdfacf616fb561906c65094f
+- port/xrdp/xrdp_m3_netdev.h     sha256 94cddee7b25a48e3aec18b2d28c74b79ebefebb425b55bee29743fea4444d2eb
+- port/xrdp/Makefile             sha256 91bf2e93976db6716015403613843dfa76ba89d9f489e88a4fee1e88b13e9aac (unchanged)
+
+Changes since p179 (line numbers in current main.c):
+- main.c 98: XRD_M3_VERSION "m3-2026-12-30-p188".
+- main.c 3046-3166: xrdp_m3_arl_parse_extra(): take leading 17 chars as MAC via
+  xrdp_m3_arl_parse_mac_tok(); if more remain require p[17]==':' (bad separator error);
+  split remainder after ':' into 0..4 optional fields (vid/vport/sa/da) with max-4 check
+  ("too many fields (max 4 optional fields after mac)"); original default fallback/ranges/
+  error style retained, plus empty/trailing ';'/empty middle/>16 entries validation.
+  Fixes p179 failure where every valid MAC (5 colons) hit "too many fields (max 5)".
+- main.c 3167-3237: xrdp_m3_arl_parse_del(): take leading 17-char MAC; remainder must be
+  empty or ':vid' (a second ':' -> "too many fields (max 2)"); vid 0..0x0fff default
+  arl_add_vid; up to 16 entries. Fixes p179 memchr(':') truncation to 2 chars.
+- main.c 10876-10878: new independent pr_info:
+  "xrdp_m3: dp3b loaded arl_add_extra=%s cnt=%u mcast_fwd=%d arl_del_mac=%s"
+  (original loaded line at 10853-10875 keeps field order/content; only appends DP3b fields
+  as in p179; independent line avoids serial console 1024-byte truncation seen in p179e).
+- xfi probe unused locals psrampkt/ddrdrop removed (warning cleanup only; no behavior change).
+- All other DP3b features from p179 unchanged: parameters at 349-357, track max 512 at 751,
+  DIAG ARL cfg appended fields at 2798, apply_static 3578-3806, exit cleanup 3516-3564,
+  init_flow_vport call 3965-3966, phy_scan guard 6639, exit cleanup call 11253.
+- keep list: M3_ARL_TRACK_MAX = 512 (same as p179; >= 1 static + 16 extra + 3 mcast + 256 learned).
+- Default equivalence: arl_add_extra="" arl_mcast_fwd=0 arl_del_mac="" keeps p171/p179
+  single arl_add_mac path and DIAG/loaded field order (only appended fields).
+
+Host parser unit test:
+- port/owrt-test/p188_parser_test.py extracts the real parse functions from main.c,
+  compiles with host gcc and runs 37 cases (39 PASS lines / 0 FAIL; SUMMARY
+  failures=0 cases=37). Log: port/owrt-test/logs/p188-parser-test.log
+  sha256 d754c27026e681c488945ede7505694bdf87a278c194d55198612d9360ecebeb
+- Verified required inputs:
+  "00:e0:1a:5c:24:a6:0:2:0:0;aa:bb:cc:dd:ee:02:0:2:0:0" -> 2 entries vid=0 vport=2 sa=0 da=0
+  "01:00:5e:7f:ff:fa:0:2:0:0" -> 1 entry
+  "aa:bb:cc:dd:ee:ff" -> 1 entry defaults
+  "aa:bb:cc:dd:ee:ff:0" -> 1 entry vid=0
+  plus max bounds (vid 4095/vport 63/sa2/da2, 16 entries) and rejects (empty, ';',
+  trailing ';', 5 optional fields, bad separator, invalid ranges, 17 entries) with -EINVAL;
+  same for arl_del_mac (mac, mac:vid, bad inputs).
+
+Build (linux-6.18.69 out-of-tree, toolchain aarch64 c53 gcc 15.3.0 musl):
+- command: PATH=<toolchain>/bin:$PATH make -C <linux-6.18.69> ARCH=arm64
+  CROSS_COMPILE=aarch64-openwrt-linux-musl- M=/home/enthlinn/BGW320/port/xrdp
+  MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 modules
+- port/xrdp/modules.order was absent before build (concurrent workspace cleanup) and remains
+  absent; m3-build/modules.order sha256 82ad96ec75c99619dde8587331d1c5f7cf343d6c521c0d5c6a26c5f62f234293.
+  First make did a full clean rebuild (109 gen-src objects + main/netdev/stubs); after final
+  main.c edit incremental rebuild log saved as m3-build-p188.log (36 lines).
+- BUILD_RC=0; log port/xrdp/logs/m3-build-p188.log sha256
+  ceac3048cae55f9146642adb1b63c9fa6d6c7e7262c337beb7c6f42e5e392942 (byte-identical to
+  p171/p179 36-line incremental log).
+- xrdp_m3_probe_main.c warnings=0 errors=0 (only pre-existing header warnings from
+  bdmf_system_common.h and gen-src/access_macros.h, same as p171/p179); modpost only expected
+  "missing MODULE_DESCRIPTION()".
+- unresolved=0; nm -u count=140 (same as p179; includes memchr/strchr), saved at
+  port/xrdp/logs/p188-nm-u.txt sha256 cfbe2d08d19f5389c5b5b6c2eac8bc053e1a987e772281d2ec964bff0fd63779.
+- modinfo: license=GPL, depends=bcm_lport_phys,bcm_support_probe,bdmf_probe,
+  vermagic=6.18.69 SMP mod_unload aarch64; DP3b parm entries present.
+
+Module sizes/strip:
+- unstripped (kept): port/xrdp/m3-build/xrdp_m3_probe.ko size 6705008
+  sha256 76ffd813b5e20434bf4f7a7f0c654182ff4cbc97be6e7b0e32f7e813f92f0b0c
+- toolchain strip: aarch64-openwrt-linux-musl-strip --strip-debug
+- stripped/embedded: port/xrdp/xrdp_m3_probe.ko size 1664576
+  sha256 8904217009a9557650c0b71419fd79b511da156a10b13c5ce599601001ec23e0
+  size: text=607647 data=198026 bss=33805.
+
+Repack (port/owrt-test/repack_m3.py, base k618p152.elf, dest lib/modules/6.18.69/xrdp_m3_probe.ko):
+- base ELF sha256 0e3747588d0c370dacada62076ea9b40a026d4f14a6ae9c2a04aff347b53faed (unchanged)
+- base archive entries=795 raw=31534588 padded=31534592
+- new archive entries=795 raw=26743148 padded=26743296 (only embedded ko replaced; no
+  entries added/removed)
+- capacity 31570436 used 26743296 slack 4827140 bytes (p179 slack 4848132; -20992 padded)
+- __initramfs_size 31534592 -> 26743296 at offset 42147168; post-initramfs preserved 1274528 bytes
+- verification: ELF prefix OK; cpio entries OK; post-initramfs bytes OK; REPACK_RC=0
+- embedded xrdp_m3_probe.ko readback from k618p188.elf: size 1664576, sha256
+  8904217009a9557650c0b71419fd79b511da156a10b13c5ce599601001ec23e0 == stripped ko
+  (independent repack_m3 parse_cpio readback match=True)
+
+Artifacts/checksums:
+- port/owrt-test/k618p188.elf size 43425800
+  sha256 27951f4519244cc13eda06015bb6ac79609bc071ab115b1f2cc01abdba6ed63e
+  md5 41a6349b6469925eada66251c26edb2b
+- port/owrt-test/k618p188.dtb size 7665
+  sha256 621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15 (= k618p152.dtb)
+- /mnt/c/tftproot/k618p188.elf and k618p188.dtb copied (same sha256 as above, verified)
+- port/owrt-test/p188_run.py: copied from p179_run.py; TAG default p188, sentinels P188;
+  loaded marker "m3-2026-12-30-p188 loaded"; P2_EXTRA default "max_pkts=0" appended to P2
+  (override P2_EXTRA='' restores p179 P2); GO_AFTER_LPORT=1 defers GO file until stage3
+  "RX ready + LPORT bring-up OK"; P5_OVERRIDE retained; P1/P5 defaults unchanged; py_compile OK.
+- port/owrt-test/p188_arp.ps1: copy of p134_arp.ps1 + optional -GoWaitMs (default 15000 ms;
+  used by GO_AFTER_LPORT to wait longer than 15s); P134_* report tags unchanged.
+- port/owrt-test/p188_parser_test.py (parser unit test), port/owrt-test/p188-build.txt (this file)
+- docs/plans/M8-dp3b-design.md updated (p188 fixes/line map/build/runner/regression)
+- logs: port/xrdp/logs/m3-build-p188.log, p188-nm-u.txt, port/owrt-test/logs/p188-parser-test.log
+- p179/p171/p155/p152 artifacts unchanged. No board/serial/HA/TFTP access; tftproot copy done.

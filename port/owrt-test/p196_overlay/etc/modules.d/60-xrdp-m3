@@ -1,0 +1,3 @@
+# BGW320-505 M8 p196 SFP-2b (SFP+ cage AE 10G link bring-up): p196 ko + p196 support ko (sfp_ae + XIF/XPCSRX/XPCSTX init + final-verdict poll + sfp rescan); p190 LAN params + pon_mode=ae10 pon_laser=1 (pon_laser=1 authorizes GPIO59/MISC3.LASER_OE; SFP present required).
+bcm_lport_phys
+xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1

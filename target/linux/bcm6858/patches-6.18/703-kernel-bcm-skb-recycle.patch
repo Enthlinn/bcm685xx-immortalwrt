@@ -1,0 +1,31 @@
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -1073,6 +1073,15 @@
+ {
+ 	unsigned char *head = skb->head;
+ 
++	/* BCM6858: data buffers from FPM/GBPM are recycled by the vendor hook
++	 * instead of being kfree()d (they are interior pointers into a pool).
++	 */
++	if (skb->recycle_hook && (skb->recycle_flags & SKB_DATA_RECYCLE)) {
++		skb->recycle_hook(skb, skb->recycle_context, SKB_DATA_RECYCLE);
++		skb->recycle_flags &= SKB_DATA_NO_RECYCLE;
++		return;
++	}
++
+ 	if (skb->head_frag) {
+ 		if (skb_pp_recycle(skb, head))
+ 			return;
+@@ -1126,6 +1135,12 @@
+ {
+ 	struct sk_buff_fclones *fclones;
+ 
++	/* BCM6858 skb header recycling hook (4.1 KF NBUFF semantics). */
++	if (skb->recycle_hook && (skb->recycle_flags & SKB_RECYCLE)) {
++		skb->recycle_hook(skb, skb->recycle_context, SKB_RECYCLE);
++		return;
++	}
++
+ 	switch (skb->fclone) {
+ 	case SKB_FCLONE_UNAVAILABLE:
+ 		kmem_cache_free(net_hotdata.skbuff_cache, skb);

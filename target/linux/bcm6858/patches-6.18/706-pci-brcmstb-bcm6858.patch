@@ -1,0 +1,463 @@
+--- a/drivers/pci/controller/pcie-brcmstb.c
++++ b/drivers/pci/controller/pcie-brcmstb.c
+@@ -19,6 +19,7 @@
+ #include <linux/log2.h>
+ #include <linux/module.h>
+ #include <linux/msi.h>
++#include <linux/mutex.h>
+ #include <linux/of_address.h>
+ #include <linux/of_irq.h>
+ #include <linux/of_pci.h>
+@@ -69,6 +70,9 @@
+ #define  PCIE_MISC_MISC_CTRL_SCB_ACCESS_EN_MASK		0x1000
+ #define  PCIE_MISC_MISC_CTRL_CFG_READ_UR_MODE_MASK	0x2000
+ #define  PCIE_MISC_MISC_CTRL_MAX_BURST_SIZE_MASK	0x300000
++#define  PCIE_MISC_MISC_CTRL_PCIE_IN_WR_COMBINE_MASK	0x800
++#define  PCIE_MISC_MISC_CTRL_BURST_ALIGN_MASK		0xe0000
++#define  PCIE_MISC_MISC_CTRL_BURST_ALIGN(x)		((x) << 17)
+ 
+ #define  PCIE_MISC_MISC_CTRL_SCB0_SIZE_MASK		0xf8000000
+ #define  PCIE_MISC_MISC_CTRL_SCB1_SIZE_MASK		0x07c00000
+@@ -146,6 +150,53 @@
+ #define  PCIE_MISC_UBUS_BAR1_CONFIG_REMAP_ACCESS_EN_MASK	BIT(0)
+ #define PCIE_MISC_UBUS_BAR4_CONFIG_REMAP			0x410c
+ 
++#define PCIE_MISC_UBUS_CTRL				0x40a4
++#define  PCIE_MISC_UBUS_CTRL_WR_WITH_REPLY_MASK		BIT(14)
++
++#define PCIE_MISC_HARD_PCIE_HARD_DEBUG_REFCLK_OVERRIDE_MASK		BIT(16)
++#define PCIE_MISC_HARD_PCIE_HARD_DEBUG_REFCLK_OVERRIDE_IN_MASK	GENMASK(19, 17)
++#define PCIE_MISC_HARD_PCIE_HARD_DEBUG_REFCLK_OVERRIDE_OUT_MASK	BIT(20)
++
++/*
++ * BCM96858 (6858) PMC mailbox / PMBM and BPCM layout, taken from the vendor
++ * shared/opensource/pmc/impl1 and include/pmc headers.
++ *
++ * Note that PMC_DQM_REQ_NUM=0/RPL_NUM=1 (impl1, used by 96858); impl2 (6838)
++ * uses different queue offsets (0x1c10/0x1c20).
++ */
++#define BCM6858_PMC_PHYS			0x80200000
++#define BCM6858_PMC_SIZE			0x5000
++#define BCM6858_PROC_MON_PHYS			0x80280000
++#define BCM6858_PROC_MON_SIZE			0x1000
++#define BCM6858_PMC_CTRL_GPTMR2			0x10b4
++#define BCM6858_PMC_DQM_NOT_EMPTY_STS		0x1820
++#define BCM6858_PMC_DQM_REQ_Q			0x1c00
++#define BCM6858_PMC_DQM_RPL_Q			0x1c10
++#define BCM6858_PMC_DQM_RPL_STS			BIT(1)
++#define BCM6858_PMBM_OFFSET			0xc0
++#define BCM6858_PMBM_STRIDE			0x20
++#define BCM6858_PMBM_CTRL			0x00
++#define BCM6858_PMBM_WR_DATA			0x04
++#define BCM6858_PMBM_RD_DATA			0x0c
++#define BCM6858_PMBM_START			BIT(31)
++#define BCM6858_PMBM_WRITE			BIT(20)
++#define BCM6858_PMBM_TIMEOUT			BIT(30)
++/* BPCM word offsets (byte offset >> 2): zones[0].control=0x40, sr_control=0x28 */
++#define BCM6858_BPCM_ZONE0_CONTROL_WORD		16
++#define BCM6858_BPCM_SR_CONTROL_WORD		10
++#define BCM6858_BPCM_ZONE_DPG_CTL_EN		BIT(8)
++#define BCM6858_BPCM_ZONE_PWR_DN_REQ		BIT(9)
++#define BCM6858_BPCM_ZONE_PWR_UP_REQ		BIT(10)
++#define BCM6858_BPCM_ZONE_MEM_PWR_CTL_EN	BIT(11)
++#define BCM6858_BPCM_ZONE_BLK_RESET_ASSERT	BIT(12)
++#define BCM6858_BPCM_ZONE_PWR_ON_STATE		BIT(26)
++
++/* Vendor impl1 PMC command opcodes (include/pmc/command.h) */
++#define BCM6858_CMD_READ_BPCM_REG		11
++#define BCM6858_CMD_WRITE_BPCM_REG		13
++#define BCM6858_CMD_POWER_ZONE_ON_OFF		23
++#define BCM6858_CMD_POWER_ON_STATE		1
++
+ #define PCIE_MSI_INTR2_BASE		0x4500
+ 
+ /* Offsets from INTR2_CPU and MSI_INTR2 BASE offsets */
+@@ -232,6 +283,7 @@
+ 	BCM7425,
+ 	BCM7435,
+ 	BCM7712,
++	BCM6858,
+ };
+ 
+ struct inbound_win {
+@@ -821,6 +873,279 @@
+ 	return 0;
+ }
+ 
++static int brcm_pcie_core_id_6858(struct brcm_pcie *pcie)
++{
++	struct resource res;
++	u32 core_id;
++
++	/* Optional non-standard override, kept for debugging only. */
++	if (!of_property_read_u32(pcie->np, "brcm,coreid", &core_id)) {
++		if (core_id <= 2)
++			return core_id;
++		dev_err(pcie->dev, "invalid brcm,coreid %u\n", core_id);
++		return -EINVAL;
++	}
++
++	if (of_address_to_resource(pcie->np, 0, &res) ||
++	    res.start < 0x80040000 || res.start > 0x80060000 ||
++	    (res.start & 0xffff)) {
++		dev_err(pcie->dev, "cannot derive PCIe core id from reg\n");
++		return -EINVAL;
++	}
++
++	return (res.start - 0x80040000) >> 16;
++}
++
++static DEFINE_MUTEX(brcm_pcie_dqm_lock);
++static u32 brcm_pcie_dqm_msgid = 1;
++
++/*
++ * Send one DQM command to the PMC firmware and wait for its reply.
++ * Returns a negative errno on mailbox failure, or the PMC error field
++ * (0 == success).
++ */
++static int brcm_pcie_dqm_cmd_6858(void __iomem *pmc, u32 cmd, u32 dev_addr,
++				  u32 word2, u32 word3,
++				  u32 *rsp_word0, u32 *rsp_word2)
++{
++	u32 msgid, word0, word1, sts, rsp[4];
++	int ret;
++
++	mutex_lock(&brcm_pcie_dqm_lock);
++
++	msgid = brcm_pcie_dqm_msgid;
++	brcm_pcie_dqm_msgid = (brcm_pcie_dqm_msgid + 1) & 0xff;
++
++	word0 = cmd | (msgid << 16);
++	word1 = (dev_addr & 0x3ff) << 10;	/* zone 0, island 0 */
++
++	writel(word0, pmc + BCM6858_PMC_DQM_REQ_Q + 0x0);
++	writel(word1, pmc + BCM6858_PMC_DQM_REQ_Q + 0x4);
++	writel(word2, pmc + BCM6858_PMC_DQM_REQ_Q + 0x8);
++	writel(word3, pmc + BCM6858_PMC_DQM_REQ_Q + 0xc);
++	writel(BIT(31) | BIT(30) | BIT(29) | 5000,
++	       pmc + BCM6858_PMC_CTRL_GPTMR2);
++	mb();
++
++	ret = readl_poll_timeout_atomic(pmc + BCM6858_PMC_DQM_NOT_EMPTY_STS,
++					sts, sts & BCM6858_PMC_DQM_RPL_STS,
++					10, 20000);
++	if (ret) {
++		mutex_unlock(&brcm_pcie_dqm_lock);
++		return ret;
++	}
++
++	rsp[0] = readl(pmc + BCM6858_PMC_DQM_RPL_Q + 0x0);
++	rsp[1] = readl(pmc + BCM6858_PMC_DQM_RPL_Q + 0x4);
++	rsp[2] = readl(pmc + BCM6858_PMC_DQM_RPL_Q + 0x8);
++	rsp[3] = readl(pmc + BCM6858_PMC_DQM_RPL_Q + 0xc);
++	mutex_unlock(&brcm_pcie_dqm_lock);
++
++	if (rsp_word0)
++		*rsp_word0 = rsp[0];
++	if (rsp_word2)
++		*rsp_word2 = rsp[2];
++
++	if (((rsp[0] >> 16) & 0xff) != msgid)
++		return -EPROTO;
++
++	return (rsp[0] >> 8) & 0xff;
++}
++
++static int brcm_pcie_pmbm_read_6858(void __iomem *procmon, u32 dev_addr,
++				    u32 word, u32 *val)
++{
++	void __iomem *pmbm = procmon + BCM6858_PMBM_OFFSET +
++			     ((dev_addr >> 8) & 0x3) * BCM6858_PMBM_STRIDE;
++	u32 ctrl;
++	int ret;
++
++	writel(BCM6858_PMBM_START | ((dev_addr & 0xff) << 12) | (word & 0xfff),
++	       pmbm + BCM6858_PMBM_CTRL);
++	ret = readl_poll_timeout_atomic(pmbm + BCM6858_PMBM_CTRL, ctrl,
++					!(ctrl & BCM6858_PMBM_START), 10, 10000);
++	if (ret)
++		return ret;
++	if (ctrl & BCM6858_PMBM_TIMEOUT)
++		return -EIO;
++
++	*val = readl(pmbm + BCM6858_PMBM_RD_DATA);
++	return 0;
++}
++
++static int brcm_pcie_pmbm_write_6858(void __iomem *procmon, u32 dev_addr,
++				     u32 word, u32 value)
++{
++	void __iomem *pmbm = procmon + BCM6858_PMBM_OFFSET +
++			     ((dev_addr >> 8) & 0x3) * BCM6858_PMBM_STRIDE;
++	u32 ctrl;
++	int ret;
++
++	writel(value, pmbm + BCM6858_PMBM_WR_DATA);
++	writel(BCM6858_PMBM_START | BCM6858_PMBM_WRITE |
++	       ((dev_addr & 0xff) << 12) | (word & 0xfff),
++	       pmbm + BCM6858_PMBM_CTRL);
++	ret = readl_poll_timeout_atomic(pmbm + BCM6858_PMBM_CTRL, ctrl,
++					!(ctrl & BCM6858_PMBM_START), 10, 10000);
++	if (ret)
++		return ret;
++	if (ctrl & BCM6858_PMBM_TIMEOUT)
++		return -EIO;
++
++	return 0;
++}
++
++static int brcm_pcie_power_on_pmbm_6858(struct brcm_pcie *pcie, int core_id,
++					u32 dev_addr)
++{
++	void __iomem *procmon;
++	u32 val;
++	int ret;
++
++	procmon = devm_ioremap(pcie->dev, BCM6858_PROC_MON_PHYS,
++			       BCM6858_PROC_MON_SIZE);
++	if (!procmon)
++		return -ENOMEM;
++
++	ret = brcm_pcie_pmbm_read_6858(procmon, dev_addr,
++				       BCM6858_BPCM_ZONE0_CONTROL_WORD, &val);
++	if (ret) {
++		dev_err(pcie->dev,
++			"PMC PMBM read failed for core %d (dev 0x%x): %d\n",
++			core_id, dev_addr, ret);
++		return ret;
++	}
++
++	dev_info(pcie->dev, "PCIe core %d (dev 0x%x) PMBM zone0=%#x\n",
++		 core_id, dev_addr, val);
++
++	if (!(val & BCM6858_BPCM_ZONE_PWR_ON_STATE)) {
++		val &= ~BCM6858_BPCM_ZONE_PWR_DN_REQ;
++		val |= BCM6858_BPCM_ZONE_DPG_CTL_EN |
++		       BCM6858_BPCM_ZONE_PWR_UP_REQ |
++		       BCM6858_BPCM_ZONE_MEM_PWR_CTL_EN |
++		       BCM6858_BPCM_ZONE_BLK_RESET_ASSERT;
++		ret = brcm_pcie_pmbm_write_6858(procmon, dev_addr,
++						BCM6858_BPCM_ZONE0_CONTROL_WORD,
++						val);
++		if (ret) {
++			dev_err(pcie->dev,
++				"PMC PMBM zone power-up failed for core %d (dev 0x%x): %d\n",
++				core_id, dev_addr, ret);
++			return ret;
++		}
++		mdelay(10);
++	}
++
++	ret = brcm_pcie_pmbm_write_6858(procmon, dev_addr,
++					BCM6858_BPCM_SR_CONTROL_WORD, 0);
++	if (ret) {
++		dev_err(pcie->dev,
++			"PMC PMBM sr_control write failed for core %d (dev 0x%x): %d\n",
++			core_id, dev_addr, ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static int brcm_pcie_power_on_6858(struct brcm_pcie *pcie)
++{
++	void __iomem *pmc;
++	u32 dev_addr, rsp0 = 0, rsp2 = 0;
++	int core_id, ret;
++
++	if (of_property_read_bool(pcie->np, "brcm,skip-pmc-poweron"))
++		return 0;
++
++	core_id = brcm_pcie_core_id_6858(pcie);
++	if (core_id < 0)
++		return core_id;
++
++	dev_addr = core_id == 2 ? 0x115 : 0x112 + core_id;
++
++	pmc = devm_ioremap(pcie->dev, BCM6858_PMC_PHYS, BCM6858_PMC_SIZE);
++	if (!pmc)
++		return -ENOMEM;
++
++	/* TCommandStateOnly.state lives in byte 3 of word2 on little-endian ARM. */
++	ret = brcm_pcie_dqm_cmd_6858(pmc, BCM6858_CMD_POWER_ZONE_ON_OFF,
++				     dev_addr,
++				     BCM6858_CMD_POWER_ON_STATE << 24, 0,
++				     &rsp0, &rsp2);
++	if (ret == -ETIMEDOUT) {
++		dev_warn(pcie->dev,
++			 "PMC DQM timeout on core %d (dev 0x%x); trying PMBM\n",
++			 core_id, dev_addr);
++		return brcm_pcie_power_on_pmbm_6858(pcie, core_id, dev_addr);
++	}
++	if (ret) {
++		dev_err(pcie->dev,
++			"PMC DQM power-on failed for core %d (dev 0x%x): ret=%d rsp0=%#x rsp2=%#x\n",
++			core_id, dev_addr, ret, rsp0, rsp2);
++		return ret < 0 ? ret : -EIO;
++	}
++
++	mdelay(10);
++
++	ret = brcm_pcie_dqm_cmd_6858(pmc, BCM6858_CMD_WRITE_BPCM_REG,
++				     dev_addr, BCM6858_BPCM_SR_CONTROL_WORD, 0,
++				     &rsp0, &rsp2);
++	if (ret) {
++		dev_err(pcie->dev,
++			"PMC DQM sr_control write failed for core %d (dev 0x%x): ret=%d rsp0=%#x rsp2=%#x\n",
++			core_id, dev_addr, ret, rsp0, rsp2);
++		return ret < 0 ? ret : -EIO;
++	}
++
++	ret = brcm_pcie_dqm_cmd_6858(pmc, BCM6858_CMD_READ_BPCM_REG,
++				     dev_addr, BCM6858_BPCM_ZONE0_CONTROL_WORD, 0,
++				     &rsp0, &rsp2);
++	if (ret) {
++		dev_warn(pcie->dev,
++			 "PMC DQM zone0 readback failed for core %d (dev 0x%x): ret=%d rsp0=%#x rsp2=%#x\n",
++			 core_id, dev_addr, ret, rsp0, rsp2);
++		dev_info(pcie->dev,
++			 "PCIe core %d (dev 0x%x) powered via PMC DQM\n",
++			 core_id, dev_addr);
++		return 0;
++	}
++
++	dev_info(pcie->dev,
++		 "PCIe core %d (dev 0x%x) powered via PMC DQM, zone0=%#x (pwr_on=%u)\n",
++		 core_id, dev_addr, rsp2,
++		 !!(rsp2 & BCM6858_BPCM_ZONE_PWR_ON_STATE));
++
++	return 0;
++}
++
++/*
++ * BCM96858 (core rev 3.20) uses the internal MISC_PCIE_CTRL.PERSTB bit for
++ * core reset and waits 500ms after deasserting reset.
++ *
++ * The vendor driver's bifp1sysclk/refclk-override WAR is enabled only on
++ * BCM68360A0 / BCM6858B0 (pcie-bcm963xx.c core_reset: chip_id 0x6858 &&
++ * chip_rev 0xB0).  BGW320-505 is BCM68580X_B1, where the vendor driver
++ * leaves HARD_DEBUG REFCLK_OVERRIDE and MDIO 0x1000 reg1 alone; forcing the
++ * internal CML refclk on core 1 breaks the external refclk and prevents
++ * link-up.  Do not apply it here.
++ */
++static int brcm_pcie_bridge_sw_init_set_6858(struct brcm_pcie *pcie, u32 val)
++{
++	int ret;
++
++	ret = brcm_pcie_perst_set_7278(pcie, val);
++	if (ret)
++		return ret;
++
++	mdelay(10);
++
++	if (!val)
++		msleep(500);
++
++	return 0;
++}
++
+ static int brcm_pcie_perst_set_generic(struct brcm_pcie *pcie, u32 val)
+ {
+ 	u32 tmp;
+@@ -1042,6 +1394,21 @@
+ 		u32 reg_offset = brcm_bar_reg_offset(i);
+ 		u32 tmp = lower_32_bits(pci_offset);
+ 
++		/* BCM6858 uses BAR1 for the single inbound window (vendor layout) */
++		if (pcie->cfg->soc_base == BCM6858) {
++			if (!size)
++				continue;
++			reg_offset = brcm_bar_reg_offset(1);
++			u32p_replace_bits(&tmp, brcm_pcie_encode_ibar_size(size),
++					  PCIE_MISC_RC_BAR1_CONFIG_LO_SIZE_MASK);
++			writel_relaxed(tmp, base + reg_offset);
++			writel_relaxed(upper_32_bits(pci_offset),
++				       base + reg_offset + 4);
++			writel_relaxed(PCIE_MISC_UBUS_BAR1_CONFIG_REMAP_ACCESS_EN_MASK,
++				       base + brcm_ubus_reg_offset(1));
++			continue;
++		}
++
+ 		u32p_replace_bits(&tmp, brcm_pcie_encode_ibar_size(size),
+ 				  PCIE_MISC_RC_BAR1_CONFIG_LO_SIZE_MASK);
+ 
+@@ -1128,12 +1495,32 @@
+ 	 * RCB_MPS_MODE, RCB_64B_MODE
+ 	 */
+ 	tmp = readl(base + PCIE_MISC_MISC_CTRL);
+-	u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_SCB_ACCESS_EN_MASK);
+-	u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_CFG_READ_UR_MODE_MASK);
+-	u32p_replace_bits(&tmp, burst, PCIE_MISC_MISC_CTRL_MAX_BURST_SIZE_MASK);
+-	u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_PCIE_RCB_MPS_MODE_MASK);
+-	u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_PCIE_RCB_64B_MODE_MASK);
+-	writel(tmp, base + PCIE_MISC_MISC_CTRL);
++	if (pcie->cfg->soc_base == BCM6858) {
++		/*
++		 * Match the 6858 vendor core_config sequence: leave
++		 * SCB_ACCESS_EN untouched, use 128B burst, 64B-aligned
++		 * burst mode, write combining and UBUS write-with-reply.
++		 */
++		tmp |= PCIE_MISC_MISC_CTRL_CFG_READ_UR_MODE_MASK |
++		       PCIE_MISC_MISC_CTRL_PCIE_IN_WR_COMBINE_MASK |
++		       PCIE_MISC_MISC_CTRL_PCIE_RCB_MPS_MODE_MASK |
++		       PCIE_MISC_MISC_CTRL_PCIE_RCB_64B_MODE_MASK;
++		u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_MAX_BURST_SIZE_MASK);
++		tmp &= ~PCIE_MISC_MISC_CTRL_BURST_ALIGN_MASK;
++		tmp |= PCIE_MISC_MISC_CTRL_BURST_ALIGN(4);
++		writel(tmp, base + PCIE_MISC_MISC_CTRL);
++
++		tmp = readl(base + PCIE_MISC_UBUS_CTRL);
++		tmp |= PCIE_MISC_UBUS_CTRL_WR_WITH_REPLY_MASK;
++		writel(tmp, base + PCIE_MISC_UBUS_CTRL);
++	} else {
++		u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_SCB_ACCESS_EN_MASK);
++		u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_CFG_READ_UR_MODE_MASK);
++		u32p_replace_bits(&tmp, burst, PCIE_MISC_MISC_CTRL_MAX_BURST_SIZE_MASK);
++		u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_PCIE_RCB_MPS_MODE_MASK);
++		u32p_replace_bits(&tmp, 1, PCIE_MISC_MISC_CTRL_PCIE_RCB_64B_MODE_MASK);
++		writel(tmp, base + PCIE_MISC_MISC_CTRL);
++	}
+ 
+ 	num_inbound_wins = brcm_pcie_get_inbound_wins(pcie, inbound_wins);
+ 	if (num_inbound_wins < 0)
+@@ -1756,6 +2143,14 @@
+ 	[PCIE_INTR2_CPU_BASE]	= 0x4400,
+ };
+ 
++static const struct pcie_cfg_data bcm6858_cfg = {
++	.offsets	= pcie_offsets,
++	.soc_base	= BCM6858,
++	.perst_set	= brcm_pcie_perst_set_7278,
++	.bridge_sw_init_set = brcm_pcie_bridge_sw_init_set_6858,
++	.num_inbound_wins = 3,
++};
++
+ static const struct pcie_cfg_data generic_cfg = {
+ 	.offsets	= pcie_offsets,
+ 	.soc_base	= GENERIC,
+@@ -1835,6 +2230,8 @@
+ 	{ .compatible = "brcm,bcm2711-pcie", .data = &bcm2711_cfg },
+ 	{ .compatible = "brcm,bcm2712-pcie", .data = &bcm2712_cfg },
+ 	{ .compatible = "brcm,bcm4908-pcie", .data = &bcm4908_cfg },
++	{ .compatible = "brcm,bcm6858-pcie", .data = &bcm6858_cfg },
++	{ .compatible = "brcm,bcm96858-pcie", .data = &bcm6858_cfg },
+ 	{ .compatible = "brcm,bcm7211-pcie", .data = &generic_cfg },
+ 	{ .compatible = "brcm,bcm7216-pcie", .data = &bcm7216_cfg },
+ 	{ .compatible = "brcm,bcm7278-pcie", .data = &bcm7278_cfg },
+@@ -1917,6 +2314,15 @@
+ 	if (ret)
+ 		return dev_err_probe(&pdev->dev, ret, "could not enable clock\n");
+ 
++	if (pcie->cfg->soc_base == BCM6858) {
++		ret = brcm_pcie_power_on_6858(pcie);
++		if (ret) {
++			clk_disable_unprepare(pcie->clk);
++			return dev_err_probe(&pdev->dev, ret,
++					     "failed to power on PCIe core\n");
++		}
++	}
++
+ 	pcie->cfg->bridge_sw_init_set(pcie, 0);
+ 
+ 	if (pcie->swinit_reset) {

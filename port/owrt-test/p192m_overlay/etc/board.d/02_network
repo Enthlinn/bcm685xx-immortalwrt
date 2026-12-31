@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# BGW320-505 M8 p190 (LAN role, default): xrdp_m3_probe registers per-lport
+# netdevs named m3lanN (N = lport).  WAN RJ45 jack = lport0 -> m3lan0 (port0,
+# EGPHY addr1), LAN4 jack = lport1 -> m3lan1 (MAC 7d:3c), LAN1-5G jack =
+# lport4 -> m3lan4 (MAC 7d:3e).  All three live on br-lan (192.168.1.77/24);
+# the RJ45 WAN role variant is a separate image (p190w, wan = m3lan0).
+# The modem/PON remains future WAN.
+# xrdp_m3_probe is autoloaded from /etc/modules.d/60-xrdp-m3 during boot
+# (init.d/boot S10, before netifd S20), so the bridge device is created with
+# these ports at first boot.
+
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+ucidef_set_interface "lan" device "m3lan0 m3lan1 m3lan4" protocol static ipaddr 192.168.1.77 netmask 255.255.255.0
+board_config_flush
+
+exit 0

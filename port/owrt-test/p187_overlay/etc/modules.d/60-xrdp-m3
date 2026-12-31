@@ -1,0 +1,2 @@
+bcm_lport_phys
+xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x12 nd_lport_mask=0x12 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0

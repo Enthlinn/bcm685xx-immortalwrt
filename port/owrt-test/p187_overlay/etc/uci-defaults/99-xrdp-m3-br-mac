@@ -1,0 +1,21 @@
+#!/bin/sh
+# BGW320-505 M8 P3 (m8l1w4): pin br-lan MAC to LAN4 port1 (m3lan1) 20:78:52:c9:7d:3c.
+#
+# Without an explicit macaddr the kernel bridge MAC is the lowest MAC among
+# enslaved ports; once wl0 (20:78:52:c9:7d:39) joins br-lan the bridge would
+# change MAC.  Setting device macaddr makes netifd run
+# `ip link set br-lan address ...` (NET_ADDR_SET) so the kernel keeps it.
+
+[ -f /etc/config/network ] || exit 0
+
+i=0
+while uci -q get "network.@device[$i]" >/dev/null 2>&1; do
+	if [ "$(uci -q get "network.@device[$i].name")" = "br-lan" ]; then
+		uci -q set "network.@device[$i].macaddr=20:78:52:c9:7d:3c"
+		uci -q commit network
+		exit 0
+	fi
+	i=$((i + 1))
+done
+
+exit 0

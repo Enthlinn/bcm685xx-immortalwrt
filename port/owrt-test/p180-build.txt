@@ -1,0 +1,108 @@
+p180 build record (M8 E4 coexistence stress image: WiFi production userland + SSH + dhd.ko + gbpmdiag.ko + p171 xrdp_m3_probe.ko)
+Date: 2026-12-26 21:21 CST (Asia/Shanghai)
+TAG selection: p180 (checked port/owrt-test/ and port/owrt-test/logs/: no k618p180 / p180-build
+  artifact existed before writing. Existing TAGs p152/p154/p155/p171 etc. were not modified.
+  /mnt/c/tftproot was NOT written. No board/serial/HA/TFTP access performed.)
+
+Base (must match p171-build.txt; verified before build and again after):
+- port/owrt-test/k618p171.elf size 43425800 sha256
+  2f9aff8e887f5b9cbbe97e3fe72d0add19e04cead82ecf44c45ea9de5a8e3dbf  (MATCHES p171-build.txt)
+- port/owrt-test/k618p171.dtb size 7665 sha256
+  621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15  (== k618p152.dtb)
+- p171 base archive: entries=795 (real 794) raw=26714812 padded=26715136
+  capacity=31570436 slack=4855300
+- p171 embedded xrdp_m3_probe.ko: size 1636240 sha256
+  85d7eacad80cac6bb401f7b53fb4fe14105d336e2b82e43587f5b209d99ff255
+  == p171-build.txt stripped ko sha; port/xrdp/xrdp_m3_probe.ko on disk still has same sha.
+- base modules present: bcm_support_probe.ko (146504, sha 95132b2831434a2e...), bdmf_probe.ko
+  (340160, sha 4c64f9b2d34c8f76...), bcm_lport_phys.ko (1703504, sha b72567272c57557e...),
+  bcm_enet_probe.ko (147496), rdpa_core_probe.ko (4466984); rdpa_gpl_probe.ko ABSENT.
+- base etc/modules.d/40-bcm6858-drivers contains only `bcm_support_probe` + `bdmf_probe`
+  (29 B, sha b0a6239f7855289b...); no auto-load of rdpa/bcm_enet/dhd/xrdp.
+
+Source modules added:
+- immortalwrt/files/lib/modules/6.18.69/dhd.ko size 6357776 sha256
+  d77e25da021e0cb6df14330953082297db88a59e0c867e15d2c34357a235f7e8
+  (== build_dir copy; == p154 embedded dhd.ko)
+  modinfo: vermagic 6.18.69 SMP mod_unload aarch64; depends=bcm_support_probe.
+- immortalwrt/files/lib/modules/6.18.69/gbpmdiag.ko size 44640 sha256
+  590f1104c5cbc71f0c442e2aa495fc9fddab28c8ca7370b6d59a6b65d42dd3dc
+  (== build_dir copy; == p154 embedded gbpmdiag.ko)
+  modinfo: vermagic 6.18.69 SMP mod_unload aarch64; depends=bcm_support_probe.
+
+Removed (safe item; only one):
+- lib/modules/6.18.69/rdpa_core_probe.ko size 4466984 sha256
+  375bbed7267e0a8bb788b1ede7e721cb8545f013c84bee864ecb89765bd2722d (ino 1191,
+  raw record 4467136 B). Reasons / dependency checks:
+  * not listed in etc/modules.d/40-bcm6858-drivers (only bcm_support_probe+bdmf_probe);
+  * modinfo depends=rdpa_gpl_probe,bdmf_probe,bcm_support_probe,bcm_lport_phys, but
+    rdpa_gpl_probe.ko is absent from this base archive -> module is unloadable here;
+  * no other module in the archive depends on rdpa_core_probe except bcm_enet_probe.ko
+    (not auto-loaded; itself depends on absent rdpa_gpl_probe and is not used by
+    WiFi/SSH/xrdp). xrdp_m3_probe depends bcm_lport_phys,bcm_support_probe,bdmf_probe;
+    dhd/gbpmdiag depend bcm_support_probe;
+  * rootfs text scan: only apk database metadata mentions it
+    (lib/apk/db/installed, lib/apk/packages/kmod-bcm6858-drivers.list); no init/script/
+    config references;
+  * E1 (p154, same p152 base minus 6 files) empirically loaded xrdp + dhd with only
+    bcm_support_probe + bdmf_probe loaded and no rdpa_core_probe (M8-coex-e1.md).
+
+Retained (byte-identical records from p171 base; key ones verified):
+- lib/modules/6.18.69/xrdp_m3_probe.ko size 1636240 sha256 85d7eaca...ff255
+- lib/modules/6.18.69/bcm_support_probe.ko size 146504 sha256 95132b2831434a2e...
+- lib/modules/6.18.69/bdmf_probe.ko size 340160 sha256 4c64f9b2d34c8f76...
+- lib/modules/6.18.69/bcm_lport_phys.ko size 1703504 sha256 b72567272c57557e...
+- usr/sbin/dropbear size 238787 sha256 c76454fbdde008c6215e9ee59d953d00c85d1ca8d6a053bc8373856dd7b77729
+  (dropbear init: etc/init.d/dropbear + etc/rc.d/S19dropbear + etc/config/dropbear kept)
+- usr/lib/libcrypto.so.3 size 4969440 sha256 e35cb34b5a3adb82...
+- usr/lib/libssl.so.3 size 1095460 sha256 83de8499660b6a70...
+- opt/wifi/native/bin/hostapd size 514281 sha256 7c8c24bd7556be87...
+- opt/wifi/native/bin/wpa_supplicant size 473337 sha256 0dc223d555de96a0...
+- opt/wifi/native/bin/hostapd_cli size 45155 sha256 eec2454ccc666fdd...
+- opt/wifi/native/lib/{libnl-tiny.so,libubox.so.20210516,libubus.so.20210630} + all other
+  /opt/wifi/native files kept
+- usr/sbin/start-wifi.sh size 14541 sha256 6ff56e40898aed61...
+- usr/sbin/hostapd wrapper 314 B sha 722c2b47371e6dd0...; usr/sbin/hostapd_cli wrapper
+  322 B sha 70e4c08e3c196c04...
+- etc/wifi/hostapd-{2g,5g,5g-wpa2,wpa2}.conf, etc/wifi/wpa_supplicant.conf
+- etc/wlan/dhd/43684b0/{rtecdc.bin (1957473 B sha b7ec4e83...), nvram.txt,
+  nvram-unit0.txt, nvram-unit1.txt, nvram-unit2.txt}
+- etc/modules.d/40-bcm6858-drivers (bcm_support_probe, bdmf_probe)
+
+Added entries (mode 0664, mtime 1797328469, matching p154/p65/xrdp convention):
+- lib/modules/6.18.69/dhd.ko size 6357776 sha256 d77e25da...f7e8 ino 1517 raw 6357916 B
+- lib/modules/6.18.69/gbpmdiag.ko size 44640 sha256 590f1104...dd3dc ino 1518 raw 44784 B
+
+Build/repack (port/owrt-test/p180_build.py, read-only repack_m3 helpers, atomic write):
+- new archive: entries=796 (real 795, unique 795) raw=28650376 padded=28650496
+  capacity=31570436 used=28650496 slack=2919940 (2.92 MB)
+- ELF layout unchanged: prefix 0x1000 bytes identical to p171; kernel prefix payload
+  0..CPIO_START(10576732) identical; __initramfs_size at offset 42147168:
+  26715136 -> 28650496; gap after trailer zero-filled (2920060 B); post-initramfs
+  1274528 B identical to p171.
+- cpio order: 793 kept records in original order + dhd.ko + gbpmdiag.ko + TRAILER.
+- verification (p180_build.py post-write): ELF prefix OK; kernel prefix OK; cpio entries
+  OK; post-initramfs bytes OK; retained WiFi/SSH/xrdp/dependency entries OK; no
+  shadowed/duplicate names OK; embedded xrdp sha OK; base unchanged True.
+- independent verifier (standalone Python cpio walker, no repack_m3 import):
+  logs/p180-verify.txt -> OVERALL PASS (46 checks): ELF size/sha, DTB sha, p171
+  unchanged, ELF/kernel prefix + post-initramfs identical, __initramfs_size/capacity/
+  slack, cpio entries 796/real 795 unique, zero gap, removed absent, added dhd/gbpmdiag
+  sha == source, embedded xrdp sha == p171-build record (1636240/85d7eaca...), all 793
+  kept records byte-identical, all retained WiFi/SSH/dep hashes.
+
+Artifacts / checksums:
+- port/owrt-test/k618p180.elf size 43425800 sha256
+  fa0f2bc372009bbe1938669a596be6e48687568e001ef0f47101a81c9102b30b
+- port/owrt-test/k618p180.dtb size 7665 sha256
+  621fdcc94c82684f4c4a5bf59a97e72b30a73cd6d732ca8e8219a3e54f63cf15
+- port/owrt-test/p180_build.py size 19851 sha256
+  5b7393cdbe7bd7bf5798aaca2f4511e500bcb5d69e232c3b4c6ff505e424b330
+- port/owrt-test/p180-build.txt (this file)
+- port/owrt-test/logs/p180-repack.txt sha256
+  d514b66e20241dc82281b3f99bd2dc9356aadaccf0ec4268858053e0f723cfae
+- port/owrt-test/logs/p180-verify.txt sha256
+  e29c046e3061b7de9e0996254ffd848446c98b6f75da6efaba87655609860783
+- docs/plans/M8-e4-image.md (manifest / dependency check / E4 board loading
+  recommendations / risks)
+- No /mnt/c/tftproot write; no board/serial/HA/TFTP access.

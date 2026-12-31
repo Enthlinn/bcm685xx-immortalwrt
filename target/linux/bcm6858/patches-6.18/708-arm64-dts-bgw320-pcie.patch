@@ -1,0 +1,115 @@
+--- a/arch/arm64/boot/dts/broadcom/bcmbca/bcm96858-bgw320-505.dts
++++ b/arch/arm64/boot/dts/broadcom/bcmbca/bcm96858-bgw320-505.dts
+@@ -188,3 +188,112 @@
+ 		status = "okay";
+ 	};
+ };
++
++// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
++/*
++ * Draft PCIe nodes for Nokia BGW320-505 (BCM96858 / BCM6858), mainline 6.18.69.
++ *
++ * Intended to be appended to arch/arm64/boot/dts/broadcom/bcmbca/
++ * bcm96858-bgw320-505.dts after its existing nodes.  The root address/size
++ * cells (2/2), the gic label and GIC_SPI/IRQ_TYPE macros come from
++ * bcm6858.dtsi (included through bcm96858.dts).
++ *
++ * Notes for the 6.18 mainline brcmstb-pcie binding/driver:
++ *  - There is no brcm,pcie-ob-windows property in Linux 6.18; outbound
++ *    windows are programmed from 'ranges' below (WIN0 at 0x400c/0x4070).
++ *  - brcm,bcm6858-pcie must be added to brcm,stb-pcie.yaml (draft patch in
++ *    port/pci/dts/brcm-stb-pcie-6858-binding.patch).
++ *  - The driver obtains MSI via irq_of_parse_and_map(np, 1), so a second
++ *    interrupt is declared. BCM6858 exposes only one GIC SPI per core, so
++ *    both entries use the same SPI; see REPORT.md risk #3 if INTx/MSI share
++ *    the line badly.  Remove msi-parent as a first fallback to disable MSI.
++ *  - No clocks/resets properties: 6858 has no mainline reset-controller
++ *    provider in this tree; reset (MISC_PCIE_CTRL 0x4064 bit2), PHY WAR and
++ *    PMC PMBM power-on are handled inside the patched controller driver.
++ *  - dma-ranges: BGW320-505 has 1 GiB DDR at CPU address 0; BCM6858 inbound
++ *    is mapped at PCI address 0 via BAR1 (vendor DDR_UBUS_ADDRESS_BASE=0).
++ *  - pcie2 is enabled: vendor 4.1 board log shows three 6858 PCI domains
++ *    and a BCM43684 [14e4:aaa4] behind 0002:01:00.0, so core 2 is wired.
++ */
++
++/ {
++	pcie0: pcie@80040000 {
++		compatible = "brcm,bcm6858-pcie";
++		device_type = "pci";
++		reg = <0x0 0x80040000 0x0 0xa000>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		#interrupt-cells = <1>;
++
++		/* Duplicate SPI 60 intentionally satisfies the 2-IRQ MSI binding. */
++		interrupts = <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie", "msi";
++
++		interrupt-map-mask = <0x0 0x0 0x0 0x0>;
++		interrupt-map = <0x0 0x0 0x0 0x0 &gic GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>;
++
++		msi-controller;
++		msi-parent = <&pcie0>;
++
++		/* 0xC0000000 CPU <-> 0xC0000000 PCI, 256 MiB (vendor layout). */
++		ranges = <0x02000000 0x0 0xc0000000 0x0 0xc0000000 0x0 0x10000000>;
++		/* 1 GiB inbound DMA window at PCI address 0 (BGW320-505 DDR). */
++		dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 0x0 0x40000000>;
++
++		/* Safe mode: keep refclk driven unconditionally during bring-up. */
++		brcm,clkreq-mode = "safe";
++		status = "okay";
++	};
++
++	pcie1: pcie@80050000 {
++		compatible = "brcm,bcm6858-pcie";
++		device_type = "pci";
++		reg = <0x0 0x80050000 0x0 0xa000>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		#interrupt-cells = <1>;
++
++		interrupts = <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie", "msi";
++
++		interrupt-map-mask = <0x0 0x0 0x0 0x0>;
++		interrupt-map = <0x0 0x0 0x0 0x0 &gic GIC_SPI 61 IRQ_TYPE_LEVEL_HIGH>;
++
++		msi-controller;
++		msi-parent = <&pcie1>;
++
++		ranges = <0x02000000 0x0 0xd0000000 0x0 0xd0000000 0x0 0x10000000>;
++		dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 0x0 0x40000000>;
++
++		brcm,clkreq-mode = "safe";
++		status = "okay";
++	};
++
++	pcie2: pcie@80060000 {
++		compatible = "brcm,bcm6858-pcie";
++		device_type = "pci";
++		reg = <0x0 0x80060000 0x0 0xa000>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		#interrupt-cells = <1>;
++
++		interrupts = <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-names = "pcie", "msi";
++
++		interrupt-map-mask = <0x0 0x0 0x0 0x0>;
++		interrupt-map = <0x0 0x0 0x0 0x0 &gic GIC_SPI 62 IRQ_TYPE_LEVEL_HIGH>;
++
++		msi-controller;
++		msi-parent = <&pcie2>;
++
++		ranges = <0x02000000 0x0 0xe0000000 0x0 0xe0000000 0x0 0x10000000>;
++		dma-ranges = <0x02000000 0x0 0x0 0x0 0x0 0x0 0x40000000>;
++
++		brcm,clkreq-mode = "safe";
++		/* BCM43684 confirmed on 0002:01:00.0 in vendor 4.1 log. */
++		status = "okay";
++	};
++};
