@@ -1,0 +1,36 @@
+# BGW320 M8 p224 build (C1 productization follow-up + p223 fixes + SFP ARL test knob)
+# date: 2027-01-01
+# source: port/xrdp/xrdp_m3_probe_main.c (only file changed in p224)
+#   main.c sha256: c26e1be9a30d2af8adaedaece2c03ece50a79366a443dc8fc9110300b1297cb9
+#   version: m3-2027-01-01-p224
+#   changes: bridge_lan_only code default 0 (overlay keeps 1); sfp_arl_en param;
+#            learn skip-same-vport log rate limit; PHY poll log on state change only;
+#            loaded line appends sfp_arl_en.
+# build: kernel linux-6.18.69 (immortalwrt build_dir), gcc 15.3.0 musl aarch64
+#   export PATH=immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin:$PATH
+#   make -C .../linux-6.18.69 M=/home/enthlinn/BGW320/port/xrdp \
+#        MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 \
+#        ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules -j24
+#   log: port/owrt-test/logs/p224-m3-build.log (BUILD_RC=0; main.c warning=0; modpost no undefined)
+#   note: m3-build source root is port/xrdp (M=port/xrdp MO=port/xrdp/m3-build); do NOT pass M=port/xrdp/m3-build.
+#
+# unstripped port/xrdp/m3-build/xrdp_m3_probe.ko:
+#   7,355,328 B md5 d48617a5e3956c068d52d39fb921e857 sha256 8654e1557e90d93b1abf16821854cd1ba705c469a84a88995eb7e73cfb67eb37
+#   nm -u count: 162 (same class as p223; modpost clean)
+# stripped port/xrdp/xrdp_m3_probe.p224.ko (aarch64-openwrt-linux-musl-strip --strip-debug):
+#   1,871,584 B md5 859c1502aa7e3212fa4bb82c21674606 sha256 9ff6aae48e6c1ae71e7d0b2a65bc39fe96c94981b3cda03d1328c7de20436b49
+#
+# repack: python3 port/owrt-test/p224_build.py  (log: port/owrt-test/logs/p224-build.log, RC=0)
+#   base ELF: k618p223.elf sha256 c8470105fc1c9bed3332a90c0bcd7e8fadd08081a2679b633f1f05d4a910ffa4
+#   base DTB: k618p223.dtb sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+#   base archive raw=28,976,852 padded=28,977,152 slack=2,593,284
+#   p224 overlay sha256 cee660f538f77804f6b7ed16186fb6423ca9e143ebd3809bfd693b6711cbd3dd
+#   p224s overlay sha256 a92a5d380410d22a83b1242ba699752c4364b962406f29b26d264ad1b6c70529
+#   p224  k618p224.elf:  43,425,800 B md5 7a0efe6bff879077e9b6e90b978640e5 sha256 d8d8384ded3101f831409e77322927a93c2e1a022e0a0c46bda10b3718642e8d
+#         raw=28,977,880 padded=28,978,176 slack=2,592,260
+#         embedded ko readback sha256 9ff6aae48e6c1ae71e7d0b2a65bc39fe96c94981b3cda03d1328c7de20436b49 (matches)
+#   p224s k618p224s.elf: 43,425,800 B md5 6819bca941cadb64ced82f86e67f6278 sha256 1156a13f6e4667e7fcea7409e435da0292dbac684d1df21f7bcf00e82cbd8f57
+#         raw=28,977,880 padded=28,978,176 slack=2,592,260
+#         embedded ko readback sha256 9ff6aae48e6c1ae71e7d0b2a65bc39fe96c94981b3cda03d1328c7de20436b49 (matches)
+#   k618p224.dtb / k618p224s.dtb: 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+#   copy: /mnt/c/tftproot/ and root@192.168.6.2:/tmp/tftp/ k618p224.elf, k618p224s.elf, k618p224.dtb, k618p224s.dtb (sha verified)

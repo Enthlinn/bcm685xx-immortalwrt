@@ -1,0 +1,62 @@
+p217 build record (2027-01-01, M2/E5 force_ic + TCAM IP_FLOW forwarding experiment)
+==================================================================================
+Source: /home/enthlinn/BGW320/port/xrdp/xrdp_m3_probe_main.c
+  version: m3-2027-01-01-p217 (XRD_M3_VERSION line 106)
+  main.c sha256: 3d2a1fb811fd9d0ba7f6cd18f08ab3b8a2477b27cdb64926b56e58b43cf3f1a5
+
+Kernel module build (p217, incremental over p216):
+  export PATH=/home/enthlinn/BGW320/immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin:$PATH
+  K=/home/enthlinn/BGW320/immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69
+  make -C $K M=/home/enthlinn/BGW320/port/xrdp MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules
+  log: logs/p217-m3-build.log sha256 f19cca6678209ce0dd6681928d3fa9f59b826317e094fbb94bab410db15ea53b
+  RC=0; xrdp_m3_probe_main.c warning=0/error=0 (only vendor bdmf/access_macros warnings + modpost MODULE_DESCRIPTION)
+  nm -u: 154 symbols (same p213..p216 baseline)
+  unstripped: port/xrdp/m3-build/xrdp_m3_probe.ko 7227200 B
+    md5 e83d92b02805f4d275d5a73fd01a184c
+    sha256 1134143e1c49ad853450ce41bd6057020975a42b0da76de44aa256ec078d9652
+
+Strip:
+  cp port/xrdp/m3-build/xrdp_m3_probe.ko port/xrdp/xrdp_m3_probe.p217.ko
+  aarch64-openwrt-linux-musl-strip --strip-debug port/xrdp/xrdp_m3_probe.p217.ko
+  stripped p217 ko: port/xrdp/xrdp_m3_probe.p217.ko 1829144 B
+    md5 23dfd27ec2d188d7609b386394acd1d3
+    sha256 abc3913d3a1aef1eda9286daee7b9c8dba871d072d28e3b6560c34da7dbbdab3
+
+p217 changes (line numbers in main.c after final edit):
+  - version: 106 -> m3-2027-01-01-p217
+  - params (0644): 495 e5_force_ic, 498 e5_tcam_auto, 501 e5_tcam_table, 504 e5_tcam_action,
+    508 e5_tcam_to_lan, 511 e5_tcam_egress, 514 e5_tcam_tx_flow, 517 e5_tcam_queue,
+    520 e5_tcam_forw_mode, 523 e5_tcam_qos_method, 526 e5_tcam_prio, 529 e5_tcam_ct,
+    532 e5_tcam_match, 535 e5_tcam_include_mcast, 538 e5_tcam_etype, 541 e5_tcam_l3proto,
+    544 e5_tcam_src, 545 e5_tcam_dst, 546 e5_tcam_sport, 547 e5_tcam_dport,
+    548 e5_tcam_proto, 549 e5_tcam_in_vport
+  - TCAM helpers: 978 defaults, 1013 validate, 1075 tcam_flow_add (rdd_tcam_rule_add +
+    drv_tcam_rule_add + lkup/find; rdd_tcam_ic_result_entry_compose), 1253 tcam_flow_del
+    (drv_tcam_rule_delete + rdd_tcam_rule_delete), 1281 tcam_flow_format
+  - force_ic helper: 3863 set_force_ic (SYS_CONF byte5 @0x1b6d, cores 4..15, before/after),
+    3904 force_ic_format; rnr_dmem extra windows 0x1aa0:0x60, 0x2380:0x40, 0x1b68:8 (3970)
+  - debugfs: 5644 force_ic read/write, 5703 tcam_flow read/write; files at 5980/5985;
+    ready line lists force_ic(rw), tcam_flow(rw)
+  - stage3 hooks: 14706 apply e5_force_ic, 14715 auto-add TCAM rule (after e5_redirect_mode)
+  - cleanup: module exit calls tcam_flow_del("exit") if active rule (15515)
+  - loaded marker: 15200 p217 loaded ...; validation 15266..
+  - m2_fc: force_ic_ip_flow shows whole byte nonzero (b5 != 0, firmware cbnz semantics);
+    ffc detail binary shows nonzero (matching p209/p216 observable behavior).
+
+p217 repack (base k618p216A.elf sha256 e6b4a2c6...ea16; DTB k618p216A.dtb sha256 910816d4...29c5):
+  python3 port/owrt-test/p217_build.py (log logs/p217-build.log; refuses overwrite; readback verifies
+  retained entries, embedded p217 ko sha abc3913d..., 60-xrdp-m3 and 02_network; base untouched)
+  p217_build.py sha256: af617bd49c0285b131469de7f8fc6d8a8b37c93b19f1b75ef014b66ded13550c
+  All variants embed identical stripped xrdp_m3_probe.p217.ko; DTB all = k618p216A.dtb.
+  p217/p217o are identical params (different overlay files/hashes), both baseline p216A params
+  plus explicit p217 defaults e5_force_ic=0 e5_tcam_auto=0.
+
+  tag      overlay sha256 (60-xrdp-m3)                ELF md5                           ELF sha256                                                        raw/padded/slack
+  p217     7d951cdc5b499fce6c597f5d7b159596ef489b1d298526905c2ba28513f7a108  5e80228c0f5f241c36f6c3e72c9babe4  debb56c2a36a5244cb9bfc8f178f179850ab1cc08366b946aa9567b44bed62b2  28935908/28936192/2634244
+  p217o    03693c37b6ed68b62dee4db3930049fb89dcc7a1a1c4aaaf8fda4dce23d8b607  db59358a6efd7a87b47a925ba8ea97bb  453f46c3b0094bdb79a33f9f96798ef456ac5ade8a9b9f0e9e222050ab8eb2b3  28935892/28936192/2634244
+  p217f    5b78b1f1b7b51ebc622ff9e143a2ec48afdef33d7c28e524e4ee8c4979f1d08b  fd402008c646a6738387dae3fe5d8e5e  7e682503c2c5657ebd66e4a30761e398ee7cd35485f0a3ad3c23b9d82885f2e1  28935876/28936192/2634244
+  p217u    882b5692d54e69f0d54ed5785be28006cf01cab7726b63521dd23b5dc37ee716  e11336b6e0c2a947a7d56341d4f8df42  3ec5d881c58d09b69f0523afbc38e4d03d7ba12a9aed2dfed128839fc9bdeb2f  28935932/28936192/2634244
+  p217d    204ea95ca7d6ee0b181a43c98086f578ccaf7f1f26137143aead7bd25003a6b4  e9954bfeee627485e74acb0c4e6f42c5  b2ddd4d85053a00293489abfa3ff260acd85b2334157b52072c6d2f1bfb1018d  28935932/28936192/2634244
+  p217p    60cb3bc283bce9fc2d0f8d30d9e6d71203b0295f6c17a6c279ae755ca6c15b62  63f7dde538867bdbbf009bcf3af5e865  4ab18390a8a770fc30d949b6b7e0cbdbcbc5fb3b1a2483805fa8c2be659ae4d4  28935892/28936192/2634244
+  All ELF size 43425800 B; DTB size 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5.
+  Embedded ko readback: all 1829144 B sha256 abc3913d3a1aef1eda9286daee7b9c8dba871d072d28e3b6560c34da7dbbdab3.

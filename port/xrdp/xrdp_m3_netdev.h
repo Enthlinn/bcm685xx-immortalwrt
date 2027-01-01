@@ -37,6 +37,8 @@ int xrdp_m3_tx_frame_port(int port, const u8 *frame, unsigned int len);
 /* Netdev side API used by main.c. */
 bool xrdp_m3_netdev_enabled(void);
 bool xrdp_m3_netdev_napi_mode(void);
+struct net_device *xrdp_m3_netdev_lport_dev(int lport);
+int xrdp_m3_netdev_dev_to_vport(const struct net_device *dev);
 int xrdp_m3_netdev_validate_params(void);
 int xrdp_m3_netdev_init(void);
 void xrdp_m3_netdev_exit(void);

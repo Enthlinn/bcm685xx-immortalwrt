@@ -873,19 +873,27 @@ static int sfp_dp_netdev_init(void)
 	dev->mtu = 1500;
 	dev->needs_free_netdev = true;
 
+	/* Publish before register_netdev so bridge/netdev notifiers triggered
+	 * during registration can map the device back to vport0. */
+	sfp_priv = priv;
 	rc = register_netdev(dev);
 	if (rc) {
 		pr_err("xrdp_m3: sfp_dp: register_netdev(%s) failed rc=%d\n",
 		       SFP_DP_NAME, rc);
+		sfp_priv = NULL;
 		free_netdev(dev);
 		return rc;
 	}
 	netif_carrier_off(dev);
-	sfp_priv = priv;
 	pr_info("xrdp_m3: sfp_dp: %s registered mac=%pM mtu=%u (sfp_tx_path=%d us_q=%d tx_ready=%d)\n",
 		dev->name, dev->dev_addr, dev->mtu, READ_ONCE(sfp_tx_path),
 		sfp_us_q, (int)READ_ONCE(sfp_tx_ready));
 	return 0;
+}
+
+struct net_device *xrdp_m3_sfp_netdev_get(void)
+{
+	return sfp_priv ? sfp_priv->dev : NULL;
 }
 
 static void sfp_dp_netdev_exit(void)

@@ -46,6 +46,7 @@
 #include <linux/jiffies.h>
 #include <linux/kstrtox.h>
 #include <linux/swab.h>
+#include <linux/byteorder/generic.h>
 #include <generated/utsrelease.h>
 #ifdef CONFIG_BCM_KF_NBUFF
 #include <linux/gbpm.h>
@@ -66,6 +67,9 @@
 #include <linux/of_irq.h>
 #include <linux/irq.h>
 #include <linux/atomic.h>
+#include <linux/etherdevice.h>
+#include <linux/rtnetlink.h>
+#include <net/switchdev.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include "rdp_cpu_ring.h"
@@ -95,6 +99,8 @@
 #include "rdd_tuple_lkp.h"
 #include "rdd_ip_class.h"
 #include "rdp_drv_natc.h"
+#include "rdp_drv_cntr.h"
+#include "rdp_drv_tcam.h"
 #include "rdp_drv_rnr.h"
 /* DUAL/GPL 4.1 PHY framework headers; compile-time -I from the vendor SDK only. */
 #include "bus_drv.h"
@@ -103,7 +109,7 @@
 #include "xrdp_m3_netdev.h"
 #include "xrdp_m3_sfp_dp.h"
 
-#define XRD_M3_VERSION "m3-2026-12-31-p216"
+#define XRD_M3_VERSION "m3-2027-01-01-p225"
 
 /* BPCM layout for XRDP/QM/Runner-quads (96858, pmc/impl1/BPCM.h). */
 #define BPCM_REG_CAPABILITIES	1
@@ -372,9 +378,9 @@ MODULE_PARM_DESC(arl_add_sa_action, "DP3: SA action for arl_add_mac: 0=FWD(defau
 static int arl_add_da_action;
 module_param(arl_add_da_action, int, 0444);
 MODULE_PARM_DESC(arl_add_da_action, "DP3: DA action for arl_add_mac: 0=FWD(default), 1=TRAP, 2=DROP");
-static int arl_learn;
+static int arl_learn = 1;
 module_param(arl_learn, int, 0444);
-MODULE_PARM_DESC(arl_learn, "DP3: software SA learn on CPU-trapped RX frames (0=off default, 1=on; ordered workqueue)");
+MODULE_PARM_DESC(arl_learn, "DP3/C1: software SA learn on CPU-trapped RX frames (1=on default, 0=off rollback to CPU bridge; ordered workqueue)");
 static char *arl_add_extra = "";
 module_param(arl_add_extra, charp, 0444);
 MODULE_PARM_DESC(arl_add_extra, "DP3b: CSV static ARL entries mac[:vid[:vport[:sa_act[:da_act]]]];... (1..16, empty=off default; omitted fields use arl_add_vid/vport/sa_action/da_action)");
@@ -392,6 +398,21 @@ MODULE_PARM_DESC(arl_age_sec, "p203 M1: dynamic ARL aging scan interval in secon
 static unsigned int bridge_iso_map = 0x3f;
 module_param(bridge_iso_map, uint, 0444);
 MODULE_PARM_DESC(bridge_iso_map, "E3b: bridge-and-VLAN result port_isolation_map and vport egress_isolation_map (default 0x3f = vport 0..5; 0 restores p203 all-zero map)");
+static bool arl_bridge_sync = true;
+module_param(arl_bridge_sync, bool, 0444);
+MODULE_PARM_DESC(arl_bridge_sync, "C1: 1=derive per-vport bridge isolation maps from Linux bridge membership via netdev notifier (default 1); 0=use static bridge_iso_map (p221 behaviour)");
+static bool bridge_lan_only;
+module_param(bridge_lan_only, bool, 0444);
+MODULE_PARM_DESC(bridge_lan_only, "C1: 0=forward actual Linux bridge member ports including vport1 (m3lan0/lport0) when bridged (default 0, p222-compatible); 1=strictly exclude WAN vport1 from L2 ARL learning/forwarding and isolation vectors");
+static bool sfp_bridge_hash;
+module_param(sfp_bridge_hash, bool, 0444);
+MODULE_PARM_DESC(sfp_bridge_hash, "C1: 1=also program vport0 bridge-hash/egress_isolation_map from bridge sync (default 0; keeps CFE/p201 vport0 hash entry untouched)");
+static bool sfp_arl_en;
+module_param(sfp_arl_en, bool, 0444);
+MODULE_PARM_DESC(sfp_arl_en, "C1: 1=explicitly (re)apply VPORT_CFG lookup/miss/bridge_method for SFP vport0 in init_flow_vport (default 0; sfp_dp flow/vport init already applies the same values); test with sfp_bridge_hash=1");
+static bool arl_fdb_sync = true;
+module_param(arl_fdb_sync, bool, 0444);
+MODULE_PARM_DESC(arl_fdb_sync, "C1: 1=sync Linux bridge FDB <-> ARL (user static FDB pinned to ARL; ARL learned/aged entries notified to bridge, default 1); 0=off");
 
 /* p206 E3b-3: program DS TC/PBIT -> QM queue mapping for each enabled LAN
  * vport, so hardware FWD through DS TM does not hit TX_FLOW qos_table_ptr=64
@@ -480,6 +501,9 @@ MODULE_PARM_DESC(e5_redirect_mode, "p215 M2/E5 H-C: at stage3 write runner DMEM 
 static int e5_ssid;
 module_param(e5_ssid, int, 0644);
 MODULE_PARM_DESC(e5_ssid, "p215 M2/E5 H-F: FC result ssid (0..15, default 0)");
+static int e5_cpu_redirect;
+module_param(e5_cpu_redirect, int, 0644);
+MODULE_PARM_DESC(e5_cpu_redirect, "p221 M2/E5: 0=no change (default); 1=at stage3 write CPU_REDIRECT_MODE (0x1bf9)=1; 2=write 0x1bf9=0 (rollback); live rw via debugfs cpu_redirect");
 /* p216 M2/E5 P216-1: independent queue knob for FC flow[24] (RDD traffic_class,
  * u8).  -1 keeps legacy e5_tc behaviour; 0..511 accepted so tests can pass
  * 0x10c, but flow[24] is only 8 bits (0x10c truncates to 0x0c; 0x10c is the
@@ -487,6 +511,80 @@ MODULE_PARM_DESC(e5_ssid, "p215 M2/E5 H-F: FC result ssid (0..15, default 0)");
 static int e5_queue = -1;
 module_param(e5_queue, int, 0644);
 MODULE_PARM_DESC(e5_queue, "p216 M2/E5: independent FC flow[24] queue byte (-1=legacy e5_tc default; 0..511, low 8 bits written to flow[24])");
+
+/* p217 M2/E5: force_ic + TCAM IP_FLOW_US/DS forwarding rule experiment.
+ * Defaults are off / conservative; e5_force_ic writes SYS_CONF byte5 bit0
+ * (DMEM 0x1b6d=1) on runner cores 4..15 so fw4 takes the 0x2cb8 TCAM
+ * IP_FLOW lookup path instead of the NATC flow-cache path. */
+static int e5_force_ic;
+module_param(e5_force_ic, int, 0644);
+MODULE_PARM_DESC(e5_force_ic, "p217 M2/E5: 1=at stage3 write RDD_FORCE_IC_IP_FLOW (0x1b6d=1) on runner cores 4..15 (default 0; 0=leave untouched)");
+static int e5_tcam_auto;
+module_param(e5_tcam_auto, int, 0644);
+MODULE_PARM_DESC(e5_tcam_auto, "p217 M2/E5: 1=at stage3 add the default TCAM IP_FLOW rule from the e5_tcam_* params (default 0=debugfs only)");
+static int e5_tcam_table = 5;
+module_param(e5_tcam_table, int, 0644);
+MODULE_PARM_DESC(e5_tcam_table, "p217 M2/E5 TCAM table: 4=TCAM_IC_MODULE_IP_FLOW_DS, 5=TCAM_IC_MODULE_IP_FLOW_US (default 5)");
+static int e5_tcam_action;
+module_param(e5_tcam_action, int, 0644);
+MODULE_PARM_DESC(e5_tcam_action, "p217 M2/E5 ictx action: 0=forward (default), 1=host/trap, 2=drop");
+static char *e5_tcam_trap = "flow";
+module_param(e5_tcam_trap, charp, 0644);
+MODULE_PARM_DESC(e5_tcam_trap, "p218 M2/E5 ictx trap_reason (0..7): flow(default=2), oam=0, omci=1, mcast=3, bcast=4, igmp=5, icmpv6=6, mac_trap_0=7");
+static int e5_tcam_to_lan = 1;
+module_param(e5_tcam_to_lan, int, 0644);
+MODULE_PARM_DESC(e5_tcam_to_lan, "p217 M2/E5 ictx to_lan: 1=LAN/egress_port is vport (default), 0=WAN/tx_flow");
+static int e5_tcam_egress = 2;
+module_param(e5_tcam_egress, int, 0644);
+MODULE_PARM_DESC(e5_tcam_egress, "p217 M2/E5 ictx egress_port (LAN vport 0..63, default 2=LAN1/vport2)");
+static int e5_tcam_tx_flow = 2;
+module_param(e5_tcam_tx_flow, int, 0644);
+MODULE_PARM_DESC(e5_tcam_tx_flow, "p217 M2/E5 ictx tx_flow (0..255, used when e5_tcam_to_lan=0; default 2)");
+static int e5_tcam_queue = 161;
+module_param(e5_tcam_queue, int, 0644);
+MODULE_PARM_DESC(e5_tcam_queue, "p217 M2/E5 ictx priority/queue (0..255; default 161=LAN1 DS qm_queue; ictx.priority is u8 so 0x10c cannot be represented)");
+static int e5_tcam_forw_mode = 1;
+module_param(e5_tcam_forw_mode, int, 0644);
+MODULE_PARM_DESC(e5_tcam_forw_mode, "p217 M2/E5 ictx forw_mode: 0=pkt, 1=flow (default 1; flow_based_forward=1)");
+static int e5_tcam_qos_method;
+module_param(e5_tcam_qos_method, int, 0644);
+MODULE_PARM_DESC(e5_tcam_qos_method, "p217 M2/E5 ictx qos_method: 0=flow (default), 1=pbit");
+static int e5_tcam_prio;
+module_param(e5_tcam_prio, int, 0644);
+MODULE_PARM_DESC(e5_tcam_prio, "p217 M2/E5 TCAM rule priority passed to drv_tcam_rule_add (0..63, default 0)");
+static int e5_tcam_ct;
+module_param(e5_tcam_ct, int, 0644);
+MODULE_PARM_DESC(e5_tcam_ct, "p217 M2/E5 ictx rule/ct index passed to rdd_tcam_ic_result_entry_compose (0..63, default 0)");
+static int e5_tcam_match;
+module_param(e5_tcam_match, int, 0644);
+MODULE_PARM_DESC(e5_tcam_match, "p217 M2/E5 key mask mode: 0=full 5-tuple+etype+l3proto+in_vport (default), 1=ip(src,dst,proto,etype,l3), 2=proto+vport(etype,l3,proto,in_vport), 3=vport only(etype,l3,in_vport)");
+static int e5_tcam_include_mcast;
+module_param(e5_tcam_include_mcast, int, 0644);
+MODULE_PARM_DESC(e5_tcam_include_mcast, "p217 M2/E5 ictx include_mcast (0/1, default 0)");
+static int e5_tcam_etype = 0x0800;
+module_param(e5_tcam_etype, int, 0644);
+MODULE_PARM_DESC(e5_tcam_etype, "p217 M2/E5 key ethertype (default 0x0800)");
+static int e5_tcam_l3proto = 1;
+module_param(e5_tcam_l3proto, int, 0644);
+MODULE_PARM_DESC(e5_tcam_l3proto, "p217 M2/E5 key l3_protocol: 0=other, 1=IPv4 (default), 2=IPv6");
+static char *e5_tcam_src = "192.168.1.171";
+module_param(e5_tcam_src, charp, 0644);
+MODULE_PARM_DESC(e5_tcam_src, "p217 M2/E5 key source IPv4 (default 192.168.1.171=host if14)");
+static char *e5_tcam_dst = "10.0.0.2";
+module_param(e5_tcam_dst, charp, 0644);
+MODULE_PARM_DESC(e5_tcam_dst, "p217 M2/E5 key destination IPv4 (default 10.0.0.2)");
+static int e5_tcam_sport = 12352;
+module_param(e5_tcam_sport, int, 0644);
+MODULE_PARM_DESC(e5_tcam_sport, "p217 M2/E5 key source port (0..65535, default 12352)");
+static int e5_tcam_dport = 54332;
+module_param(e5_tcam_dport, int, 0644);
+MODULE_PARM_DESC(e5_tcam_dport, "p217 M2/E5 key destination port (0..65535, default 54332)");
+static int e5_tcam_proto = 17;
+module_param(e5_tcam_proto, int, 0644);
+MODULE_PARM_DESC(e5_tcam_proto, "p217 M2/E5 key IP protocol (0..255, default 17=UDP)");
+static int e5_tcam_in_vport = 1;
+module_param(e5_tcam_in_vport, int, 0644);
+MODULE_PARM_DESC(e5_tcam_in_vport, "p217 M2/E5 key ingress vport (0..63, default 1=LAN0/port0/if14 flow295)");
 
 /* p195 SFP-2: SFP+ cage AE link bring-up (implemented in support/sfp_ae.c). */
 static char *pon_mode = "off";
@@ -607,6 +705,10 @@ MODULE_PARM_DESC(ing_filter_mask, "Stage3 ingress-filter trap mask (base 0; e.g.
 static char *ing_filter_action = "";
 module_param(ing_filter_action, charp, 0444);
 MODULE_PARM_DESC(ing_filter_action, "Stage3 ingress-filter action mask (base 0; empty=use ing_filter_mask; set bit=host/trap, clear=drop)");
+/* C1: trap broadcast/multicast to CPU via ingress-filter profile bits 22/21. */
+static bool bc_mc_to_cpu = true;
+module_param(bc_mc_to_cpu, bool, 0444);
+MODULE_PARM_DESC(bc_mc_to_cpu, "C1: 1=trap broadcast/multicast to CPU for software bridge flooding (ingress-filter bits 22/21; default 1); 0=leave hardware BC/MC forwarding untouched (p222 behaviour)");
 static u32 xrdp_m3_ing_filter_mask;
 static u32 xrdp_m3_ing_filter_action;
 #define XRD_ING_FILTER_PROFILE 0u
@@ -851,6 +953,648 @@ static int xrdp_m3_tcam_setup(void)
 	return rc;
 }
 
+/*
+ * p217 M2/E5: TCAM IP_FLOW_US/DS forwarding rule support.
+ *
+ * force_ic=1 redirects fw4 0x2cb8 to the TCAM IP_FLOW lookup table
+ * (TCAM_IC_MODULE_IP_FLOW_DS=4 / IP_FLOW_US=5), whose 16-byte result is the
+ * RDD rule-based context encoded by rdd_tcam_ic_result_entry_compose().
+ * These helpers are independent of the older tcam_trap path above so that
+ * tcam_trap=0 behaviour is unchanged.  All table accesses are serialized by
+ * xrdp_m3_tcam_lock.
+ */
+static int xrdp_m3_parse_ipv4(const char *s, u8 out[4]);
+
+struct xrdp_m3_p217_cfg {
+	unsigned int table_id;	/* 4=DS, 5=US */
+	unsigned int action;	/* 0=forward, 1=host, 2=drop */
+	unsigned int trap_reason; /* 0..7 (rdd rule-based context field is 3 bits) */
+	unsigned int to_lan;
+	unsigned int egress;
+	unsigned int tx_flow;
+	unsigned int queue;
+	unsigned int forw_mode;
+	unsigned int qos_method;
+	unsigned int prio;
+	unsigned int ct;
+	unsigned int match;
+	unsigned int include_mcast;
+	unsigned int etype;
+	unsigned int l3proto;
+	unsigned int sport;
+	unsigned int dport;
+	unsigned int proto;
+	unsigned int in_vport;
+	char src[20];
+	char dst[20];
+};
+
+struct xrdp_m3_p217_rule_state {
+	bool valid;
+	char tag[16];
+	struct xrdp_m3_p217_cfg cfg;
+	rdd_tcam_table_id table_id;
+	rdpa_ic_fields field_mask;
+	rdpa_ic_key_t rkey;
+	uint8_t gen_indexes[RDD_TCAM_MAX_GEN_FIELDS_PER_RULE];
+	rdp_tcam_key_area_t key;
+	rdp_tcam_key_area_t mask;
+	rdp_tcam_context_t ctx;
+	u32 ictx_action, ictx_egress, ictx_queue, ictx_to_lan;
+	u32 ictx_forw, ictx_qos, ictx_txflow;
+	int add_rc, drv_rc, lkup_rc, find_rc, ctx_match;
+	u16 idx, fidx;
+	u32 cntr_id;
+	bool cntr_alloc;
+	int cntr_rd_rc;
+	u32 cntr_vals[MAX_NUM_OF_COUNTERS_PER_READ];
+	int cntr_del_rd_rc;
+	u32 cntr_del_vals[MAX_NUM_OF_COUNTERS_PER_READ];
+};
+
+static struct xrdp_m3_p217_rule_state xrdp_m3_p217_last;
+static int xrdp_m3_p217_force_ic_core4_get(void);
+
+static int xrdp_m3_p217_parse_reason(const char *s, unsigned int *out)
+{
+	if (!s || !*s)
+		return -EINVAL;
+	if (!strcmp(s, "oam")) { *out = 0; return 0; }
+	if (!strcmp(s, "omci")) { *out = 1; return 0; }
+	if (!strcmp(s, "flow")) { *out = 2; return 0; }
+	if (!strcmp(s, "mcast")) { *out = 3; return 0; }
+	if (!strcmp(s, "bcast")) { *out = 4; return 0; }
+	if (!strcmp(s, "igmp")) { *out = 5; return 0; }
+	if (!strcmp(s, "icmpv6")) { *out = 6; return 0; }
+	if (!strcmp(s, "mac_trap_0")) { *out = 7; return 0; }
+	return kstrtouint(s, 0, out);
+}
+
+static const char *xrdp_m3_p217_reason_name(unsigned int r)
+{
+	switch (r) {
+	case 0: return "oam";
+	case 1: return "omci";
+	case 2: return "flow";
+	case 3: return "mcast";
+	case 4: return "bcast";
+	case 5: return "igmp";
+	case 6: return "icmpv6";
+	case 7: return "mac_trap_0";
+	default: return "?";
+	}
+}
+
+static void xrdp_m3_p217_cfg_defaults(struct xrdp_m3_p217_cfg *c)
+{
+	unsigned int trap = 0xff;
+
+	memset(c, 0, sizeof(*c));
+	c->table_id = (unsigned int)e5_tcam_table;
+	c->action = (unsigned int)e5_tcam_action;
+	if (xrdp_m3_p217_parse_reason(e5_tcam_trap, &trap))
+		trap = 0xff;
+	c->trap_reason = trap;
+	c->to_lan = (unsigned int)e5_tcam_to_lan;
+	c->egress = (unsigned int)e5_tcam_egress;
+	c->tx_flow = (unsigned int)e5_tcam_tx_flow;
+	c->queue = (unsigned int)e5_tcam_queue;
+	c->forw_mode = (unsigned int)e5_tcam_forw_mode;
+	c->qos_method = (unsigned int)e5_tcam_qos_method;
+	c->prio = (unsigned int)e5_tcam_prio;
+	c->ct = (unsigned int)e5_tcam_ct;
+	c->match = (unsigned int)e5_tcam_match;
+	c->include_mcast = (unsigned int)e5_tcam_include_mcast;
+	c->etype = (unsigned int)e5_tcam_etype;
+	c->l3proto = (unsigned int)e5_tcam_l3proto;
+	c->sport = (unsigned int)e5_tcam_sport;
+	c->dport = (unsigned int)e5_tcam_dport;
+	c->proto = (unsigned int)e5_tcam_proto;
+	c->in_vport = (unsigned int)e5_tcam_in_vport;
+	snprintf(c->src, sizeof(c->src), "%s", e5_tcam_src ? e5_tcam_src : "");
+	snprintf(c->dst, sizeof(c->dst), "%s", e5_tcam_dst ? e5_tcam_dst : "");
+}
+
+static int xrdp_m3_p217_cfg_validate(const struct xrdp_m3_p217_cfg *c,
+				     const char *tag)
+{
+	if (c->table_id != TCAM_IC_MODULE_IP_FLOW_DS &&
+	    c->table_id != TCAM_IC_MODULE_IP_FLOW_US) {
+		pr_err("xrdp_m3: p217 tcam_flow %s: invalid table=%u (expect 4=DS or 5=US)\n",
+		       tag, c->table_id);
+		return -EINVAL;
+	}
+	if (c->action > 2) {
+		pr_err("xrdp_m3: p217 tcam_flow %s: invalid action=%u (0=forward,1=host,2=drop)\n",
+		       tag, c->action);
+		return -EINVAL;
+	}
+	if (c->trap_reason > 7) {
+		pr_err("xrdp_m3: p218 tcam_flow %s: invalid trap_reason=%u (0..7; field is 3 bits)\n",
+		       tag, c->trap_reason);
+		return -EINVAL;
+	}
+	if (c->to_lan > 1 || c->forw_mode > 1 || c->qos_method > 1 ||
+	    c->include_mcast > 1) {
+		pr_err("xrdp_m3: p217 tcam_flow %s: invalid bool (to_lan=%u forw_mode=%u qos_method=%u mcast=%u)\n",
+		       tag, c->to_lan, c->forw_mode, c->qos_method,
+		       c->include_mcast);
+		return -EINVAL;
+	}
+	if (c->egress > 63 || c->tx_flow > 255 || c->queue > 255 ||
+	    c->prio > 63 || c->ct > 63 || c->match > 5 ||
+	    c->in_vport > 63 || c->sport > 65535 || c->dport > 65535 ||
+	    c->proto > 255 || c->etype > 0xffff || c->l3proto > 2) {
+		pr_err("xrdp_m3: p217 tcam_flow %s: argument out of range (egress=%u tx_flow=%u queue=%u prio=%u ct=%u match=%u in=%u sport=%u dport=%u proto=%u etype=%#x l3=%u)\n",
+		       tag, c->egress, c->tx_flow, c->queue, c->prio, c->ct,
+		       c->match, c->in_vport, c->sport, c->dport, c->proto,
+		       c->etype, c->l3proto);
+		return -EINVAL;
+	}
+	return 0;
+}
+
+static rdpa_ic_fields xrdp_m3_p217_field_mask(unsigned int match)
+{
+	rdpa_ic_fields m;
+
+	switch (match) {
+	case 0:
+		m = (rdpa_ic_fields)(RDPA_IC_MASK_ETHER_TYPE |
+				     RDPA_IC_MASK_L3_PROTOCOL |
+				     RDPA_IC_MASK_IP_PROTOCOL |
+				     RDPA_IC_MASK_SRC_IP |
+				     RDPA_IC_MASK_DST_IP |
+				     RDPA_IC_MASK_SRC_PORT |
+				     RDPA_IC_MASK_DST_PORT |
+				     RDPA_IC_MASK_INGRESS_PORT);
+		break;
+	case 1:
+		m = (rdpa_ic_fields)(RDPA_IC_MASK_ETHER_TYPE |
+				     RDPA_IC_MASK_L3_PROTOCOL |
+				     RDPA_IC_MASK_IP_PROTOCOL |
+				     RDPA_IC_MASK_SRC_IP |
+				     RDPA_IC_MASK_DST_IP);
+		break;
+	case 2:
+		m = (rdpa_ic_fields)(RDPA_IC_MASK_ETHER_TYPE |
+				     RDPA_IC_MASK_L3_PROTOCOL |
+				     RDPA_IC_MASK_IP_PROTOCOL |
+				     RDPA_IC_MASK_INGRESS_PORT);
+		break;
+	case 3:
+		m = (rdpa_ic_fields)(RDPA_IC_MASK_ETHER_TYPE |
+				     RDPA_IC_MASK_L3_PROTOCOL |
+				     RDPA_IC_MASK_INGRESS_PORT);
+		break;
+	case 4:
+		/* wild-ish: field_mask=0 is rejected by rdd_tcam_rule_add
+		 * (!rule_key_mask), so wild=1 / match=4 keeps ethertype only. */
+		m = (rdpa_ic_fields)RDPA_IC_MASK_ETHER_TYPE;
+		break;
+	case 5:
+	default:
+		m = (rdpa_ic_fields)(RDPA_IC_MASK_ETHER_TYPE |
+				     RDPA_IC_MASK_INGRESS_PORT);
+		break;
+	}
+	return m;
+}
+
+static int xrdp_m3_p217_tcam_flow_add(const struct xrdp_m3_p217_cfg *c,
+				      const char *tag)
+{
+	rdd_ic_context_t ictx;
+	rdpa_ic_key_t rkey;
+	rdpa_ic_fields fmask;
+	rdp_tcam_key_area_t key, mask;
+	rdp_tcam_context_t ctx, fctx;
+	rdd_tcam_table_id table_id;
+	uint8_t entry[16];
+	uint8_t gen_indexes[RDD_TCAM_MAX_GEN_FIELDS_PER_RULE];
+	bdmf_error_t arc, drc, lrc, frc, rrc;
+	uint32_t cntr = 0;
+	bool cntr_ok = false;
+	u32 cvals[MAX_NUM_OF_COUNTERS_PER_READ] = { 0 };
+	int crc = 0;
+	uint16_t idx = 0xffff, fidx = 0xffff;
+	int ctx_match = 0;
+	u8 sipb[4], dipb[4];
+	u32 sip, dip;
+	rdpa_forward_action act;
+	int rc;
+
+	if (!e5_enable) {
+		pr_err("xrdp_m3: p217 tcam_flow %s: e5_enable=0 (refusing to program TCAM; set e5_enable=1)\n",
+		       tag);
+		return -EPERM;
+	}
+	rc = xrdp_m3_p217_cfg_validate(c, tag);
+	if (rc)
+		return rc;
+	if (xrdp_m3_parse_ipv4(c->src, sipb) ||
+	    xrdp_m3_parse_ipv4(c->dst, dipb)) {
+		pr_err("xrdp_m3: p217 tcam_flow %s: bad IPv4 src=%s dst=%s\n",
+		       tag, c->src, c->dst);
+		return -EINVAL;
+	}
+	sip = ((u32)sipb[0] << 24) | ((u32)sipb[1] << 16) |
+	      ((u32)sipb[2] << 8) | sipb[3];
+	dip = ((u32)dipb[0] << 24) | ((u32)dipb[1] << 16) |
+	      ((u32)dipb[2] << 8) | dipb[3];
+
+	memset(&rkey, 0, sizeof(rkey));
+	rkey.etype = (uint16_t)c->etype;
+	rkey.l3_protocol = (rdpa_ic_l3_protocol)c->l3proto;
+	rkey.protocol = (uint8_t)c->proto;
+	rkey.src_ip.family = bdmf_ip_family_ipv4;
+	rkey.src_ip.addr.ipv4 = sip;
+	rkey.dst_ip.family = bdmf_ip_family_ipv4;
+	rkey.dst_ip.addr.ipv4 = dip;
+	rkey.src_port = (uint16_t)c->sport;
+	rkey.dst_port = (uint16_t)c->dport;
+	rkey.ingress_port = (rdpa_if)c->in_vport;
+	fmask = xrdp_m3_p217_field_mask(c->match);
+
+	memset(&ictx, 0, sizeof(ictx));
+	switch (c->action) {
+	case 0:
+		act = rdpa_forward_action_forward;
+		break;
+	case 1:
+		act = rdpa_forward_action_host;
+		break;
+	default:
+		act = rdpa_forward_action_drop;
+		break;
+	}
+	ictx.action = act;
+	ictx.forw_mode = c->forw_mode ? rdpa_forwarding_mode_flow :
+					rdpa_forwarding_mode_pkt;
+	ictx.to_lan = (uint8_t)c->to_lan;
+	ictx.egress_port = (rdd_vport_id_t)c->egress;
+	ictx.tx_flow = (uint8_t)c->tx_flow;
+	ictx.priority = (uint8_t)c->queue;
+	ictx.qos_method = c->qos_method ? rdpa_qos_method_pbit :
+					rdpa_qos_method_flow;
+	ictx.trap_reason = (rdpa_cpu_reason)c->trap_reason;
+	ictx.policer = -1;
+	ictx.is_vlan_action = 0;
+	ictx.include_mcast = c->include_mcast ? true : false;
+
+	arc = drv_cntr_counter_alloc(TCAM_IPTV_DEF_CNTR_GROUP_ID, &cntr);
+	if (arc) {
+		pr_err("xrdp_m3: p218 tcam_flow %s: counter alloc failed rc=%d; using 0\n",
+		       tag, (int)arc);
+		cntr = 0;
+	} else {
+		cntr_ok = true;
+	}
+	ictx.cntr_id = cntr;
+	memset(entry, 0, sizeof(entry));
+	rdd_tcam_ic_result_entry_compose((uint16_t)c->ct, &ictx, entry);
+	ctx.word[0] = (u32)entry[0] | ((u32)entry[1] << 8) |
+		      ((u32)entry[2] << 16) | ((u32)entry[3] << 24);
+	ctx.word[1] = (u32)entry[4] | ((u32)entry[5] << 8) |
+		      ((u32)entry[6] << 16) | ((u32)entry[7] << 24);
+	ctx.word[2] = (u32)entry[8] | ((u32)entry[9] << 8) |
+		      ((u32)entry[10] << 16) | ((u32)entry[11] << 24);
+	ctx.word[3] = (u32)entry[12] | ((u32)entry[13] << 8) |
+		      ((u32)entry[14] << 16) | ((u32)entry[15] << 24);
+	memset(gen_indexes, 0xff, sizeof(gen_indexes));
+	memset(&key, 0, sizeof(key));
+	memset(&mask, 0, sizeof(mask));
+	table_id = (rdd_tcam_table_id)c->table_id;
+
+	mutex_lock(&xrdp_m3_tcam_lock);
+	arc = rdd_tcam_rule_add(table_id, fmask, gen_indexes, &rkey,
+				&key, &mask);
+	if (arc) {
+		mutex_unlock(&xrdp_m3_tcam_lock);
+		if (cntr_ok)
+			drv_cntr_counter_dealloc(TCAM_IPTV_DEF_CNTR_GROUP_ID,
+						 cntr);
+		pr_err("xrdp_m3: p218 tcam_flow %s: rdd_tcam_rule_add table=%u mask=0x%x rc=%d\n",
+		       tag, c->table_id, (unsigned)fmask, (int)arc);
+		return (int)arc;
+	}
+	drc = drv_tcam_rule_add((rdp_tcam_priority)c->prio, &key, &mask,
+				&ctx);
+	if (drc) {
+		rrc = rdd_tcam_rule_delete(table_id, fmask, gen_indexes);
+		mutex_unlock(&xrdp_m3_tcam_lock);
+		if (cntr_ok)
+			drv_cntr_counter_dealloc(TCAM_IPTV_DEF_CNTR_GROUP_ID,
+						 cntr);
+		pr_err("xrdp_m3: p218 tcam_flow %s: drv_tcam_rule_add pri=%u rc=%d rollback=%d\n",
+		       tag, c->prio, (int)drc, (int)rrc);
+		return (int)drc;
+	}
+	lrc = drv_tcam_rule_lkup((rdp_tcam_priority)c->prio, &key, &mask,
+				 &idx);
+	frc = drv_tcam_rule_find(&key, &fidx, &fctx);
+	if (!frc)
+		ctx_match = (memcmp(fctx.word, ctx.word, sizeof(ctx.word)) == 0);
+	if (cntr_ok) {
+		crc = (int)drv_cntr_counter_read(TCAM_IPTV_DEF_CNTR_GROUP_ID,
+						 cntr, cvals);
+	}
+	if (!lrc && !frc) {
+		xrdp_m3_p217_last.valid = true;
+		xrdp_m3_p217_last.cfg = *c;
+		xrdp_m3_p217_last.table_id = table_id;
+		xrdp_m3_p217_last.field_mask = fmask;
+		xrdp_m3_p217_last.rkey = rkey;
+		memcpy(xrdp_m3_p217_last.gen_indexes, gen_indexes,
+		       sizeof(gen_indexes));
+		xrdp_m3_p217_last.key = key;
+		xrdp_m3_p217_last.mask = mask;
+		xrdp_m3_p217_last.ctx = ctx;
+		xrdp_m3_p217_last.ictx_action = (u32)ictx.action;
+		xrdp_m3_p217_last.ictx_egress = (u32)ictx.egress_port;
+		xrdp_m3_p217_last.ictx_txflow = (u32)ictx.tx_flow;
+		xrdp_m3_p217_last.ictx_queue = (u32)ictx.priority;
+		xrdp_m3_p217_last.ictx_to_lan = (u32)ictx.to_lan;
+		xrdp_m3_p217_last.ictx_forw = (u32)ictx.forw_mode;
+		xrdp_m3_p217_last.ictx_qos = (u32)ictx.qos_method;
+		xrdp_m3_p217_last.add_rc = 0;
+		xrdp_m3_p217_last.drv_rc = (int)drc;
+		xrdp_m3_p217_last.lkup_rc = (int)lrc;
+		xrdp_m3_p217_last.find_rc = (int)frc;
+		xrdp_m3_p217_last.ctx_match = ctx_match;
+		xrdp_m3_p217_last.idx = idx;
+		xrdp_m3_p217_last.fidx = fidx;
+		snprintf(xrdp_m3_p217_last.tag,
+			 sizeof(xrdp_m3_p217_last.tag), "%s", tag);
+		xrdp_m3_p217_last.cntr_id = cntr;
+		xrdp_m3_p217_last.cntr_alloc = cntr_ok;
+		xrdp_m3_p217_last.cntr_rd_rc = crc;
+		memcpy(xrdp_m3_p217_last.cntr_vals, cvals, sizeof(cvals));
+		xrdp_m3_p217_last.cntr_del_rd_rc = 0;
+		memset(xrdp_m3_p217_last.cntr_del_vals, 0, sizeof(cvals));
+	}
+	mutex_unlock(&xrdp_m3_tcam_lock);
+
+	pr_info("xrdp_m3: p218 tcam_flow: add tag=%s table=%u(%s) prio=%u ct=%u match=%u src=%s dst=%s sport=%u dport=%u proto=%u in_vport=%u etype=%#x l3=%u action=%u(%s) trap=%u(%s) to_lan=%u egress=%u tx_flow=%u queue=%u forw_mode=%u(%s) qos_method=%u mcast=%u policer=-1 cntr=%u cntr_alloc=%d cntr_rd_rc=%d cntr0..5=%u,%u,%u,%u,%u,%u\n",
+		tag, c->table_id,
+		c->table_id == 4 ? "IP_FLOW_DS" : "IP_FLOW_US",
+		c->prio, c->ct, c->match, c->src, c->dst, c->sport,
+		c->dport, c->proto, c->in_vport, c->etype, c->l3proto,
+		(u32)ictx.action,
+		ictx.action == rdpa_forward_action_forward ? "forward" :
+		ictx.action == rdpa_forward_action_host ? "host" : "drop",
+		c->trap_reason, xrdp_m3_p217_reason_name(c->trap_reason),
+		c->to_lan, c->egress, c->tx_flow, c->queue, c->forw_mode,
+		c->forw_mode ? "flow" : "pkt",
+		c->qos_method, c->include_mcast, cntr, cntr_ok ? 1 : 0, crc,
+		cvals[0], cvals[1], cvals[2], cvals[3], cvals[4], cvals[5]);
+	pr_info("xrdp_m3: p218 tcam_flow: %s key=%*phN mask=%*phN ctx=%08x %08x %08x %08x add_rc=%d drv_rc=%d lkup_rc=%d idx=%u find_rc=%d fidx=%u ctx_match=%d rctx=%08x %08x %08x %08x\n",
+		tag, 32, key.b, 32, mask.b, ctx.word[0], ctx.word[1],
+		ctx.word[2], ctx.word[3], 0, (int)drc, (int)lrc,
+		(unsigned)idx, (int)frc, (unsigned)fidx, ctx_match,
+		fctx.word[0], fctx.word[1], fctx.word[2], fctx.word[3]);
+	if (lrc || frc || !ctx_match) {
+		pr_err("xrdp_m3: p217 tcam_flow: %s readback verification failed (lkup_rc=%d find_rc=%d ctx_match=%d)\n",
+		       tag, (int)lrc, (int)frc, ctx_match);
+		if (lrc)
+			return (int)lrc;
+		if (frc)
+			return (int)frc;
+		return -EIO;
+	}
+	return 0;
+}
+
+static int xrdp_m3_p217_tcam_flow_del(const char *tag)
+{
+	struct xrdp_m3_p217_rule_state *st = &xrdp_m3_p217_last;
+	bdmf_error_t drc, rrc;
+	rdp_tcam_context_t fctx;
+	u16 fidx = 0xffff;
+	u32 dvals[MAX_NUM_OF_COUNTERS_PER_READ] = { 0 };
+	int drd = 0, dfree = 0, find_rc = -1;
+	int rc = 0;
+	bool had_alloc = st->cntr_alloc;
+
+	if (!st->valid) {
+		pr_err("xrdp_m3: p217 tcam_flow: %s no active rule to delete\n",
+		       tag);
+		return -ENOENT;
+	}
+	mutex_lock(&xrdp_m3_tcam_lock);
+	if (had_alloc)
+		drd = (int)drv_cntr_counter_read(TCAM_IPTV_DEF_CNTR_GROUP_ID,
+						 st->cntr_id, dvals);
+	drc = drv_tcam_rule_delete((rdp_tcam_priority)st->cfg.prio,
+				   &st->key, &st->mask);
+	rrc = rdd_tcam_rule_delete(st->table_id, st->field_mask,
+				   st->gen_indexes);
+	if (!drc && !rrc)
+		st->valid = false;
+	if (!drc && !rrc) {
+		memset(&fctx, 0, sizeof(fctx));
+		fidx = 0xffff;
+		find_rc = (int)drv_tcam_rule_find(&st->key, &fidx, &fctx);
+	}
+	mutex_unlock(&xrdp_m3_tcam_lock);
+	if (!drc && !rrc && had_alloc) {
+		dfree = (int)drv_cntr_counter_dealloc(TCAM_IPTV_DEF_CNTR_GROUP_ID,
+						      st->cntr_id);
+		st->cntr_alloc = false;
+		st->cntr_del_rd_rc = drd;
+		memcpy(st->cntr_del_vals, dvals, sizeof(dvals));
+	}
+	pr_info("xrdp_m3: p218 tcam_flow: del tag=%s table=%u prio=%u drv_rc=%d rdd_rc=%d readback_find_rc=%d(readback_absent=%d) cntr=%u cntr_alloc=%d cntr_rd_rc=%d cntr0..5=%u,%u,%u,%u,%u,%u cntr_dealloc_rc=%d\n",
+		tag, st->cfg.table_id, st->cfg.prio, (int)drc, (int)rrc,
+		find_rc, (find_rc != 0) ? 1 : 0,
+		st->cntr_id, had_alloc ? 1 : 0, drd, dvals[0], dvals[1],
+		dvals[2], dvals[3], dvals[4], dvals[5], dfree);
+	if (drc)
+		rc = (int)drc;
+	else if (rrc)
+		rc = (int)rrc;
+	return rc;
+}
+
+static int xrdp_m3_p217_tcam_flow_format(char *buf, size_t size)
+{
+	struct xrdp_m3_p217_rule_state *st = &xrdp_m3_p217_last;
+	struct xrdp_m3_p217_cfg c;
+	static const unsigned int cfg_cores[] = { 4, 5, 6 };
+	/* core 4/5/6 runner DMEM bases (same as xrdp_m3_sysconf_bases[0..2]). */
+	static const unsigned long cfg_bases[] = {
+		0x82300000UL, 0x82320000UL, 0x82340000UL
+	};
+	rdp_tcam_context_t fctx;
+	u16 fidx = 0xffff;
+	u32 keysize = 0;
+	bdmf_error_t krc;
+	int fic_b5;
+	int frc = -1, off = 0;
+	unsigned int ci;
+
+	xrdp_m3_p217_cfg_defaults(&c);
+	krc = drv_tcam_keysize_get(&keysize);
+	fic_b5 = xrdp_m3_p217_force_ic_core4_get();
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p218 tcam_flow defaults: table=%u action=%u trap=%u(%s) to_lan=%u egress=%u tx_flow=%u queue=%u forw_mode=%u(%s) qos_method=%u prio=%u ct=%u match=%u(wild=1=>match=4 etype-only; mask=0 rejected) mcast=%u etype=%#x l3=%u src=%s dst=%s sport=%u dport=%u proto=%u in_vport=%u\n",
+		c.table_id, c.action, c.trap_reason,
+		xrdp_m3_p217_reason_name(c.trap_reason),
+		c.to_lan, c.egress, c.tx_flow,
+		c.queue, c.forw_mode, c.forw_mode ? "flow" : "pkt",
+		c.qos_method, c.prio, c.ct, c.match,
+		c.include_mcast, c.etype, c.l3proto, c.src, c.dst,
+		c.sport, c.dport, c.proto, c.in_vport);
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p218 tcam_flow env: sysconf_core4_base=%#lx byte5=%#x force_ic=%d drv_tcam_keysize_get_rc=%d keysize=%u\n",
+		0x82300000UL + 0x1b68, fic_b5 & 0xff,
+		(fic_b5 != 0) ? 1 : 0, (int)krc, keysize);
+	/*
+	 * p219: runtime cfg[4]/cfg[5] cmd_table/scratch/keysize readback from
+	 * runner DMEM (core4 0x1ae0 module4 IP_FLOW_DS, 0x1af0 module5
+	 * IP_FLOW_US).  The fields are stored BE u16 in DMEM; readw() returns
+	 * the CPU-endian word, so swap it for display.
+	 */
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p220 tcam_flow cfg4/5 (BE: res@0 ctx@2 cmd@4 scratch@6 ks@8 cls@12 of 16B @0x1ae0/0x1af0):");
+	for (ci = 0; ci < ARRAY_SIZE(cfg_cores); ci++) {
+		unsigned int core = cfg_cores[ci];
+		void __iomem *p;
+		u16 r4res, r4ctx, r4cmd, r4scr, r4ks;
+		u16 r5res, r5ctx, r5cmd, r5scr, r5ks;
+		u32 r4cls, r5cls;
+
+		/* core 4/5/6 map to xrdp_m3_sysconf_bases[0/1/2]. */
+		if (ci + 4 >= GROUPED_EN_SEGMENTS_NUM) {
+			off += scnprintf(buf + off, size - off, " c%u(invalid)", core);
+			continue;
+		}
+		p = ioremap(cfg_bases[ci] + 0x1ae0, 0x20);
+		if (!p) {
+			off += scnprintf(buf + off, size - off,
+					 " c%u(unmapped)", core);
+			continue;
+		}
+		r4res = swab16(readw(p + 0));
+		r4ctx = swab16(readw(p + 2));
+		r4cmd = swab16(readw(p + 4));
+		r4scr = swab16(readw(p + 6));
+		r4ks = swab16(readw(p + 8));
+		r4cls = swab32(readl(p + 12));
+		r5res = swab16(readw(p + 0x10));
+		r5ctx = swab16(readw(p + 0x12));
+		r5cmd = swab16(readw(p + 0x14));
+		r5scr = swab16(readw(p + 0x16));
+		r5ks = swab16(readw(p + 0x18));
+		r5cls = swab32(readl(p + 0x1c));
+		iounmap(p);
+		off += scnprintf(buf + off, size - off,
+			" c%u[cfg4_res=0x%04x ctx=0x%04x cmd=0x%04x scratch=0x%04x ks=%u cls=0x%08x cfg5_res=0x%04x ctx=0x%04x cmd=0x%04x scratch=0x%04x ks=%u cls=0x%08x]",
+			core, r4res, r4ctx, r4cmd, r4scr, (unsigned)r4ks,
+			r4cls, r5res, r5ctx, r5cmd, r5scr, (unsigned)r5ks,
+			r5cls);
+	}
+	off += scnprintf(buf + off, size - off, "\n");
+	mutex_lock(&xrdp_m3_tcam_lock);
+	if (!st->valid) {
+		off += scnprintf(buf + off, size - off,
+			"xrdp_m3: p217 tcam_flow: no active rule (last.valid=0)\n");
+		mutex_unlock(&xrdp_m3_tcam_lock);
+		return off;
+	}
+	memset(&fctx, 0, sizeof(fctx));
+	frc = (int)drv_tcam_rule_find(&st->key, &fidx, &fctx);
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p218 tcam_flow last: table=%u(%s) prio=%u ct=%u match=%u action=%u(ictx=%u) trap=%u(%s) to_lan=%u egress=%u tx_flow=%u queue=%u forw_mode=%u(%s) qos_method=%u mcast=%u\n",
+		st->cfg.table_id,
+		st->cfg.table_id == 4 ? "IP_FLOW_DS" : "IP_FLOW_US",
+		st->cfg.prio, st->cfg.ct, st->cfg.match, st->cfg.action,
+		st->ictx_action, st->cfg.trap_reason,
+		xrdp_m3_p217_reason_name(st->cfg.trap_reason),
+		st->cfg.to_lan, st->cfg.egress,
+		st->cfg.tx_flow, st->cfg.queue, st->cfg.forw_mode,
+		st->cfg.forw_mode ? "flow" : "pkt",
+		st->cfg.qos_method, st->cfg.include_mcast);
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p217 tcam_flow last: src=%s dst=%s sport=%u dport=%u proto=%u in_vport=%u etype=%#x l3=%u queue(ictx.u8)=%u field_mask=%#x\n",
+		st->cfg.src, st->cfg.dst, st->cfg.sport, st->cfg.dport,
+		st->cfg.proto, st->cfg.in_vport, st->cfg.etype,
+		st->cfg.l3proto, st->ictx_queue,
+		(unsigned)st->field_mask);
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p221 tcam_flow ctx_decode: queue=%u policer_en=%u trap_reason=%u flow_based_forward=%u no_fwd_action=%u no_fwd=%u pbit_to_q=%u tc_to_q=%u to_lan=%u flow_or_port=%u cntr_id=%u\n",
+		(st->ctx.word[0] >> 0) & 0x1ff,
+		(st->ctx.word[0] >> 9) & 1,
+		(st->ctx.word[0] >> 10) & 7,
+		(st->ctx.word[0] >> 16) & 1,
+		(st->ctx.word[0] >> 17) & 1,
+		(st->ctx.word[0] >> 25) & 1,
+		(st->ctx.word[0] >> 29) & 1,
+		(st->ctx.word[0] >> 30) & 1,
+		(st->ctx.word[1] >> 24) & 1,
+		(st->ctx.word[1] >> 16) & 0xff,
+		(st->ctx.word[2] >> 21) & 0x7ff);
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p217 tcam_flow last: key=%*phN mask=%*phN ctx=%08x %08x %08x %08x add_rc=%d drv_rc=%d lkup_rc=%d idx=%u find_rc=%d fidx=%u ctx_match=%d live_find_rc=%d live_fidx=%u live_ctx=%08x %08x %08x %08x\n",
+		32, st->key.b, 32, st->mask.b, st->ctx.word[0],
+		st->ctx.word[1], st->ctx.word[2], st->ctx.word[3],
+		st->add_rc, st->drv_rc, st->lkup_rc, (unsigned)st->idx,
+		st->find_rc, (unsigned)st->fidx, st->ctx_match, frc,
+		(unsigned)fidx, fctx.word[0], fctx.word[1], fctx.word[2],
+		fctx.word[3]);
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p218 tcam_flow cntr: id=%u alloc=%d add_rd_rc=%d add_vals=%u,%u,%u,%u,%u,%u del_rd_rc=%d del_vals=%u,%u,%u,%u,%u,%u\n",
+		st->cntr_id, st->cntr_alloc ? 1 : 0, st->cntr_rd_rc,
+		st->cntr_vals[0], st->cntr_vals[1], st->cntr_vals[2],
+		st->cntr_vals[3], st->cntr_vals[4], st->cntr_vals[5],
+		st->cntr_del_rd_rc, st->cntr_del_vals[0],
+		st->cntr_del_vals[1], st->cntr_del_vals[2],
+		st->cntr_del_vals[3], st->cntr_del_vals[4],
+		st->cntr_del_vals[5]);
+	mutex_unlock(&xrdp_m3_tcam_lock);
+	return off;
+}
+
+/* p218 M2/E5: read-only counter snapshot for the last TCAM rule. */
+static int xrdp_m3_p218_tcam_cnt_format(char *buf, size_t size)
+{
+	struct xrdp_m3_p217_rule_state *st = &xrdp_m3_p217_last;
+	int off = 0;
+	int fic = xrdp_m3_p217_force_ic_core4_get();
+
+	mutex_lock(&xrdp_m3_tcam_lock);
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p218 tcam_cnt: sysconf_core4_byte5=%#x force_ic=%d last_valid=%d note=live_vals_not_usable_p220_p221(reads_0); use scratch_hit/res7_b31 as TCAM hit evidence\n",
+		fic < 0 ? 0xff : (fic & 0xff), (fic > 0) ? 1 : 0,
+		st->valid ? 1 : 0);
+	if (!st->valid) {
+		mutex_unlock(&xrdp_m3_tcam_lock);
+		return off;
+	}
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p218 tcam_cnt: tag=%s table=%u prio=%u cntr_id=%u cntr_alloc=%d add_rd_rc=%d add_vals=%u,%u,%u,%u,%u,%u del_rd_rc=%d del_vals=%u,%u,%u,%u,%u,%u\n",
+		st->tag, st->cfg.table_id, st->cfg.prio, st->cntr_id,
+		st->cntr_alloc ? 1 : 0, st->cntr_rd_rc,
+		st->cntr_vals[0], st->cntr_vals[1], st->cntr_vals[2],
+		st->cntr_vals[3], st->cntr_vals[4], st->cntr_vals[5],
+		st->cntr_del_rd_rc, st->cntr_del_vals[0],
+		st->cntr_del_vals[1], st->cntr_del_vals[2],
+		st->cntr_del_vals[3], st->cntr_del_vals[4],
+		st->cntr_del_vals[5]);
+	if (st->cntr_alloc) {
+		u32 live[MAX_NUM_OF_COUNTERS_PER_READ] = { 0 };
+		int lrc = (int)drv_cntr_counter_read(TCAM_IPTV_DEF_CNTR_GROUP_ID,
+						     st->cntr_id, live);
+
+		off += scnprintf(buf + off, size - off,
+			"xrdp_m3: p218 tcam_cnt: live_rd_rc=%d live_vals=%u,%u,%u,%u,%u,%u\n",
+			lrc, live[0], live[1], live[2], live[3], live[4],
+			live[5]);
+	}
+	mutex_unlock(&xrdp_m3_tcam_lock);
+	return off;
+}
+
 /* Writable trigger: any non-zero write prints one live dump immediately; read always returns 0. */
 static int diag_dump;
 
@@ -896,6 +1640,7 @@ static int diag_dump;
 #define M3_ARL_DEL_MAX 16
 #define M3_ARL_LEARN_PENDING_MAX 16
 #define M3_ARL_LEARN_LOG_EVERY 64
+#define M3_ARL_LEARN_SKIP_LOG_EVERY (1u << 20)
 #define M3_ARL_PKTBUF_SIZE 2048U
 #define M3_ARL_AGE_MAX_SEC 86400
 
@@ -1104,6 +1849,82 @@ static struct delayed_work g_arl_age_dwork;
 static bool g_arl_age_stop = true;
 static void xrdp_m3_arl_learn_rx(const rdpa_cpu_rx_info_t *info);
 static void xrdp_m3_arl_track_del(const u8 mac[6], u16 vid);
+
+/* C1: bridge membership / FDB synchronization state (g_arl_mtx protects
+ * ARL, bridge maps and FDB pins; bridge_members is also read locklessly
+ * from the RX hook). */
+#define M3_BRIDGE_VPORTS	6
+#define M3_WAN_VPORT		1
+#define M3_LOCAL_MAC_MAX	16
+#define M3_FDB_PIN_MAX		256
+#define M3_FDB_EV_MAX		128
+#define M3_FDB_NOTIFY_MAX	128
+struct xrdp_m3_fdb_pin {
+	bool used;
+	u8 mac[6];
+	u16 vid;
+	u8 vport;
+};
+struct xrdp_m3_fdb_ev {
+	u8 mac[6];
+	u16 vid;
+	u8 vport;
+	bool add;
+	bool by_user;
+};
+struct xrdp_m3_fdb_notify {
+	u8 mac[6];
+	u16 vid;
+	u8 vport;
+	bool add;
+};
+static struct xrdp_m3_fdb_pin g_fdb_pins[M3_FDB_PIN_MAX];
+static unsigned int g_fdb_pin_cnt;
+static DEFINE_SPINLOCK(g_fdb_ev_lock);
+static struct xrdp_m3_fdb_ev g_fdb_ev[M3_FDB_EV_MAX];
+static unsigned int g_fdb_ev_head, g_fdb_ev_tail, g_fdb_ev_cnt;
+static DEFINE_SPINLOCK(g_fdb_notify_lock);
+static struct xrdp_m3_fdb_notify g_fdb_notify[M3_FDB_NOTIFY_MAX];
+static unsigned int g_fdb_notify_head, g_fdb_notify_tail, g_fdb_notify_cnt;
+static u32 g_bridge_members;
+static u32 g_bridge_iso[M3_BRIDGE_VPORTS];
+static bool g_bridge_hash_ready[M3_BRIDGE_VPORTS];
+static u8 g_local_macs[M3_LOCAL_MAC_MAX][6];
+static unsigned int g_local_mac_cnt;
+static DEFINE_SPINLOCK(g_local_mac_lock);
+static struct workqueue_struct *g_bridge_wq;
+static struct work_struct g_bridge_refresh_work;
+static struct work_struct g_fdb_event_work;
+static struct work_struct g_fdb_notify_work;
+static bool g_bridge_sync_started;
+static bool g_bridge_netdev_nb_reg;
+static bool g_bridge_switchdev_nb_reg;
+static atomic_t g_bridge_updates = ATOMIC_INIT(0);
+static atomic_t g_bridge_cleared = ATOMIC_INIT(0);
+static atomic_t g_fdb_ev_add = ATOMIC_INIT(0);
+static atomic_t g_fdb_ev_del = ATOMIC_INIT(0);
+static atomic_t g_fdb_ev_dropped = ATOMIC_INIT(0);
+static atomic_t g_fdb_pin_skipped = ATOMIC_INIT(0);
+static atomic_t g_fdb_skip_nonmember = ATOMIC_INIT(0);
+static atomic_t g_arl_notify_add = ATOMIC_INIT(0);
+static atomic_t g_arl_notify_del = ATOMIC_INIT(0);
+static atomic_t g_arl_notify_dropped = ATOMIC_INIT(0);
+static atomic_t g_arl_learn_skip_local = ATOMIC_INIT(0);
+static atomic_t g_arl_learn_skip_unbridged = ATOMIC_INIT(0);
+static bool xrdp_m3_arl_bridge_dynamic(void);
+static bool xrdp_m3_arl_is_pinned(const u8 mac[6], u16 vid);
+static bool xrdp_m3_arl_param_pinned(const u8 mac[6], u16 vid);
+static int xrdp_m3_fdb_pin_lookup(const u8 mac[6], u16 vid);
+static bool xrdp_m3_fdb_pin_del(const u8 mac[6], u16 vid);
+static void xrdp_m3_arl_track_add(const u8 mac[6], u16 vid);
+static int xrdp_m3_arl_write(const u8 mac[6], u16 vid, u32 vport,
+			     u32 sa_action, u32 da_action, bool track,
+			     bool log, const char *tag);
+static struct net_device *xrdp_m3_bridge_vport_dev(u8 vport);
+static void xrdp_m3_fdb_queue_notify(const u8 mac[6], u16 vid, u8 vport,
+				     bool add);
+static void xrdp_m3_arl_remove_vport_entries(u32 members,
+					     unsigned int *removed);
 
 /* task-53 CDLY deferred init_flow_vport state. */
 static struct delayed_work xrdp_m3_cdly_dwork;
@@ -2800,7 +3621,7 @@ static int xrdp_m3_m2_fc_cfg_off(char *buf, size_t size, int off)
 			"xrdp_m3: m2_fc core%u SYS_CONF@%#lx: byte4=%#x full_flow_cache=%u byte5=%#x force_ic_ip_flow=%u%s\n",
 			i + 4, xrdp_m3_sysconf_bases[i] + 0x1b68, b4,
 			(unsigned)((b4 >> 7) & 1), b5,
-			(unsigned)((b5 >> 5) & 1), p ? "" : " (ioremap failed)");
+			(unsigned)(b5 != 0), p ? "" : " (ioremap failed)");
 	}
 	{
 		void __iomem *p = ioremap(xrdp_m3_sysconf_bases[4] +
@@ -2869,16 +3690,15 @@ static int xrdp_m3_m2_reason_off(char *buf, size_t size, int off)
 			total += (u32)v;
 	}
 	off += scnprintf(buf + off, size - off,
-		"xrdp_m3: m2_reason total=%u flow(r2)=%d unknown_sa(r16)=%d ip_flow_miss(r41)=%d\n",
+		"xrdp_m3: m2_reason full=1 total=%u flow(r2)=%d unknown_sa(r16)=%d ip_flow_miss(r41)=%d\n",
 		total, atomic_read(&xrdp_m3_reason_cnt[2]),
 		atomic_read(&xrdp_m3_reason_cnt[16]),
 		atomic_read(&xrdp_m3_reason_cnt[41]));
 	for (i = 0; i < XRD_M3_REASON_NUM; i++) {
 		s32 v = atomic_read(&xrdp_m3_reason_cnt[i]);
 
-		if (v <= 0)
-			continue;
-		any++;
+		if (v > 0)
+			any++;
 		off += scnprintf(buf + off, size - off,
 			"xrdp_m3: m2_reason[%u]=%d%s\n", i, v,
 			(i == 2) ? " (flow)" :
@@ -3318,7 +4138,7 @@ static int xrdp_m3_bbh_cnt_format(char *buf, size_t size)
  * cores (4/5/6) for validating fw4 action-table and flag initialization.
  * Fixed windows (offsets into each core's RNR_MEM):
  *   0x1fc0..0x1fe1  FLOW_BASED_ACTION_PTR_TABLE (17 x u16; entry16=0x2450)
- *   0x1e00..0x1e21  TCAM_IC_CMD_TABLE pointers (as requested)
+ *   0x1e00..0x1fbf  TCAM_IC_CMD_TABLE slots 0..6 (p219; p217 used 0x22 bytes)
  *   0x1bf8..0x1bfa  DMEM flag bytes (0x1bf9 branch input at 0x262c)
  *   0x1280..0x129f  misc fw4 globals
  *   0x2200..0x221f  TX_FLOW first 32 entries
@@ -3376,6 +4196,132 @@ static int xrdp_m3_p215_set_redirect_mode(int mode)
 	return rc;
 }
 
+/* p221 M2/E5 T5: live readback of CPU_REDIRECT_MODE (0x1bf9) and 0x1bf7
+ * on data-runner cores 4/5/6 for the E5 TCAM tests.  Read-only snapshot.
+ */
+static int xrdp_m3_p221_cpu_redirect_format(char *buf, size_t size)
+{
+	static const unsigned int cores[] = { 4, 5, 6 };
+	unsigned int i;
+	int off = 0;
+
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p221 cpu_redirect readback (0x1bf7..0x1bfa, CPU_REDIRECT_MODE=0x1bf9):");
+	for (i = 0; i < ARRAY_SIZE(cores); i++) {
+		unsigned int core = cores[i];
+		unsigned long base;
+		u8 b7, b8, b9, ba;
+
+		if (core >= GROUPED_EN_SEGMENTS_NUM) {
+			off += scnprintf(buf + off, size - off, " c%u(invalid)", core);
+			continue;
+		}
+		base = (unsigned long)rdp_runner_core_addr[core];
+		if (!base || base < ctx.xrdp_virt) {
+			off += scnprintf(buf + off, size - off, " c%u(unmapped)", core);
+			continue;
+		}
+		b7 = readb((const void __iomem *)(base + 0x1bf7));
+		b8 = readb((const void __iomem *)(base + 0x1bf8));
+		b9 = readb((const void __iomem *)(base + 0x1bf9));
+		ba = readb((const void __iomem *)(base + 0x1bfa));
+		off += scnprintf(buf + off, size - off,
+			" c%u[b7=%02x b8=%02x b9(redirect_mode)=%02x ba=%02x]",
+			core, b7, b8, b9, ba);
+	}
+	off += scnprintf(buf + off, size - off, "\n");
+	return off;
+}
+
+/*
+ * p217 M2/E5: RDD_FORCE_IC_IP_FLOW is SYS_CONF byte5 bit0 (DMEM offset
+ * 0x1b6d) on each runner core.  fw4 at 0x18a4 loads the whole byte and
+ * branches to the TCAM IP_FLOW path (0x2cb8) when non-zero.  Write cores
+ * 4..15 via xrdp_m3_sysconf_bases[] (core = index + 4), preserving the
+ * other SYS_CONF bits, and print before/after per core.
+ */
+static int xrdp_m3_p217_set_force_ic(int enable)
+{
+	unsigned int i;
+	int rc = 0;
+	u8 want;
+
+	if (enable != 0 && enable != 1) {
+		pr_err("xrdp_m3: p217 force_ic: invalid value=%d (expect 0 or 1)\n",
+		       enable);
+		return -EINVAL;
+	}
+	want = enable ? 1 : 0;
+	for (i = 0; i < ARRAY_SIZE(xrdp_m3_sysconf_bases); i++) {
+		void __iomem *p;
+		unsigned long addr = xrdp_m3_sysconf_bases[i] + 0x1b68;
+		u8 b4, old5, new5, rb4, rb5;
+
+		p = ioremap(addr, 0x8);
+		if (!p) {
+			pr_err("xrdp_m3: p217 force_ic: ioremap core=%u addr=%#lx failed\n",
+			       i + 4, addr);
+			rc = -ENOMEM;
+			continue;
+		}
+		b4 = readb(p + 4);
+		old5 = readb(p + 5);
+		new5 = enable ? (u8)(old5 | 0x01) : (u8)(old5 & ~0x01);
+		writeb(new5, p + 5);
+		wmb();
+		rb4 = readb(p + 4);
+		rb5 = readb(p + 5);
+		iounmap(p);
+		pr_info("xrdp_m3: p217 force_ic: core=%u addr=%#lx byte4=%#x/%#x byte5=%#x->%#x rb=%#x force_ic=%u\n",
+			i + 4, addr, b4, rb4, old5, new5, rb5,
+			(unsigned)((rb5 & 0x01) != 0));
+		if ((rb5 & 0x01) != want)
+			rc = -EIO;
+	}
+	return rc;
+}
+
+static int xrdp_m3_p217_force_ic_core4_get(void)
+{
+	void __iomem *p;
+	u8 v = 0xff;
+
+	if (ARRAY_SIZE(xrdp_m3_sysconf_bases) == 0)
+		return -ENODEV;
+	p = ioremap(xrdp_m3_sysconf_bases[0] + 0x1b68, 0x8);
+	if (!p)
+		return -ENOMEM;
+	v = readb(p + 5);
+	iounmap(p);
+	return (int)v;
+}
+
+static int xrdp_m3_p217_force_ic_format(char *buf, size_t size)
+{
+	unsigned int i;
+	int off = 0;
+
+	off += scnprintf(buf + off, size - off,
+		"xrdp_m3: p218 force_ic readback (SYS_CONF byte5 @0x1b6d, bit0=force_ic_ip_flow, cores 4..15):");
+	for (i = 0; i < ARRAY_SIZE(xrdp_m3_sysconf_bases); i++) {
+		void __iomem *p = ioremap(xrdp_m3_sysconf_bases[i] + 0x1b68,
+					  0x8);
+		u8 b4 = 0xff, b5 = 0xff;
+
+		if (p) {
+			b4 = readb(p + 4);
+			b5 = readb(p + 5);
+			iounmap(p);
+		}
+		off += scnprintf(buf + off, size - off,
+			" c%u[b4=%02x b5=%02x bit0=%u nz=%u]",
+			i + 4, b4, b5, (unsigned)(b5 & 1),
+			(unsigned)(b5 != 0));
+	}
+	off += scnprintf(buf + off, size - off, "\n");
+	return off;
+}
+
 static int xrdp_m3_rnr_dmem_range(char *buf, size_t size, int off,
 				  unsigned int core, unsigned int addr,
 				  unsigned int len)
@@ -3415,18 +4361,21 @@ static int xrdp_m3_rnr_dmem_format(char *buf, size_t size)
 		unsigned int len;
 	} fixed[] = {
 		{ 0x1fc0, 0x22 },
-		{ 0x1e00, 0x22 },
+		{ 0x1e00, 0x600 },
 		{ 0x1bf8, 3 },
 		{ 0x1280, 0x20 },
 		{ 0x2200, 0x20 },
 		{ 0x1be8, 8 },
 		{ 0x23a0, 0x18 },
+		{ 0x1aa0, 0x60 },
+		{ 0x2380, 0x40 },
+		{ 0x1b68, 8 },
 	};
 	unsigned int c, r;
 	int off = 0;
 
 	off += scnprintf(buf + off, size - off,
-		"xrdp_m3: dmem fixed cores=4,5,6 ranges=1fc0:22,1e00:22,1bf8:3,1280:20,2200:20,1be8:8,23a0:18 (base=rdp_runner_core_addr[core])\n");
+		"xrdp_m3: dmem fixed cores=4,5,6 ranges=1e00:600(1e00..2400),1fc0:22,1bf8:3,1280:20,2200:20,1be8:8,23a0:18,1aa0:60,2380:40,1b68:8 (base=rdp_runner_core_addr[core])\n");
 	for (c = 0; c < ARRAY_SIZE(cores); c++) {
 		for (r = 0; r < ARRAY_SIZE(fixed); r++) {
 			if (off >= (int)size - 1)
@@ -3596,11 +4545,11 @@ static ssize_t xrdp_m3_dbg_m2_fc_read(struct file *file, char __user *ubuf,
 		return 0;
 	if (xrdp_m3_dbg_removing)
 		return -ENODEV;
-	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	buf = kzalloc(16384, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	mutex_lock(&xrdp_m3_dbg_tx_lock);
-	len = xrdp_m3_m2_fc_format(buf, PAGE_SIZE);
+	len = xrdp_m3_m2_fc_format(buf, 16384);
 	mutex_unlock(&xrdp_m3_dbg_tx_lock);
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
 	kfree(buf);
@@ -3883,10 +4832,10 @@ static ssize_t xrdp_m3_dbg_rnr_dmem_read(struct file *file,
 		return 0;
 	if (xrdp_m3_dbg_removing)
 		return -ENODEV;
-	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	buf = kzalloc(32768, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	len = xrdp_m3_rnr_dmem_format(buf, PAGE_SIZE);
+	len = xrdp_m3_rnr_dmem_format(buf, 32768);
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
 	kfree(buf);
 	return ret;
@@ -3935,6 +4884,65 @@ static const struct file_operations xrdp_m3_dbg_redirect_mode_fops = {
 	.write = xrdp_m3_dbg_redirect_mode_write,
 };
 
+/* p221 T5: 0644 debugfs for live CPU_REDIRECT_MODE (0x1bf9) read/write.
+ * Write 0/1/2 (0=rollback) via the existing p215 helper; read also shows
+ * 0x1bf7 for context.  Does not touch anything unless explicitly written.
+ */
+static ssize_t xrdp_m3_dbg_cpu_redirect_read(struct file *file,
+					     char __user *ubuf, size_t count,
+					     loff_t *ppos)
+{
+	char *buf;
+	int len;
+	ssize_t ret;
+
+	(void)file;
+	if (*ppos != 0)
+		return 0;
+	if (xrdp_m3_dbg_removing)
+		return -ENODEV;
+	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	len = xrdp_m3_p221_cpu_redirect_format(buf, PAGE_SIZE);
+	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
+	kfree(buf);
+	return ret;
+}
+
+static ssize_t xrdp_m3_dbg_cpu_redirect_write(struct file *file,
+					      const char __user *ubuf,
+					      size_t count, loff_t *ppos)
+{
+	char kbuf[32], *p;
+	int mode, rc;
+
+	(void)file;
+	(void)ppos;
+	if (xrdp_m3_dbg_removing)
+		return -ENODEV;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	p = kbuf;
+	p = strsep(&p, " \t\r\n");
+	if (!p || !*p || kstrtoint(p, 0, &mode) || mode < 0 || mode > 2)
+		return -EINVAL;
+	mutex_lock(&xrdp_m3_m2_lock);
+	rc = xrdp_m3_p215_set_redirect_mode(mode);
+	mutex_unlock(&xrdp_m3_m2_lock);
+	return rc ? rc : (ssize_t)count;
+}
+
+static const struct file_operations xrdp_m3_dbg_cpu_redirect_fops = {
+	.owner = THIS_MODULE,
+	.read = xrdp_m3_dbg_cpu_redirect_read,
+	.write = xrdp_m3_dbg_cpu_redirect_write,
+	.llseek = generic_file_llseek,
+};
+
 /*
  * p216 M2/E5 P216-2: snapshot the runner packet buffers (data-runner cores
  * 4/5/6, 8 buffers of 512 B at local image offset 0x000..0xfff).  The fw4
@@ -3952,18 +4960,23 @@ static const struct file_operations xrdp_m3_dbg_redirect_mode_fops = {
  */
 #define XRD_M3_E5_PB_BYTES 512
 #define XRD_M3_E5_PB_BUFS  8
+#define XRD_M3_E5_DUMP_BUF 131072
 static int g_e5_pb_core = -1;
 static int g_e5_pb_buf = -1;
+static bool g_e5_pb_all;
 
 static int xrdp_m3_e5_dump_pb_one(char *buf, size_t size, int off,
 				  unsigned int core, unsigned int bi,
-				  bool detail, int *active)
+				  bool detail, bool skip_zero, int *active)
 {
 	unsigned long base = (unsigned long)rdp_runner_core_addr[core];
 	unsigned long pb = base + bi * XRD_M3_E5_PB_BYTES;
 	u32 w0, w1, w2, w3, r[8];
 	u8 f24, f58, f59;
 	u32 w0q, w2tx, txidx;
+	u32 scr_hit = 0;
+	u32 scr_hit_old = 0;
+	unsigned int scr_key_nz = 0;
 	int i;
 	bool any;
 
@@ -3974,7 +4987,7 @@ static int xrdp_m3_e5_dump_pb_one(char *buf, size_t size, int off,
 	w2 = readl((const void __iomem *)(pb + 328));
 	w3 = readl((const void __iomem *)(pb + 332));
 	for (i = 0; i < 8; i++)
-		r[i] = readl((const void __iomem *)(pb + 352 + i * 4));
+		r[i] = be32_to_cpu(readl((const void __iomem *)(pb + 352 + i * 4)));
 	f24 = readb((const void __iomem *)(pb + 384 + 24));
 	f58 = readb((const void __iomem *)(pb + 384 + 58));
 	f59 = readb((const void __iomem *)(pb + 384 + 59));
@@ -3983,28 +4996,73 @@ static int xrdp_m3_e5_dump_pb_one(char *buf, size_t size, int off,
 	txidx = (f58 | ((f59 & 1) << 8)) & 0x1ff;
 	any = (w0 | w1 | w2 | w3 | r[0] | r[1] | r[2] | r[3] |
 	       r[4] | r[5] | r[6] | r[7] | f24 | f58 | f59) != 0;
+	for (i = 0; i < 32; i++) {
+		if (readb((const void __iomem *)(pb + 192 + i)))
+			scr_key_nz++;
+	}
+	/* p221: the hit word is BE 0x80000000 at PD+0x110 (the first 16 B
+	 * of scratch_res[256..277] are rule context; hit word starts at +16).
+	 * Keep the legacy byte read (PD+0x113 bit7) in the log for cross-check.
+	 */
+	scr_hit = (be32_to_cpu(readl((const void __iomem *)(pb + 0x110))) >> 31) & 1;
+	scr_hit_old = (readb((const void __iomem *)(pb + 0x113)) & 0x80) ? 1 : 0;
+	if (!any) {
+		for (i = 184; i < 320; i++) {
+			if (readb((const void __iomem *)(pb + i))) {
+				any = true;
+				break;
+			}
+		}
+	}
 	if (any && active)
 		(*active)++;
-	if (!detail && !any)
+	if ((!detail && !any) || (skip_zero && !any))
 		return off;
 	off += scnprintf(buf + off, size - off,
-		"xrdp_m3: e5_dump_pb: core=%u buf=%u corebase=%#lx W0=%08x W1=%08x W2=%08x W3=%08x res2=%08x W0q=%u W2tx=%#x done=%u f24=%u f58=%#x f59=%u txidx=%#x\n",
+		"xrdp_m3: e5_dump_pb: core=%u buf=%u corebase=%#lx W0=%08x W1=%08x W2=%08x W3=%08x res2_be=%08x W0q=%u W2tx=%#x done=%u f24=%u f58=%#x f59=%u txidx=%#x\n",
 		core, bi, base, w0, w1, w2, w3, r[2], w0q, w2tx,
 		(w2 >> 31) & 1, (unsigned)f24, (unsigned)f58,
 		(unsigned)f59, txidx);
-	if (detail) {
-		u8 ctx[60];
+	{
+		u8 pd[XRD_M3_E5_PB_BYTES];
+		u8 ctx[128];
+		int j;
 
-		for (i = 0; i < 60; i++)
+		for (j = 0; j < XRD_M3_E5_PB_BYTES; j++)
+			pd[j] = readb((const void __iomem *)(pb + j));
+		for (j = 0; j < 128; j++)
+			ctx[j] = readb((const void __iomem *)(pb + 384 + j));
+		off += scnprintf(buf + off, size - off,
+			"xrdp_m3: e5_dump_pb: scan core=%u buf=%u res0..7_be=%08x %08x %08x %08x %08x %08x %08x %08x scratch_key[192..223]=%*phN scratch_res[256..277]=%*phN ctx[384..511]=%*phN\n",
+			core, bi, r[0], r[1], r[2], r[3], r[4], r[5],
+			r[6], r[7], 32, pd + 192, 22, pd + 256, 128, ctx);
+	}
+	if (detail) {
+		u8 pd[XRD_M3_E5_PB_BYTES];
+		u8 ctx[128];
+
+		for (i = 0; i < XRD_M3_E5_PB_BYTES; i++)
+			pd[i] = readb((const void __iomem *)(pb + i));
+		for (i = 0; i < 128; i++)
 			ctx[i] = readb((const void __iomem *)(pb + 384 + i));
 		off += scnprintf(buf + off, size - off,
-			"xrdp_m3: e5_dump_pb: detail core=%u buf=%u res0..7=%08x %08x %08x %08x %08x %08x %08x %08x res2_hi8=%u W0q9=%u W2tx8=%#x W2done=%u\n",
+			"xrdp_m3: e5_dump_pb: scratch core=%u buf=%u scr_hit(PD+0x110 BE bit31)=%u scr_hit_old(PD+0x113 readb&0x80)=%u scr_key_nonzero=%u scratch_key[192..223]=%*phN scratch_res[256..277]=%*phN\n",
+			core, bi, scr_hit, scr_hit_old, scr_key_nz, 32, pd + 192,
+			22, pd + 256);
+		off += scnprintf(buf + off, size - off,
+			"xrdp_m3: e5_dump_pb: detail core=%u buf=%u res0..7_be=%08x %08x %08x %08x %08x %08x %08x %08x res2_bits15_8=%u res7_b31=%u W0q9=%u W2tx8=%#x W2done=%u\n",
 			core, bi, r[0], r[1], r[2], r[3], r[4], r[5],
-			r[6], r[7], (r[2] >> 8) & 0xff, w0q, w2tx,
+			r[6], r[7], (r[2] >> 8) & 0xff,
+			(r[7] >> 31) & 1, w0q, w2tx,
 			(w2 >> 31) & 1);
 		off += scnprintf(buf + off, size - off,
-			"xrdp_m3: e5_dump_pb: ctx core=%u buf=%u off384..443[0..59]=%*phN\n",
-			core, bi, 60, ctx);
+			"xrdp_m3: e5_dump_pb: ctx core=%u buf=%u ctx[0..127]=%*phN\n",
+			core, bi, 128, ctx);
+		for (i = 0; i < XRD_M3_E5_PB_BYTES; i += 64) {
+			off += scnprintf(buf + off, size - off,
+				"xrdp_m3: e5_dump_pb: pd core=%u buf=%u [%03x..%03x]=%*phN\n",
+				core, bi, i, i + 63, 64, pd + i);
+		}
 	}
 	return off;
 }
@@ -4016,8 +5074,9 @@ static int xrdp_m3_e5_dump_pb_format(char *buf, size_t size)
 	int off = 0, active = 0;
 
 	off += scnprintf(buf + off, size - off,
-		"xrdp_m3: e5_dump_pb: sel_core=%d sel_buf=%d scan=cores{4,5,6}/bufs{0..7} m2_natc_added=%d idx=%u hit=%u bytes=%u vport=%u tx_vport=%u PB base=core_base+0(buf*512)\n",
-		g_e5_pb_core, g_e5_pb_buf, (int)m2_natc.added,
+		"xrdp_m3: e5_dump_pb: sel_core=%d sel_buf=%d all=%d scan=cores{4,5,6}/bufs{0..7} m2_natc_added=%d idx=%u hit=%u bytes=%u vport=%u tx_vport=%u PB base=core_base+0(buf*512)\n",
+		g_e5_pb_core, g_e5_pb_buf, g_e5_pb_all ? 1 : 0,
+		(int)m2_natc.added,
 		m2_natc.idx, m2_natc.hit, m2_natc.bytes, m2_natc.vport,
 		m2_natc.tx_vport);
 	for (ci = 0; ci < ARRAY_SIZE(cores); ci++) {
@@ -4040,13 +5099,14 @@ static int xrdp_m3_e5_dump_pb_format(char *buf, size_t size)
 
 			if (g_e5_pb_buf >= 0 && (int)bi != g_e5_pb_buf)
 				continue;
-			detail = (g_e5_pb_buf >= 0);
+			detail = (g_e5_pb_buf >= 0) || g_e5_pb_all;
 			off = xrdp_m3_e5_dump_pb_one(buf, size, off, core,
-						     bi, detail, &active);
+						     bi, detail, g_e5_pb_all,
+						     &active);
 		}
 	}
 	off += scnprintf(buf + off, size - off,
-		"xrdp_m3: e5_dump_pb: active=%d (scan prints non-zero buffers; select core buf for res0..7 + ctx hex)\n",
+		"xrdp_m3: e5_dump_pb: active=%d (scan prints non-zero summary; 'all' prints res/ctx/scratch/pd for all non-zero; select core buf for one buffer)\n",
 		active);
 	return off;
 }
@@ -4082,11 +5142,11 @@ static ssize_t xrdp_m3_dbg_e5_dump_pb_read(struct file *file,
 		return 0;
 	if (xrdp_m3_dbg_removing)
 		return -ENODEV;
-	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	buf = kzalloc(XRD_M3_E5_DUMP_BUF, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	mutex_lock(&xrdp_m3_m2_lock);
-	len = xrdp_m3_e5_dump_pb_format(buf, PAGE_SIZE);
+	len = xrdp_m3_e5_dump_pb_format(buf, XRD_M3_E5_DUMP_BUF);
 	mutex_unlock(&xrdp_m3_m2_lock);
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
 	kfree(buf);
@@ -4100,6 +5160,7 @@ static ssize_t xrdp_m3_dbg_e5_dump_pb_write(struct file *file,
 	char kbuf[32], *p, *t1, *t2;
 	char *buf;
 	int core = -1, bidx = -1, len;
+	bool all = false;
 
 	(void)file;
 	(void)ppos;
@@ -4113,7 +5174,9 @@ static ssize_t xrdp_m3_dbg_e5_dump_pb_write(struct file *file,
 	p = kbuf;
 	t1 = strsep(&p, " \t\r\n");
 	t2 = strsep(&p, " \t\r\n");
-	if (t1 && *t1 && strcmp(t1, "scan") && strcmp(t1, "all")) {
+	if (t1 && *t1 && !strcmp(t1, "all"))
+		all = true;
+	else if (t1 && *t1 && strcmp(t1, "scan")) {
 		if (kstrtoint(t1, 0, &core) || core < 4 || core > 6)
 			return -EINVAL;
 		if (t2 && *t2 &&
@@ -4121,13 +5184,14 @@ static ssize_t xrdp_m3_dbg_e5_dump_pb_write(struct file *file,
 		     bidx >= XRD_M3_E5_PB_BUFS))
 			return -EINVAL;
 	}
-	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	buf = kzalloc(XRD_M3_E5_DUMP_BUF, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
 	mutex_lock(&xrdp_m3_m2_lock);
+	g_e5_pb_all = all;
 	g_e5_pb_core = core;
 	g_e5_pb_buf = bidx;
-	len = xrdp_m3_e5_dump_pb_format(buf, PAGE_SIZE);
+	len = xrdp_m3_e5_dump_pb_format(buf, XRD_M3_E5_DUMP_BUF);
 	mutex_unlock(&xrdp_m3_m2_lock);
 	xrdp_m3_e5_dump_pb_log(buf, len);
 	kfree(buf);
@@ -5087,6 +6151,304 @@ static const struct file_operations xrdp_m3_dbg_m1_restore_fops = {
 	.write = xrdp_m3_dbg_m1_restore_write,
 };
 
+static ssize_t xrdp_m3_dbg_force_ic_read(struct file *file,
+					 char __user *ubuf, size_t count,
+					 loff_t *ppos)
+{
+	char *buf;
+	int len;
+	ssize_t ret;
+
+	(void)file;
+	if (*ppos != 0)
+		return 0;
+	if (xrdp_m3_dbg_removing)
+		return -ENODEV;
+	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	len = xrdp_m3_p217_force_ic_format(buf, PAGE_SIZE);
+	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
+	kfree(buf);
+	return ret;
+}
+
+static ssize_t xrdp_m3_dbg_force_ic_write(struct file *file,
+					  const char __user *ubuf,
+					  size_t count, loff_t *ppos)
+{
+	char kbuf[32], *p, *tok;
+	int val, rc;
+
+	(void)file;
+	(void)ppos;
+	if (xrdp_m3_dbg_removing)
+		return -ENODEV;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	p = kbuf;
+	tok = strsep(&p, " \t\r\n");
+	if (!tok || !*tok || kstrtoint(tok, 0, &val))
+		return -EINVAL;
+	rc = xrdp_m3_p217_set_force_ic(val);
+	return rc ? rc : (ssize_t)count;
+}
+
+static const struct file_operations xrdp_m3_dbg_force_ic_fops = {
+	.owner = THIS_MODULE,
+	.read = xrdp_m3_dbg_force_ic_read,
+	.write = xrdp_m3_dbg_force_ic_write,
+	.llseek = generic_file_llseek,
+};
+
+/*
+ * p217 tcam_flow: add/del/readback a TCAM IP_FLOW_US/DS forwarding rule.
+ * Write "add" (defaults from e5_tcam_* module params) with optional
+ * key=value overrides, or "del" to remove the last rule.  Read always dumps
+ * the current default knobs and the last rule/context/readback state.
+ */
+static ssize_t xrdp_m3_dbg_tcam_flow_read(struct file *file,
+					  char __user *ubuf,
+					  size_t count, loff_t *ppos)
+{
+	char *buf;
+	int len;
+	ssize_t ret;
+
+	(void)file;
+	if (*ppos != 0)
+		return 0;
+	if (xrdp_m3_dbg_removing)
+		return -ENODEV;
+	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	len = xrdp_m3_p217_tcam_flow_format(buf, PAGE_SIZE);
+	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
+	kfree(buf);
+	return ret;
+}
+
+static int xrdp_m3_p217_tcam_parse_action(const char *s, unsigned int *out)
+{
+	if (!strcmp(s, "forward") || !strcmp(s, "fwd")) {
+		*out = 0;
+		return 0;
+	}
+	if (!strcmp(s, "host") || !strcmp(s, "trap")) {
+		*out = 1;
+		return 0;
+	}
+	if (!strcmp(s, "drop")) {
+		*out = 2;
+		return 0;
+	}
+	return kstrtouint(s, 0, out);
+}
+
+static int xrdp_m3_p217_tcam_parse_kv(struct xrdp_m3_p217_cfg *c,
+				      char *tok)
+{
+	char *eq = strchr(tok, '=');
+	char *k = tok, *v;
+	unsigned int u;
+
+	if (!eq)
+		return -EINVAL;
+	*eq = '\0';
+	v = eq + 1;
+	if (!*v)
+		return -EINVAL;
+	if (!strcmp(k, "src")) {
+		snprintf(c->src, sizeof(c->src), "%s", v);
+		return 0;
+	}
+	if (!strcmp(k, "dst")) {
+		snprintf(c->dst, sizeof(c->dst), "%s", v);
+		return 0;
+	}
+	if (!strcmp(k, "action"))
+		return xrdp_m3_p217_tcam_parse_action(v, &c->action);
+	if (!strcmp(k, "trap") || !strcmp(k, "trap_reason")) {
+		if (xrdp_m3_p217_parse_reason(v, &u))
+			return -EINVAL;
+		c->trap_reason = u;
+		return 0;
+	}
+	if (!strcmp(k, "wild")) {
+		if (kstrtouint(v, 0, &u))
+			return -EINVAL;
+		if (u)
+			c->match = 4; /* field_mask=0 is rejected by rdd_tcam_rule_add */
+		return 0;
+	}
+	if (!strcmp(k, "sport")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->sport = u; return 0;
+	}
+	if (!strcmp(k, "dport")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->dport = u; return 0;
+	}
+	if (!strcmp(k, "proto")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->proto = u; return 0;
+	}
+	if (!strcmp(k, "in") || !strcmp(k, "in_vport")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->in_vport = u; return 0;
+	}
+	if (!strcmp(k, "table")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->table_id = u; return 0;
+	}
+	if (!strcmp(k, "to_lan")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->to_lan = u; return 0;
+	}
+	if (!strcmp(k, "egress") || !strcmp(k, "egress_port")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->egress = u; return 0;
+	}
+	if (!strcmp(k, "tx_flow")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->tx_flow = u; return 0;
+	}
+	if (!strcmp(k, "queue") || !strcmp(k, "tc")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->queue = u; return 0;
+	}
+	if (!strcmp(k, "forw") || !strcmp(k, "forw_mode")) {
+		if (!strcmp(v, "flow"))
+			u = 1; /* p221 fix: c->forw_mode is boolean 1=flow */
+		else if (!strcmp(v, "pkt") || !strcmp(v, "packet"))
+			u = 0;
+		else if (kstrtouint(v, 0, &u))
+			return -EINVAL;
+		c->forw_mode = u; return 0;
+	}
+	if (!strcmp(k, "qos") || !strcmp(k, "qos_method")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->qos_method = u; return 0;
+	}
+	if (!strcmp(k, "prio") || !strcmp(k, "priority")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->prio = u; return 0;
+	}
+	if (!strcmp(k, "ct") || !strcmp(k, "ct_idx")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->ct = u; return 0;
+	}
+	if (!strcmp(k, "match")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->match = u; return 0;
+	}
+	if (!strcmp(k, "mcast")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->include_mcast = u; return 0;
+	}
+	if (!strcmp(k, "etype")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->etype = u; return 0;
+	}
+	if (!strcmp(k, "l3") || !strcmp(k, "l3proto")) {
+		if (kstrtouint(v, 0, &u)) return -EINVAL;
+		c->l3proto = u; return 0;
+	}
+	return -EINVAL;
+}
+
+static ssize_t xrdp_m3_dbg_tcam_flow_write(struct file *file,
+					   const char __user *ubuf,
+					   size_t count, loff_t *ppos)
+{
+	char kbuf[512], *p, *tok, *save;
+	struct xrdp_m3_p217_cfg cfg;
+	int rc = 0;
+
+	(void)file;
+	(void)ppos;
+	if (xrdp_m3_dbg_removing)
+		return -ENODEV;
+	if (count == 0 || count >= sizeof(kbuf))
+		return -EINVAL;
+	if (copy_from_user(kbuf, ubuf, count))
+		return -EFAULT;
+	kbuf[count] = '\0';
+	p = kbuf;
+	tok = strsep(&p, " \t\r\n");
+	if (!tok || !*tok)
+		return -EINVAL;
+	if (!strcmp(tok, "del")) {
+		rc = xrdp_m3_p217_tcam_flow_del("dbg");
+		return rc ? rc : (ssize_t)count;
+	}
+	if (strcmp(tok, "add")) {
+		if (!strcmp(tok, "dump") || !strcmp(tok, "status") ||
+		    !strcmp(tok, "cat"))
+			return (ssize_t)count;
+		pr_err("xrdp_m3: p217 tcam_flow: unknown cmd '%s' (use add [k=v...] | del)\n",
+		       tok);
+		return -EINVAL;
+	}
+	xrdp_m3_p217_cfg_defaults(&cfg);
+	while ((save = strsep(&p, " \t\r\n")) != NULL) {
+		if (!*save)
+			continue;
+		if (!strcmp(save, "default"))
+			continue;
+		if (!strcmp(save, "wild")) {
+			cfg.match = 4;
+			continue;
+		}
+		if (xrdp_m3_p217_tcam_parse_kv(&cfg, save)) {
+			pr_err("xrdp_m3: p217 tcam_flow: bad token '%s' (expect key=value or 'del')\n",
+			       save);
+			return -EINVAL;
+		}
+	}
+	rc = xrdp_m3_p217_tcam_flow_add(&cfg, "dbg");
+	return rc ? rc : (ssize_t)count;
+}
+
+static const struct file_operations xrdp_m3_dbg_tcam_flow_fops = {
+	.owner = THIS_MODULE,
+	.read = xrdp_m3_dbg_tcam_flow_read,
+	.write = xrdp_m3_dbg_tcam_flow_write,
+	.llseek = generic_file_llseek,
+};
+
+static ssize_t xrdp_m3_dbg_tcam_cnt_read(struct file *file,
+					 char __user *ubuf,
+					 size_t count, loff_t *ppos)
+{
+	char *buf;
+	int len;
+	ssize_t ret;
+
+	(void)file;
+	if (*ppos != 0)
+		return 0;
+	if (xrdp_m3_dbg_removing)
+		return -ENODEV;
+	buf = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	if (!buf)
+		return -ENOMEM;
+	len = xrdp_m3_p218_tcam_cnt_format(buf, PAGE_SIZE);
+	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
+	kfree(buf);
+	return ret;
+}
+
+static const struct file_operations xrdp_m3_dbg_tcam_cnt_fops = {
+	.owner = THIS_MODULE,
+	.read = xrdp_m3_dbg_tcam_cnt_read,
+	.llseek = generic_file_llseek,
+};
+
 static void xrdp_m3_debugfs_init(void)
 {
 	struct dentry *f;
@@ -5145,6 +6507,11 @@ static void xrdp_m3_debugfs_init(void)
 	if (IS_ERR_OR_NULL(f))
 		pr_warn("xrdp_m3: debugfs: create redirect_mode failed rc=%d\n",
 			IS_ERR(f) ? (int)PTR_ERR(f) : -ENODEV);
+	f = debugfs_create_file("cpu_redirect", 0644, xrdp_m3_dbg_dir, NULL,
+				&xrdp_m3_dbg_cpu_redirect_fops);
+	if (IS_ERR_OR_NULL(f))
+		pr_warn("xrdp_m3: debugfs: create cpu_redirect failed rc=%d\n",
+			IS_ERR(f) ? (int)PTR_ERR(f) : -ENODEV);
 	f = debugfs_create_file("e5_dump_pb", 0644, xrdp_m3_dbg_dir, NULL,
 				&xrdp_m3_dbg_e5_dump_pb_fops);
 	if (IS_ERR_OR_NULL(f))
@@ -5175,7 +6542,22 @@ static void xrdp_m3_debugfs_init(void)
 	if (IS_ERR_OR_NULL(f))
 		pr_warn("xrdp_m3: debugfs: create tx_qos failed rc=%d\n",
 			IS_ERR(f) ? (int)PTR_ERR(f) : -ENODEV);
-	pr_info("xrdp_m3: debugfs: /sys/kernel/debug/xrdp_m3/{arl_dump(ro),m1_bridge(rw),m1_restore(wo),m1_vport(rw),m2_fc(ro),m2_natc(rw),m9_tx_fpm(ro),m9_tx_test(wo),tx_qos(ro)} ready\n");
+	f = debugfs_create_file("force_ic", 0644, xrdp_m3_dbg_dir, NULL,
+				&xrdp_m3_dbg_force_ic_fops);
+	if (IS_ERR_OR_NULL(f))
+		pr_warn("xrdp_m3: debugfs: create force_ic failed rc=%d\n",
+			IS_ERR(f) ? (int)PTR_ERR(f) : -ENODEV);
+	f = debugfs_create_file("tcam_flow", 0644, xrdp_m3_dbg_dir, NULL,
+				&xrdp_m3_dbg_tcam_flow_fops);
+	if (IS_ERR_OR_NULL(f))
+		pr_warn("xrdp_m3: debugfs: create tcam_flow failed rc=%d\n",
+			IS_ERR(f) ? (int)PTR_ERR(f) : -ENODEV);
+	f = debugfs_create_file("tcam_cnt", 0444, xrdp_m3_dbg_dir, NULL,
+				&xrdp_m3_dbg_tcam_cnt_fops);
+	if (IS_ERR_OR_NULL(f))
+		pr_warn("xrdp_m3: debugfs: create tcam_cnt failed rc=%d\n",
+			IS_ERR(f) ? (int)PTR_ERR(f) : -ENODEV);
+	pr_info("xrdp_m3: debugfs: /sys/kernel/debug/xrdp_m3/{arl_dump(ro),cpu_redirect(rw),e5_dump_pb(rw),force_ic(rw),m1_bridge(rw),m1_restore(wo),m1_vport(rw),m2_fc(ro),m2_natc(rw),m9_tx_fpm(ro),m9_tx_test(wo),redirect_mode(wo),rnr_dmem(ro),tcam_cnt(ro),tcam_flow(rw),tx_qos(ro)} ready\n");
 }
 
 static void xrdp_m3_debugfs_exit(void)
@@ -5438,6 +6820,7 @@ static void xrdp_m3_dump_vport_cfg(uint32_t vport, const char *tag)
 	bdmf_boolean bridge_method = 0;
 	bdmf_boolean iso_en = 0;
 	uint32_t iso_map = 0;
+	uint8_t ing_profile = 0xff;
 	int rc;
 
 	memset(&e, 0, sizeof(e));
@@ -5451,13 +6834,211 @@ static void xrdp_m3_dump_vport_cfg(uint32_t vport, const char *tag)
 		vport, &bridge_method);
 	rdd_ag_processing_vport_cfg_table_egress_isolation_en_get(vport, &iso_en);
 	rdd_ag_processing_vport_cfg_table_egress_isolation_map_get(vport, &iso_map);
-	pr_info("xrdp_m3: vport_cfg[%u] %s: sa_en=%u da_en=%u sa_miss=%u da_miss=%u bridge_method=%u egress_isolation_en=%u egress_isolation_map=%#x\n",
+	rdd_ag_processing_vport_cfg_ex_table_ingress_filter_profile_get(
+		vport, &ing_profile);
+	pr_info("xrdp_m3: vport_cfg[%u] %s: sa_en=%u da_en=%u sa_miss=%u da_miss=%u bridge_method=%u egress_isolation_en=%u egress_isolation_map=%#x ingress_filter_profile=%u\n",
 		vport, tag, (unsigned)e.sa_lookup_en, (unsigned)e.da_lookup_en,
 		(unsigned)e.sa_lookup_miss_action, (unsigned)e.da_lookup_miss_action,
-		(unsigned)bridge_method, (unsigned)iso_en, iso_map);
+		(unsigned)bridge_method, (unsigned)iso_en, iso_map,
+		(unsigned)ing_profile);
 }
 
-static int xrdp_m3_add_vport_bridge_hash(uint32_t vport)
+static DEFINE_SPINLOCK(g_fdb_pin_lock);
+static atomic_t g_fdb_pin_active = ATOMIC_INIT(0);
+
+static bool xrdp_m3_arl_bridge_dynamic(void)
+{
+	return arl_learn && arl_bridge_sync && xrdp_m3_netdev_enabled();
+}
+
+static bool xrdp_m3_arl_is_local_mac(const u8 mac[6])
+{
+	unsigned long flags;
+	unsigned int i, n;
+	bool found = false;
+
+	spin_lock_irqsave(&g_local_mac_lock, flags);
+	n = g_local_mac_cnt;
+	for (i = 0; i < n && i < M3_LOCAL_MAC_MAX; i++) {
+		if (!memcmp(g_local_macs[i], mac, 6)) {
+			found = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_local_mac_lock, flags);
+	return found;
+}
+
+static bool xrdp_m3_arl_vport_bridged(u16 vport)
+{
+	u32 members;
+
+	if (bridge_lan_only && vport == M3_WAN_VPORT)
+		return false;
+	if (!xrdp_m3_arl_bridge_dynamic())
+		return true;
+	if (vport >= M3_BRIDGE_VPORTS)
+		return false;
+	members = READ_ONCE(g_bridge_members);
+	return (members & (1u << vport)) != 0;
+}
+
+static bool xrdp_m3_arl_param_pinned(const u8 mac[6], u16 vid)
+{
+	unsigned int i;
+	u16 static_vid = (u16)(arl_add_vid & 0x0fff);
+
+	if (g_arl_add_mac_valid && vid == static_vid &&
+	    !memcmp(g_arl_add_mac, mac, 6))
+		return true;
+	for (i = 0; i < g_arl_extra_cnt; i++) {
+		if (g_arl_extra[i].vid == vid &&
+		    !memcmp(g_arl_extra[i].mac, mac, 6))
+			return true;
+	}
+	if (arl_mcast_fwd) {
+		for (i = 0; i < ARRAY_SIZE(g_arl_mcast_macs); i++) {
+			if (vid == static_vid &&
+			    !memcmp(g_arl_mcast_macs[i], mac, 6))
+				return true;
+		}
+	}
+	return false;
+}
+
+static int xrdp_m3_fdb_pin_lookup(const u8 mac[6], u16 vid)
+{
+	unsigned long flags;
+	int i, found = -1;
+
+	spin_lock_irqsave(&g_fdb_pin_lock, flags);
+	for (i = 0; i < M3_FDB_PIN_MAX; i++) {
+		if (g_fdb_pins[i].used && g_fdb_pins[i].vid == vid &&
+		    !memcmp(g_fdb_pins[i].mac, mac, 6)) {
+			found = i;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_fdb_pin_lock, flags);
+	return found;
+}
+
+static int xrdp_m3_fdb_pin_upsert(const u8 mac[6], u16 vid, u8 vport)
+{
+	unsigned long flags;
+	int i, free_idx = -1;
+
+	spin_lock_irqsave(&g_fdb_pin_lock, flags);
+	for (i = 0; i < M3_FDB_PIN_MAX; i++) {
+		if (!g_fdb_pins[i].used) {
+			if (free_idx < 0)
+				free_idx = i;
+			continue;
+		}
+		if (g_fdb_pins[i].vid == vid &&
+		    !memcmp(g_fdb_pins[i].mac, mac, 6)) {
+			g_fdb_pins[i].vport = vport;
+			spin_unlock_irqrestore(&g_fdb_pin_lock, flags);
+			return 0;
+		}
+	}
+	if (free_idx < 0) {
+		spin_unlock_irqrestore(&g_fdb_pin_lock, flags);
+		return -ENOSPC;
+	}
+	g_fdb_pins[free_idx].used = true;
+	memcpy(g_fdb_pins[free_idx].mac, mac, 6);
+	g_fdb_pins[free_idx].vid = vid;
+	g_fdb_pins[free_idx].vport = vport;
+	g_fdb_pin_cnt++;
+	atomic_inc(&g_fdb_pin_active);
+	spin_unlock_irqrestore(&g_fdb_pin_lock, flags);
+	return 0;
+}
+
+static bool xrdp_m3_fdb_pin_del(const u8 mac[6], u16 vid)
+{
+	unsigned long flags;
+	int i;
+	bool removed = false;
+
+	spin_lock_irqsave(&g_fdb_pin_lock, flags);
+	for (i = 0; i < M3_FDB_PIN_MAX; i++) {
+		if (g_fdb_pins[i].used && g_fdb_pins[i].vid == vid &&
+		    !memcmp(g_fdb_pins[i].mac, mac, 6)) {
+			g_fdb_pins[i].used = false;
+			if (g_fdb_pin_cnt)
+				g_fdb_pin_cnt--;
+			atomic_dec(&g_fdb_pin_active);
+			removed = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&g_fdb_pin_lock, flags);
+	return removed;
+}
+
+static void xrdp_m3_fdb_pin_clear(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&g_fdb_pin_lock, flags);
+	memset(g_fdb_pins, 0, sizeof(g_fdb_pins));
+	g_fdb_pin_cnt = 0;
+	atomic_set(&g_fdb_pin_active, 0);
+	spin_unlock_irqrestore(&g_fdb_pin_lock, flags);
+}
+
+static void xrdp_m3_fdb_queue_notify(const u8 mac[6], u16 vid, u8 vport,
+				     bool add)
+{
+	unsigned long flags;
+	unsigned int idx;
+
+	if (!arl_fdb_sync || !arl_learn || !g_bridge_wq)
+		return;
+	spin_lock_irqsave(&g_fdb_notify_lock, flags);
+	if (g_fdb_notify_cnt >= M3_FDB_NOTIFY_MAX) {
+		spin_unlock_irqrestore(&g_fdb_notify_lock, flags);
+		atomic_inc(&g_arl_notify_dropped);
+		return;
+	}
+	idx = g_fdb_notify_tail;
+	memcpy(g_fdb_notify[idx].mac, mac, 6);
+	g_fdb_notify[idx].vid = vid;
+	g_fdb_notify[idx].vport = vport;
+	g_fdb_notify[idx].add = add;
+	g_fdb_notify_tail = (g_fdb_notify_tail + 1) % M3_FDB_NOTIFY_MAX;
+	g_fdb_notify_cnt++;
+	spin_unlock_irqrestore(&g_fdb_notify_lock, flags);
+	queue_work(g_bridge_wq, &g_fdb_notify_work);
+}
+
+static struct net_device *xrdp_m3_bridge_vport_dev(u8 vport)
+{
+	if (vport >= 1 && vport <= 5)
+		return xrdp_m3_netdev_lport_dev((int)vport - 1);
+	if (vport == 0 && sfp_dp)
+		return xrdp_m3_sfp_netdev_get();
+	return NULL;
+}
+
+static int xrdp_m3_bridge_dev_to_vport(const struct net_device *dev)
+{
+	int i;
+
+	if (!dev)
+		return -1;
+	for (i = 0; i < 5; i++) {
+		if (xrdp_m3_netdev_lport_dev(i) == dev)
+			return i + 1;
+	}
+	if (sfp_dp && xrdp_m3_sfp_netdev_get() == dev)
+		return 0;
+	return -1;
+}
+
+static int xrdp_m3_add_vport_bridge_hash(uint32_t vport, u32 iso)
 {
 	RDD_BRIDGE_AND_VLAN_LKP_RESULT_DTS result;
 	RDD_BRIDGE_AND_VLAN_LKP_CMD_DTS cmd;
@@ -5482,9 +7063,9 @@ static int xrdp_m3_add_vport_bridge_hash(uint32_t vport)
 	result.wan_vid = 0;
 	result.ingress_filter_profile = xrdp_m3_ing_filter_mask ?
 		XRD_ING_FILTER_PROFILE : 0x3f;
-	result.port_isolation_map_15_0 = bridge_iso_map & 0xffff;
-	result.port_isolation_map_23_16 = (bridge_iso_map >> 16) & 0xff;
-	result.port_isolation_map_31_24 = (bridge_iso_map >> 24) & 0xff;
+	result.port_isolation_map_15_0 = iso & 0xffff;
+	result.port_isolation_map_23_16 = (iso >> 16) & 0xff;
+	result.port_isolation_map_31_24 = (iso >> 24) & 0xff;
 
 	rdd_bridge_bridge_and_vlan_ctx_hash_ctx_compose(&result, int_ctx, ext_ctx);
 	memset(&cmd, 0, sizeof(cmd));
@@ -5501,34 +7082,481 @@ static int xrdp_m3_add_vport_bridge_hash(uint32_t vport)
 		rc = drv_hash_rule_add(HASH_TABLE_BRIDGE_AND_VLAN_LKP,
 				       (uint8_t *)&cmd, ext_ctx, int_ctx);
 		pr_info("xrdp_m3: bridge hash add vport=%u vid=0 iso=%#x rc=%d ext=%*phN int=%*phN\n",
-			vport, bridge_iso_map, (int)rc, 6, ext_ctx, 3, int_ctx);
+			vport, iso, (int)rc, 6, ext_ctx, 3, int_ctx);
 	} else {
 		rc = drv_hash_modify_context(HASH_TABLE_BRIDGE_AND_VLAN_LKP,
 					      hash_res.match_index, ext_ctx, int_ctx);
 		pr_info("xrdp_m3: bridge hash modify vport=%u vid=0 iso=%#x idx=%d rc=%d\n",
-			vport, bridge_iso_map, (int)hash_res.match_index, (int)rc);
+			vport, iso, (int)hash_res.match_index, (int)rc);
 	}
 	pr_info("xrdp_m3: bridge hash ctx vport=%u vid=0 sa_en=%u da_en=%u sa_miss=%u da_miss=%u method=%u ing_profile=%#x iso=%#x rc=%d\n",
 		vport, (unsigned)result.sa_lookup_en, (unsigned)result.da_lookup_en,
 		(unsigned)result.sa_lookup_miss_action,
 		(unsigned)result.da_lookup_miss_action,
 		(unsigned)result.arl_lookup_method,
-		(unsigned)result.ingress_filter_profile, bridge_iso_map, (int)rc);
+		(unsigned)result.ingress_filter_profile, iso, (int)rc);
 	return (int)rc;
 }
 
 static int xrdp_m3_add_bridge_hashes(void)
 {
-	unsigned int i;
+	unsigned int i, v;
 	int rc;
 
 	for (i = 0; i < ARRAY_SIZE(xrdp_m3_vports); i++) {
-		rc = xrdp_m3_add_vport_bridge_hash(xrdp_m3_vports[i]);
+		v = xrdp_m3_vports[i];
+		rc = xrdp_m3_add_vport_bridge_hash(v, g_bridge_iso[v]);
 		if (rc)
 			return rc;
 	}
 	return 0;
 }
+
+static void xrdp_m3_bridge_schedule_refresh(void)
+{
+	if (g_bridge_wq && g_bridge_sync_started)
+		queue_work(g_bridge_wq, &g_bridge_refresh_work);
+}
+
+static void xrdp_m3_bridge_fdb_notify_dev(const u8 mac[6], u16 vid,
+					  struct net_device *dev, bool add,
+					  bool offloaded)
+{
+	struct switchdev_notifier_fdb_info fdb;
+
+	if (!dev || !netif_is_bridge_port(dev))
+		return;
+	memset(&fdb, 0, sizeof(fdb));
+	fdb.info.dev = dev;
+	fdb.addr = mac;
+	fdb.vid = vid;
+	fdb.added_by_user = false;
+	fdb.is_local = false;
+	fdb.locked = false;
+	fdb.offloaded = offloaded;
+	call_switchdev_notifiers(add ? SWITCHDEV_FDB_ADD_TO_BRIDGE :
+				 SWITCHDEV_FDB_DEL_TO_BRIDGE,
+				 dev, &fdb.info, NULL);
+}
+
+/* Caller must hold g_arl_mtx. */
+static int xrdp_m3_arl_remove_key(const u8 mac[6], u16 vid, const char *tag)
+{
+	RDD_BRIDGE_ARL_LKP_CMD_DTS key;
+	hash_result_t res;
+	bdmf_error_t rc;
+
+	memset(&key, 0, sizeof(key));
+	key.mac_1_2 = (u16)(((u32)mac[0] << 8) | mac[1]);
+	key.mac_3_6 = ((u32)mac[2] << 24) | ((u32)mac[3] << 16) |
+		      ((u32)mac[4] << 8) | mac[5];
+	key.vid = vid;
+	memset(&res, 0, sizeof(res));
+	rc = drv_hash_find(HASH_TABLE_ARL, (uint8_t *)&key, &res);
+	if (rc)
+		return (int)rc;
+	if (res.match == HASH_MISS)
+		return -ENOENT;
+	rc = drv_hash_rule_remove_index(HASH_TABLE_ARL, res.match_index);
+	if (rc)
+		pr_err("xrdp_m3: ARL remove: tag=%s mac=%pM vid=%u idx=%u rc=%d\n",
+		       tag, mac, vid, (unsigned)res.match_index, (int)rc);
+	return (int)rc;
+}
+
+static void xrdp_m3_bridge_fdb_apply(const struct xrdp_m3_fdb_ev *ev)
+{
+	struct net_device *dev;
+	bool member;
+	int rc = 0;
+	int n;
+
+	dev = xrdp_m3_bridge_vport_dev(ev->vport);
+	member = xrdp_m3_arl_vport_bridged(ev->vport);
+	if (!ev->add)
+		atomic_inc(&g_fdb_ev_del);
+	else
+		atomic_inc(&g_fdb_ev_add);
+
+	/* p225: bridge FDB flapping includes ports excluded from ARL allowed
+	 * set (strict bridge_lan_only excludes WAN vport1). Drop both add and
+	 * delete events for nonmember vports before touching ARL/pins; count
+	 * them instead of logging every event. */
+	if (!member) {
+		atomic_inc(&g_fdb_skip_nonmember);
+		return;
+	}
+
+	n = ev->add ? atomic_read(&g_fdb_ev_add) : atomic_read(&g_fdb_ev_del);
+	mutex_lock(&g_arl_mtx);
+	if (!ev->add) {
+		bool had;
+
+		if (xrdp_m3_arl_param_pinned(ev->mac, ev->vid)) {
+			atomic_inc(&g_fdb_pin_skipped);
+			mutex_unlock(&g_arl_mtx);
+			return;
+		}
+		had = xrdp_m3_fdb_pin_del(ev->mac, ev->vid);
+		if (!xrdp_m3_arl_remove_key(ev->mac, ev->vid, "fdb-del"))
+			rc = 0;
+		else
+			rc = -ENOENT;
+		xrdp_m3_arl_track_del(ev->mac, ev->vid);
+		mutex_unlock(&g_arl_mtx);
+		if ((had || n <= 8 || (n % 1024) == 0) && rc && rc != -ENOENT)
+			pr_info("xrdp_m3: bridge_fdb: del mac=%pM vid=%u vport=%u pinned=%d rc=%d n=%d\n",
+				ev->mac, (unsigned)ev->vid, ev->vport,
+				had ? 1 : 0, rc, n);
+		return;
+	}
+	if (xrdp_m3_arl_param_pinned(ev->mac, ev->vid)) {
+		atomic_inc(&g_fdb_pin_skipped);
+		mutex_unlock(&g_arl_mtx);
+		return;
+	}
+	if (ev->by_user) {
+		rc = xrdp_m3_fdb_pin_upsert(ev->mac, ev->vid, ev->vport);
+		if (rc) {
+			atomic_inc(&g_fdb_pin_skipped);
+			mutex_unlock(&g_arl_mtx);
+			pr_warn("xrdp_m3: bridge_fdb: pin table full, drop static mac=%pM vid=%u\n",
+				ev->mac, (unsigned)ev->vid);
+			return;
+		}
+	}
+	rc = xrdp_m3_arl_write(ev->mac, ev->vid, ev->vport, 0, 0,
+			       true, false, ev->by_user ? "fdb-static" : "fdb");
+	if (!rc)
+		xrdp_m3_arl_track_add(ev->mac, ev->vid);
+	mutex_unlock(&g_arl_mtx);
+
+	if (!rc) {
+		if (ev->by_user) {
+			if (dev) {
+				struct switchdev_notifier_fdb_info fdb;
+
+				memset(&fdb, 0, sizeof(fdb));
+				fdb.info.dev = dev;
+				fdb.addr = ev->mac;
+				fdb.vid = ev->vid;
+				fdb.added_by_user = true;
+				fdb.offloaded = true;
+				call_switchdev_notifiers(SWITCHDEV_FDB_OFFLOADED,
+							 dev, &fdb.info, NULL);
+			}
+		} else if (dev) {
+			xrdp_m3_bridge_fdb_notify_dev(ev->mac, ev->vid, dev,
+						      true, true);
+			atomic_inc(&g_arl_notify_add);
+		}
+	} else {
+		if (ev->by_user)
+			xrdp_m3_fdb_pin_del(ev->mac, ev->vid);
+	}
+	if (n <= 8 || (n % 1024) == 0)
+		pr_info("xrdp_m3: bridge_fdb: add mac=%pM vid=%u vport=%u by_user=%d rc=%d n=%d\n",
+			ev->mac, (unsigned)ev->vid, ev->vport,
+			ev->by_user ? 1 : 0, rc, n);
+}
+
+static void xrdp_m3_fdb_event_workfn(struct work_struct *work)
+{
+	(void)work;
+	rtnl_lock();
+	for (;;) {
+		struct xrdp_m3_fdb_ev ev;
+		unsigned long flags;
+		unsigned int idx;
+
+		spin_lock_irqsave(&g_fdb_ev_lock, flags);
+		if (!g_fdb_ev_cnt) {
+			spin_unlock_irqrestore(&g_fdb_ev_lock, flags);
+			break;
+		}
+		idx = g_fdb_ev_head;
+		ev = g_fdb_ev[idx];
+		g_fdb_ev_head = (g_fdb_ev_head + 1) % M3_FDB_EV_MAX;
+		g_fdb_ev_cnt--;
+		spin_unlock_irqrestore(&g_fdb_ev_lock, flags);
+		xrdp_m3_bridge_fdb_apply(&ev);
+	}
+	rtnl_unlock();
+}
+
+static void xrdp_m3_fdb_notify_workfn(struct work_struct *work)
+{
+	(void)work;
+	rtnl_lock();
+	for (;;) {
+		struct xrdp_m3_fdb_notify n;
+		struct net_device *dev;
+		unsigned long flags;
+		unsigned int idx;
+
+		spin_lock_irqsave(&g_fdb_notify_lock, flags);
+		if (!g_fdb_notify_cnt) {
+			spin_unlock_irqrestore(&g_fdb_notify_lock, flags);
+			break;
+		}
+		idx = g_fdb_notify_head;
+		n = g_fdb_notify[idx];
+		g_fdb_notify_head = (g_fdb_notify_head + 1) % M3_FDB_NOTIFY_MAX;
+		g_fdb_notify_cnt--;
+		spin_unlock_irqrestore(&g_fdb_notify_lock, flags);
+		dev = xrdp_m3_bridge_vport_dev(n.vport);
+		if (!dev)
+			continue;
+		xrdp_m3_bridge_fdb_notify_dev(n.mac, n.vid, dev, n.add, n.add);
+		if (n.add)
+			atomic_inc(&g_arl_notify_add);
+		else
+			atomic_inc(&g_arl_notify_del);
+	}
+	rtnl_unlock();
+}
+
+static int xrdp_m3_bridge_netdev_event(struct notifier_block *nb,
+				       unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+
+	(void)nb;
+	switch (event) {
+	case NETDEV_REGISTER:
+	case NETDEV_UNREGISTER:
+	case NETDEV_CHANGE:
+	case NETDEV_UP:
+	case NETDEV_DOWN:
+	case NETDEV_CHANGEUPPER:
+	case NETDEV_CHANGEADDR:
+		if (xrdp_m3_bridge_dev_to_vport(dev) >= 0 ||
+		    (dev && netif_is_bridge_master(dev)))
+			xrdp_m3_bridge_schedule_refresh();
+		break;
+	default:
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static int xrdp_m3_bridge_switchdev_event(struct notifier_block *nb,
+					  unsigned long event, void *ptr)
+{
+	struct switchdev_notifier_fdb_info *fdb;
+	struct net_device *dev;
+	int vport;
+	unsigned long flags;
+	unsigned int idx;
+
+	(void)nb;
+	if (!g_bridge_sync_started || !g_bridge_wq)
+		return NOTIFY_DONE;
+	if (event != SWITCHDEV_FDB_ADD_TO_DEVICE &&
+	    event != SWITCHDEV_FDB_DEL_TO_DEVICE)
+		return NOTIFY_DONE;
+	fdb = (struct switchdev_notifier_fdb_info *)ptr;
+	if (!fdb || !fdb->addr || fdb->is_local)
+		return NOTIFY_DONE;
+	if (is_zero_ether_addr(fdb->addr) ||
+	    is_multicast_ether_addr(fdb->addr))
+		return NOTIFY_DONE;
+	dev = fdb->info.dev;
+	vport = xrdp_m3_bridge_dev_to_vport(dev);
+	if (vport < 0)
+		return NOTIFY_DONE;
+	if (!xrdp_m3_arl_vport_bridged((u16)vport)) {
+		atomic_inc(&g_fdb_skip_nonmember);
+		return NOTIFY_DONE;
+	}
+	spin_lock_irqsave(&g_fdb_ev_lock, flags);
+	if (g_fdb_ev_cnt >= M3_FDB_EV_MAX) {
+		spin_unlock_irqrestore(&g_fdb_ev_lock, flags);
+		atomic_inc(&g_fdb_ev_dropped);
+		return NOTIFY_DONE;
+	}
+	idx = g_fdb_ev_tail;
+	memcpy(g_fdb_ev[idx].mac, fdb->addr, 6);
+	g_fdb_ev[idx].vid = fdb->vid;
+	g_fdb_ev[idx].vport = (u8)vport;
+	g_fdb_ev[idx].add = (event == SWITCHDEV_FDB_ADD_TO_DEVICE);
+	g_fdb_ev[idx].by_user = fdb->added_by_user;
+	g_fdb_ev_tail = (g_fdb_ev_tail + 1) % M3_FDB_EV_MAX;
+	g_fdb_ev_cnt++;
+	spin_unlock_irqrestore(&g_fdb_ev_lock, flags);
+	queue_work(g_bridge_wq, &g_fdb_event_work);
+	return NOTIFY_DONE;
+}
+
+static void xrdp_m3_bridge_refresh_workfn(struct work_struct *work)
+{
+	struct net_device *devs[M3_BRIDGE_VPORTS];
+	struct net_device *masters[M3_BRIDGE_VPORTS];
+	u8 local[M3_LOCAL_MAC_MAX][6];
+	u32 members = 0, iso[M3_BRIDGE_VPORTS];
+	unsigned int local_n = 0, v, removed = 0;
+	unsigned long flags;
+	bool changed;
+
+	(void)work;
+	if (!xrdp_m3_arl_bridge_dynamic())
+		return;
+	rtnl_lock();
+	memset(devs, 0, sizeof(devs));
+	memset(masters, 0, sizeof(masters));
+	memset(iso, 0, sizeof(iso));
+	for (v = 0; v < M3_BRIDGE_VPORTS; v++) {
+		struct net_device *dev = xrdp_m3_bridge_vport_dev((u8)v);
+
+		devs[v] = dev;
+		if (!dev)
+			continue;
+		masters[v] = netdev_master_upper_dev_get(dev);
+		if (masters[v] && netif_is_bridge_master(masters[v]))
+			members |= (1u << v);
+	}
+	if (bridge_lan_only)
+		members &= ~(1u << M3_WAN_VPORT);
+	for (v = 0; v < M3_BRIDGE_VPORTS; v++) {
+		if (!(members & (1u << v)))
+			continue;
+		iso[v] = (members & ~(1u << v)) & bridge_iso_map;
+		if (local_n < M3_LOCAL_MAC_MAX) {
+			ether_addr_copy(local[local_n], devs[v]->dev_addr);
+			local_n++;
+		}
+		if (masters[v] && netif_is_bridge_master(masters[v]) &&
+		    local_n < M3_LOCAL_MAC_MAX) {
+			ether_addr_copy(local[local_n], masters[v]->dev_addr);
+			local_n++;
+		}
+	}
+
+	mutex_lock(&g_arl_mtx);
+	changed = (members != g_bridge_members);
+	for (v = 0; v < M3_BRIDGE_VPORTS; v++) {
+		if (g_bridge_iso[v] != iso[v])
+			changed = true;
+	}
+	WRITE_ONCE(g_bridge_members, members);
+	memcpy(g_bridge_iso, iso, sizeof(g_bridge_iso));
+	spin_lock_irqsave(&g_local_mac_lock, flags);
+	memset(g_local_macs, 0, sizeof(g_local_macs));
+	g_local_mac_cnt = local_n;
+	for (v = 0; v < local_n && v < M3_LOCAL_MAC_MAX; v++)
+		memcpy(g_local_macs[v], local[v], 6);
+	spin_unlock_irqrestore(&g_local_mac_lock, flags);
+
+	for (v = 0; v < M3_BRIDGE_VPORTS; v++) {
+		bool has_dev = devs[v] != NULL;
+		int rc;
+
+		if (!has_dev)
+			continue;
+		if (v == 0 && (!sfp_dp || !sfp_bridge_hash))
+			continue;
+		rc = rdd_ag_processing_vport_cfg_table_egress_isolation_map_set(
+			(u8)v, g_bridge_iso[v]);
+		if (rc)
+			pr_err("xrdp_m3: bridge sync: vport%u egress map=%#x set failed rc=%d\n",
+			       v, g_bridge_iso[v], rc);
+		if (bridge_hash && g_rx_flow_context_ptr && changed) {
+			rc = xrdp_m3_add_vport_bridge_hash(v, g_bridge_iso[v]);
+			if (!rc)
+				g_bridge_hash_ready[v] = true;
+		}
+	}
+	if (changed)
+		xrdp_m3_arl_remove_vport_entries(members, &removed);
+	mutex_unlock(&g_arl_mtx);
+	if (changed || removed) {
+		atomic_inc(&g_bridge_updates);
+		pr_info("xrdp_m3: bridge sync: members=%#x iso=%#x/%#x/%#x/%#x/%#x/%#x local_macs=%u updates=%d cleared=%d\n",
+			members, iso[0], iso[1], iso[2], iso[3], iso[4], iso[5],
+			local_n, atomic_read(&g_bridge_updates),
+			atomic_read(&g_bridge_cleared));
+	}
+	rtnl_unlock();
+}
+
+static struct notifier_block xrdp_m3_bridge_netdev_nb = {
+	.notifier_call = xrdp_m3_bridge_netdev_event,
+};
+static struct notifier_block xrdp_m3_bridge_switchdev_nb = {
+	.notifier_call = xrdp_m3_bridge_switchdev_event,
+};
+
+static void xrdp_m3_bridge_sync_start(void)
+{
+	unsigned int v;
+	bool need_refresh = false;
+
+	if (!xrdp_m3_arl_bridge_dynamic())
+		return;
+	if (g_bridge_sync_started)
+		return;
+	INIT_WORK(&g_bridge_refresh_work, xrdp_m3_bridge_refresh_workfn);
+	INIT_WORK(&g_fdb_event_work, xrdp_m3_fdb_event_workfn);
+	INIT_WORK(&g_fdb_notify_work, xrdp_m3_fdb_notify_workfn);
+	g_bridge_wq = alloc_ordered_workqueue("xrdp_m3_bridge", WQ_MEM_RECLAIM);
+	if (!g_bridge_wq) {
+		pr_err("xrdp_m3: bridge sync: workqueue alloc failed\n");
+		return;
+	}
+	g_bridge_sync_started = true;
+	if (arl_bridge_sync) {
+		int rc = register_netdevice_notifier(&xrdp_m3_bridge_netdev_nb);
+
+		if (rc)
+			pr_err("xrdp_m3: bridge sync: netdev notifier register rc=%d\n",
+			       rc);
+		else
+			g_bridge_netdev_nb_reg = true;
+		need_refresh = true;
+	}
+	if (arl_fdb_sync) {
+		int rc = register_switchdev_notifier(
+			&xrdp_m3_bridge_switchdev_nb);
+
+		if (rc)
+			pr_err("xrdp_m3: bridge sync: switchdev notifier register rc=%d\n",
+			       rc);
+		else
+			g_bridge_switchdev_nb_reg = true;
+	}
+	for (v = 0; v < M3_BRIDGE_VPORTS; v++)
+		g_bridge_hash_ready[v] = false;
+	pr_info("xrdp_m3: bridge sync: start bridge_sync=%d lan_only=%d fdb_sync=%d netdev_nb=%d switchdev_nb=%d\n",
+		arl_bridge_sync ? 1 : 0, bridge_lan_only ? 1 : 0,
+		arl_fdb_sync ? 1 : 0,
+		g_bridge_netdev_nb_reg ? 1 : 0,
+		g_bridge_switchdev_nb_reg ? 1 : 0);
+	if (need_refresh)
+		xrdp_m3_bridge_schedule_refresh();
+}
+
+static void xrdp_m3_bridge_sync_stop(void)
+{
+	if (!g_bridge_sync_started && !g_bridge_wq)
+		return;
+	if (g_bridge_switchdev_nb_reg) {
+		unregister_switchdev_notifier(&xrdp_m3_bridge_switchdev_nb);
+		g_bridge_switchdev_nb_reg = false;
+	}
+	if (g_bridge_netdev_nb_reg) {
+		unregister_netdevice_notifier(&xrdp_m3_bridge_netdev_nb);
+		g_bridge_netdev_nb_reg = false;
+	}
+	g_bridge_sync_started = false;
+	if (g_bridge_wq) {
+		cancel_work_sync(&g_bridge_refresh_work);
+		cancel_work_sync(&g_fdb_event_work);
+		cancel_work_sync(&g_fdb_notify_work);
+		destroy_workqueue(g_bridge_wq);
+		g_bridge_wq = NULL;
+	}
+}
+
 
 
 /* ---- task-43: ARL enumeration / sa_flush_all / diag ---- */
@@ -5610,29 +7638,47 @@ static int xrdp_m3_arl_read(unsigned int rel_idx, unsigned int base,
 	return 0;
 }
 
+static void xrdp_m3_arl_remove_vport_entries(u32 members, unsigned int *removed)
+{
+	unsigned int tbl_size = 0, base = 0, n, i;
+	struct xrdp_m3_arl_entry e;
+
+	xrdp_m3_arl_geom(&tbl_size, &base);
+	n = tbl_size * HASH_NUM_OF_EFFECTIVE_ENGINES;
+	for (i = 0; i < n; i++) {
+		u8 vport;
+
+		if (xrdp_m3_arl_read(i, base, &e) || !e.valid)
+			continue;
+		vport = (u8)(e.ext[2] & 0x3f);
+		if (vport >= M3_BRIDGE_VPORTS ||
+		    (members & (1u << vport)))
+			continue;
+		if (xrdp_m3_arl_param_pinned(e.mac, e.vid)) {
+			atomic_inc(&g_arl_learn_skip_unbridged);
+			continue;
+		}
+		if (!drv_hash_rule_remove_index(HASH_TABLE_ARL, e.rel_idx)) {
+			xrdp_m3_arl_track_del(e.mac, e.vid);
+			xrdp_m3_fdb_pin_del(e.mac, e.vid);
+			atomic_inc(&g_bridge_cleared);
+			(*removed)++;
+			if (*removed <= 8)
+				pr_info("xrdp_m3: bridge sync: clear unbridged mac=%pM vid=%u vport=%u idx=%u\n",
+					e.mac, (unsigned)e.vid,
+					(unsigned)vport, (unsigned)e.rel_idx);
+			xrdp_m3_fdb_queue_notify(e.mac, e.vid, vport, false);
+		}
+	}
+}
+
 /* p203 M1: a key is pinned when produced by arl_add_mac, arl_add_extra[] or
  * arl_mcast_fwd. Learning/aging must never modify or remove pinned keys. */
 static bool xrdp_m3_arl_is_pinned(const u8 mac[6], u16 vid)
 {
-	unsigned int i;
-	u16 static_vid = (u16)(arl_add_vid & 0x0fff);
-
-	if (g_arl_add_mac_valid && vid == static_vid &&
-	    !memcmp(g_arl_add_mac, mac, 6))
+	if (xrdp_m3_arl_param_pinned(mac, vid))
 		return true;
-	for (i = 0; i < g_arl_extra_cnt; i++) {
-		if (g_arl_extra[i].vid == vid &&
-		    !memcmp(g_arl_extra[i].mac, mac, 6))
-			return true;
-	}
-	if (arl_mcast_fwd) {
-		for (i = 0; i < ARRAY_SIZE(g_arl_mcast_macs); i++) {
-			if (vid == static_vid &&
-			    !memcmp(g_arl_mcast_macs[i], mac, 6))
-				return true;
-		}
-	}
-	return false;
+	return xrdp_m3_fdb_pin_lookup(mac, vid) >= 0;
 }
 
 static unsigned int xrdp_m3_arl_static_count(void)
@@ -5688,6 +7734,7 @@ static void xrdp_m3_diag_arl(void)
 	pr_info("xrdp-m3: DIAG ARL geom source=%s g_hash_cfg_tbl_num=%u tbl_size=%u base_per_engine=%u entries=%u table_id=%u\n",
 		cfg_ok ? "g_hash_cfg" : "dpi_fallback", g_hash_cfg.tbl_num,
 		tbl_size, base, n, (unsigned)HASH_TABLE_ARL);
+	mutex_lock(&g_arl_mtx);
 	for (i = 0; i < n; i++) {
 		u8 da_fwd, da_no_fwd, vport, sa_act;
 		bdmf_boolean aging = 0;
@@ -5711,9 +7758,10 @@ static void xrdp_m3_diag_arl(void)
 			e.low_rc, e.key_rc, e.ctx_rc,
 			aging ? 1U : 0U, age_rc);
 	}
+	mutex_unlock(&g_arl_mtx);
 	pr_info("xrdp-m3: DIAG ARL summary valid=%u/%u geom_source=%s\n",
 		valid, n, cfg_ok ? "g_hash_cfg" : "dpi_fallback");
-	pr_info("xrdp-m3: DIAG ARL cfg arl_add_mac=%s arl_add_vid=%d arl_add_vport=%d arl_add_sa_action=%d arl_add_da_action=%d arl_learn=%d tracked=%u learn(learned=%d fail=%d skip=%d) extra=%u mcast_fwd=%d keep=%u keep_max=%u add_fail=%d del_err=%d static_n=%u learn(moved=%d) static_kept=%d arl_age_sec=%d age(ticks=%d kept=%d removed=%d errors=%d)\n",
+	pr_info("xrdp-m3: DIAG ARL cfg arl_add_mac=%s arl_add_vid=%d arl_add_vport=%d arl_add_sa_action=%d arl_add_da_action=%d arl_learn=%d tracked=%u learn(learned=%d fail=%d skip=%d) extra=%u mcast_fwd=%d keep=%u keep_max=%u add_fail=%d del_err=%d static_n=%u learn(moved=%d) static_kept=%d arl_age_sec=%d age(ticks=%d kept=%d removed=%d errors=%d) c1(bridge_iso_map=%#x bridge_sync=%d lan_only=%d fdb_sync=%d members=%#x iso=%#x/%#x/%#x/%#x/%#x/%#x updates=%d cleared=%d fdb_pins=%d pin_skip=%d ev=%d/%d/%d notify=%d/%d/%d skip_local=%d skip_unbridged=%d fdb_skip_nonmember=%d) rx(mc=%d bc=%d unk_da=%d unk_sa=%d flow=%d)\n",
 		(g_arl_add_mac_valid && arl_add_mac) ? arl_add_mac : "",
 		arl_add_vid, arl_add_vport, arl_add_sa_action,
 		arl_add_da_action, arl_learn, g_arl_track_n,
@@ -5730,7 +7778,27 @@ static void xrdp_m3_diag_arl(void)
 		atomic_read(&g_arl_age_ticks),
 		atomic_read(&g_arl_age_kept),
 		atomic_read(&g_arl_age_removed),
-		atomic_read(&g_arl_age_errors));
+		atomic_read(&g_arl_age_errors),
+		bridge_iso_map, arl_bridge_sync ? 1 : 0,
+		bridge_lan_only ? 1 : 0, arl_fdb_sync ? 1 : 0,
+		READ_ONCE(g_bridge_members),
+		READ_ONCE(g_bridge_iso[0]), READ_ONCE(g_bridge_iso[1]),
+		READ_ONCE(g_bridge_iso[2]), READ_ONCE(g_bridge_iso[3]),
+		READ_ONCE(g_bridge_iso[4]), READ_ONCE(g_bridge_iso[5]),
+		atomic_read(&g_bridge_updates), atomic_read(&g_bridge_cleared),
+		atomic_read(&g_fdb_pin_active), atomic_read(&g_fdb_pin_skipped),
+		atomic_read(&g_fdb_ev_add), atomic_read(&g_fdb_ev_del),
+		atomic_read(&g_fdb_ev_dropped),
+		atomic_read(&g_arl_notify_add), atomic_read(&g_arl_notify_del),
+		atomic_read(&g_arl_notify_dropped),
+		atomic_read(&g_arl_learn_skip_local),
+		atomic_read(&g_arl_learn_skip_unbridged),
+		atomic_read(&g_fdb_skip_nonmember),
+		atomic_read(&xrdp_m3_reason_cnt[3]),
+		atomic_read(&xrdp_m3_reason_cnt[4]),
+		atomic_read(&xrdp_m3_reason_cnt[17]),
+		atomic_read(&xrdp_m3_reason_cnt[16]),
+		atomic_read(&xrdp_m3_reason_cnt[2]));
 }
 
 static int xrdp_m3_arl_format(char *buf, size_t size)
@@ -5743,7 +7811,7 @@ static int xrdp_m3_arl_format(char *buf, size_t size)
 	cfg_ok = xrdp_m3_arl_geom(&tbl_size, &base);
 	n = tbl_size * HASH_NUM_OF_EFFECTIVE_ENGINES;
 	off += scnprintf(buf + off, size - off,
-		"xrdp-m3: ARL dump cfg: arl_add_mac=%s arl_add_vid=%d arl_add_vport=%d arl_add_sa_action=%d arl_add_da_action=%d arl_learn=%d tracked=%u learn(learned=%d fail=%d skip=%d moved=%d) extra=%u mcast_fwd=%d keep=%u/%u add_fail=%d del_err=%d static_n=%u static_kept=%d arl_age_sec=%d age(ticks=%d kept=%d removed=%d errors=%d) geom_source=%s g_hash_cfg_tbl_num=%u tbl_size=%u base=%u entries=%u table_id=%u\n",
+		"xrdp-m3: ARL dump cfg: arl_add_mac=%s arl_add_vid=%d arl_add_vport=%d arl_add_sa_action=%d arl_add_da_action=%d arl_learn=%d tracked=%u learn(learned=%d fail=%d skip=%d moved=%d) extra=%u mcast_fwd=%d keep=%u/%u add_fail=%d del_err=%d static_n=%u static_kept=%d arl_age_sec=%d age(ticks=%d kept=%d removed=%d errors=%d) geom_source=%s g_hash_cfg_tbl_num=%u tbl_size=%u base=%u entries=%u table_id=%u c1(bridge_iso_map=%#x bridge_sync=%d lan_only=%d fdb_sync=%d members=%#x iso=%#x/%#x/%#x/%#x/%#x/%#x updates=%d cleared=%d fdb_pins=%d pin_skip=%d ev=%d/%d/%d notify=%d/%d/%d skip_local=%d skip_unbridged=%d fdb_skip_nonmember=%d) rx(mc=%d bc=%d unk_da=%d unk_sa=%d flow=%d)\n",
 		(g_arl_add_mac_valid && arl_add_mac) ? arl_add_mac : "",
 		arl_add_vid, arl_add_vport, arl_add_sa_action,
 		arl_add_da_action, arl_learn, g_arl_track_n,
@@ -5763,7 +7831,27 @@ static int xrdp_m3_arl_format(char *buf, size_t size)
 		atomic_read(&g_arl_age_errors),
 		cfg_ok ? "g_hash_cfg" : "dpi_fallback",
 		g_hash_cfg.tbl_num, tbl_size, base, n,
-		(unsigned)HASH_TABLE_ARL);
+		(unsigned)HASH_TABLE_ARL,
+		bridge_iso_map, arl_bridge_sync ? 1 : 0,
+		bridge_lan_only ? 1 : 0, arl_fdb_sync ? 1 : 0,
+		READ_ONCE(g_bridge_members),
+		READ_ONCE(g_bridge_iso[0]), READ_ONCE(g_bridge_iso[1]),
+		READ_ONCE(g_bridge_iso[2]), READ_ONCE(g_bridge_iso[3]),
+		READ_ONCE(g_bridge_iso[4]), READ_ONCE(g_bridge_iso[5]),
+		atomic_read(&g_bridge_updates), atomic_read(&g_bridge_cleared),
+		atomic_read(&g_fdb_pin_active), atomic_read(&g_fdb_pin_skipped),
+		atomic_read(&g_fdb_ev_add), atomic_read(&g_fdb_ev_del),
+		atomic_read(&g_fdb_ev_dropped),
+		atomic_read(&g_arl_notify_add), atomic_read(&g_arl_notify_del),
+		atomic_read(&g_arl_notify_dropped),
+		atomic_read(&g_arl_learn_skip_local),
+		atomic_read(&g_arl_learn_skip_unbridged),
+		atomic_read(&g_fdb_skip_nonmember),
+		atomic_read(&xrdp_m3_reason_cnt[3]),
+		atomic_read(&xrdp_m3_reason_cnt[4]),
+		atomic_read(&xrdp_m3_reason_cnt[17]),
+		atomic_read(&xrdp_m3_reason_cnt[16]),
+		atomic_read(&xrdp_m3_reason_cnt[2]));
 	for (i = 0; i < n; i++) {
 		u8 da_fwd, vport, sa_act;
 		bdmf_boolean aging = 0;
@@ -5823,6 +7911,8 @@ static void xrdp_m3_sa_flush_all_once(void)
 		}
 		removed++;
 		xrdp_m3_arl_track_del(e.mac, e.vid);
+		xrdp_m3_fdb_queue_notify(e.mac, e.vid,
+					 (u8)(e.ext[2] & 0x3f), false);
 		atomic_inc(&g_sa_all_removed);
 		if (tick == 1 || removed <= 8 || (removed % 64) == 0)
 			pr_info("xrdp_m3: sa_flush_all: tick=%d removed idx=%u mac=%pM vid=%u ext=%02x/%02x/%02x total_removed=%d\n",
@@ -6352,6 +8442,18 @@ static void xrdp_m3_arl_learn_rx(const rdpa_cpu_rx_info_t *info)
 	if (info->size >= 18 && pkt[12] == 0x81 && pkt[13] == 0x00)
 		vid = (u16)(((pkt[14] << 8) | pkt[15]) & 0x0fff);
 	vport = (u16)(info->vport & 0x3f);
+	if (vport >= M3_BRIDGE_VPORTS) {
+		atomic_inc(&g_arl_learn_skip);
+		return;
+	}
+	if (xrdp_m3_arl_is_local_mac(mac)) {
+		atomic_inc(&g_arl_learn_skip_local);
+		return;
+	}
+	if (!xrdp_m3_arl_vport_bridged(vport)) {
+		atomic_inc(&g_arl_learn_skip_unbridged);
+		return;
+	}
 
 	queue = false;
 	spin_lock_irqsave(&g_arl_learn_lock, flags);
@@ -6476,6 +8578,7 @@ static void xrdp_m3_arl_learn_workfn(struct work_struct *work)
 						       rc, mac, vid, vport, n);
 					continue;
 				}
+				xrdp_m3_fdb_queue_notify(mac, vid, (u8)vport, true);
 				{
 					int n = atomic_inc_return(&g_arl_learned);
 
@@ -6510,17 +8613,17 @@ static void xrdp_m3_arl_learn_workfn(struct work_struct *work)
 					       (unsigned)skp, mac, vid, vport, n);
 				continue;
 			}
-			cur_vport = (u16)(rd[2] & 0x3f);
-			if (cur_vport == vport) {
-				int n = atomic_inc_return(&g_arl_learn_skip);
+				cur_vport = (u16)(rd[2] & 0x3f);
+				if (cur_vport == vport) {
+					int n = atomic_inc_return(&g_arl_learn_skip);
 
-				mutex_unlock(&g_arl_mtx);
-				if (n == 1 ||
-				    (n % M3_ARL_LEARN_LOG_EVERY) == 0)
-					pr_info("xrdp_m3: arl_learn: skip same_vport mac=%pM vid=%u vport=%u idx=%u skips=%d\n",
-						mac, vid, vport, (unsigned)idx, n);
-				continue;
-			}
+					mutex_unlock(&g_arl_mtx);
+					if (n == 1 ||
+					    (n % M3_ARL_LEARN_SKIP_LOG_EVERY) == 0)
+						pr_info("xrdp_m3: arl_learn: skip same_vport mac=%pM vid=%u vport=%u idx=%u skips=%d\n",
+							mac, vid, vport, (unsigned)idx, n);
+					continue;
+				}
 			/* Station move: update vport in existing entry, keep FWD. */
 			xrdp_m3_arl_ext_build(vid, vport, 0, 0, ext);
 			frc = drv_hash_modify_context(HASH_TABLE_ARL, idx, ext,
@@ -6578,6 +8681,7 @@ static void xrdp_m3_arl_learn_workfn(struct work_struct *work)
 			}
 			xrdp_m3_arl_track_add(mac, vid);
 			mutex_unlock(&g_arl_mtx);
+			xrdp_m3_fdb_queue_notify(mac, vid, (u8)vport, true);
 			{
 				int n = atomic_inc_return(&g_arl_moved);
 
@@ -6645,6 +8749,8 @@ static void xrdp_m3_arl_age_scan(void)
 		}
 		removed++;
 		xrdp_m3_arl_track_del(e.mac, e.vid);
+		xrdp_m3_fdb_queue_notify(e.mac, e.vid,
+					 (u8)(e.ext[2] & 0x3f), false);
 		if (tick <= 2 || removed <= 8 || (removed % 64) == 0)
 			pr_info("xrdp_m3: arl_age: removed tick=%d idx=%u mac=%pM vid=%u aged_removed=%d\n",
 				tick, i, e.mac, e.vid,
@@ -6773,6 +8879,7 @@ static void xrdp_m3_arl_cleanup_tracked(void)
 	g_arl_track_full = false;
 	spin_unlock_irqrestore(&g_arl_track_lock, flags);
 	mutex_unlock(&g_arl_mtx);
+	xrdp_m3_fdb_pin_clear();
 }
 
 /*
@@ -6918,6 +9025,13 @@ static int xrdp_m3_ing_filter_parse_params(void)
 		       action, mask);
 		return -EINVAL;
 	}
+	if (bc_mc_to_cpu) {
+		/* ingress filter profile bits: 21=MCAST, 22=BCAST; trap to CPU */
+		const u32 bm = (1u << 21) | (1u << 22);
+
+		mask |= bm;
+		action |= bm;
+	}
 	xrdp_m3_ing_filter_mask = mask;
 	xrdp_m3_ing_filter_action = action;
 	return 0;
@@ -6952,6 +9066,8 @@ static void xrdp_m3_sa_flush_once(void)
 	hash_result_t res;
 	bdmf_error_t rc, rrc;
 	int attempt, n;
+	u8 ext[3] = {}, di[3] = {}, dcfg = 0;
+	bdmf_boolean dskp = 0;
 
 	if (sa_flush_all > 0) {
 		xrdp_m3_sa_flush_all_once();
@@ -6995,6 +9111,10 @@ static void xrdp_m3_sa_flush_once(void)
 		mutex_unlock(&g_arl_mtx);
 		return;
 	}
+	if (!drv_hash_get_context(res.match_index, HASH_TABLE_ARL, ext, di,
+				  &dskp, &dcfg) && dcfg)
+		xrdp_m3_fdb_queue_notify(g_sa_mac, 0,
+					 (u8)(ext[2] & 0x3f), false);
 	xrdp_m3_arl_track_del(g_sa_mac, 0);
 	n = atomic_inc_return(&g_sa_flushed);
 	if (n == 1 || (n % M3_SA_FLUSH_LOG_EVERY) == 0)
@@ -7019,6 +9139,22 @@ static int xrdp_m3_init_flow_vport(void)
 {
 	unsigned int i;
 	int rc;
+	bool bridge_dynamic = xrdp_m3_arl_bridge_dynamic();
+	u32 static_iso = bridge_iso_map;
+	u32 init_iso;
+
+	if (bridge_lan_only)
+		static_iso &= ~(1u << M3_WAN_VPORT);
+	init_iso = bridge_dynamic ? 0 : static_iso;
+
+	for (i = 0; i < M3_BRIDGE_VPORTS; i++) {
+		g_bridge_iso[i] = init_iso;
+		g_bridge_hash_ready[i] = false;
+	}
+	if (bridge_lan_only)
+		g_bridge_iso[M3_WAN_VPORT] = 0;
+	WRITE_ONCE(g_bridge_members, bridge_dynamic ? 0 :
+		   (bridge_lan_only ? (0x3f & ~(1u << M3_WAN_VPORT)) : 0x3f));
 
 	/*
 	 * RX_FLOW_TABLE: rdd_rx_flow_cfg() is the only GPL writer.  Its
@@ -7139,12 +9275,14 @@ static int xrdp_m3_init_flow_vport(void)
 			       (uint32_t)vport, rc);
 			return rc;
 		}
-		if (bridge_iso_map) {
+		if (bridge_iso_map || bridge_dynamic) {
 			/* E3b: stock vlan bridge_set_fw_elig_ex also programs the
 			 * vport egress isolation map; keep egress_isolation_en
-			 * untouched and only supply the bridge member bitmap. */
+			 * untouched and only supply the bridge member bitmap.
+			 * C1 dynamic mode starts with 0 and is filled once the
+			 * Linux bridge membership is resolved. */
 			rc = rdd_ag_processing_vport_cfg_table_egress_isolation_map_set(
-				vport, bridge_iso_map);
+				vport, g_bridge_iso[(u8)vport]);
 			if (rc) {
 				pr_err("xrdp_m3: vport_cfg[%u] egress_isolation_map set failed: %d\n",
 				       (uint32_t)vport, rc);
@@ -7161,19 +9299,70 @@ static int xrdp_m3_init_flow_vport(void)
 				(unsigned)e.da_lookup_miss_action, bridge_method);
 		xrdp_m3_dump_vport_cfg(vport, "after");
 	}
-	if (bridge_iso_map && sfp_dp) {
+	if ((bridge_iso_map || bridge_dynamic) && sfp_dp && sfp_bridge_hash) {
 		int rc0;
 
 		rc0 = rdd_ag_processing_vport_cfg_table_egress_isolation_map_set(
-			0, bridge_iso_map);
+			0, init_iso);
 		xrdp_m3_dump_vport_cfg(0, "sfp-after");
 		pr_info("xrdp_m3: vport_cfg[0] sfp egress_isolation_map=%#x rc=%d\n",
-			bridge_iso_map, rc0);
+			g_bridge_iso[0], rc0);
+	} else if (sfp_dp) {
+		pr_info("xrdp_m3: vport_cfg[0] sfp bridge hash/iso left untouched (sfp_bridge_hash=0)\n");
+	}
+	if (sfp_dp && sfp_arl_en) {
+		rdd_vport_cfg_entry_t e0;
+		unsigned int bm0 = vport_bridge_method >= 0 ?
+			(unsigned int)vport_bridge_method : 0;
+		int r0;
+
+		xrdp_m3_dump_vport_cfg(0, "before-sfp-arl");
+		memset(&e0, 0, sizeof(e0));
+		r0 = rdd_ag_processing_vport_cfg_entry_get(0, &e0);
+		if (r0) {
+			pr_err("xrdp_m3: sfp_arl_en: vport_cfg[0] get failed: %d\n",
+			       r0);
+		} else {
+			e0.sa_lookup_en = vport_sa_lookup >= 0 ?
+				(vport_sa_lookup ? 1 : 0) : 1;
+			e0.da_lookup_en = vport_da_lookup >= 0 ?
+				(vport_da_lookup ? 1 : 0) : 1;
+			e0.sa_lookup_miss_action = vport_sa_miss >= 0 ?
+				vport_sa_miss : ACTION_TRAP;
+			e0.da_lookup_miss_action = vport_da_miss >= 0 ?
+				vport_da_miss : ACTION_TRAP;
+			r0 = rdd_ag_processing_vport_cfg_entry_set(0, &e0);
+			if (r0) {
+				pr_err("xrdp_m3: sfp_arl_en: vport_cfg[0] set failed: %d\n",
+				       r0);
+			} else {
+				r0 = rdd_ag_processing_vport_cfg_table_bridge_and_vlan_lookup_method_set(
+					0, bm0);
+				if (r0)
+					pr_err("xrdp_m3: sfp_arl_en: vport_cfg[0] bridge_method set failed: %d\n",
+					       r0);
+				pr_info("xrdp_m3: sfp_arl_en: vport0 sa_en=%u da_en=%u sa_miss=%u da_miss=%u bridge_method=%u rc=%d\n",
+					(unsigned)e0.sa_lookup_en,
+					(unsigned)e0.da_lookup_en,
+					(unsigned)e0.sa_lookup_miss_action,
+					(unsigned)e0.da_lookup_miss_action,
+					bm0, r0);
+			}
+		}
+		xrdp_m3_dump_vport_cfg(0, "after-sfp-arl");
 	}
 	if (bridge_hash && g_rx_flow_context_ptr) {
 		rc = xrdp_m3_add_bridge_hashes();
 		if (rc)
 			pr_err("xrdp_m3: bridge hash setup failed: %d\n", rc);
+		if (sfp_dp && sfp_bridge_hash) {
+			rc = xrdp_m3_add_vport_bridge_hash(0, g_bridge_iso[0]);
+			if (!rc)
+				g_bridge_hash_ready[0] = true;
+			else
+				pr_err("xrdp_m3: bridge hash setup vport0 failed: %d\n",
+				       rc);
+		}
 	}
 	if (xrdp_m3_ing_filter_mask) {
 		unsigned int vi;
@@ -7189,6 +9378,17 @@ static int xrdp_m3_init_flow_vport(void)
 				pr_err("xrdp_m3: ing_filter vport=%u profile set failed rc=%d\n",
 				       (uint32_t)xrdp_m3_vports[vi], vrc);
 		}
+		if (sfp_dp) {
+			int vrc = rdd_ingress_filter_vport_to_profile_set(
+				0, (uint8_t)XRD_ING_FILTER_PROFILE);
+
+			if (!vrc)
+				vrc = rdd_ag_processing_vport_cfg_ex_table_ingress_filter_profile_set(
+					0, (uint8_t)XRD_ING_FILTER_PROFILE);
+			if (vrc)
+				pr_err("xrdp_m3: ing_filter vport=0 profile set failed rc=%d\n",
+				       vrc);
+		}
 		rdd_ingress_filter_profile_cfg((uint8_t)XRD_ING_FILTER_PROFILE,
 					       xrdp_m3_ing_filter_mask,
 					       xrdp_m3_ing_filter_action);
@@ -7201,14 +9401,15 @@ static int xrdp_m3_init_flow_vport(void)
 		RDD_INGRESS_FILTER_CTRL_CPU_BYPASS_READ_G(rb_bypass,
 			RDD_INGRESS_FILTER_PROFILE_TABLE_ADDRESS_ARR,
 			XRD_ING_FILTER_PROFILE);
-		pr_info("xrdp_m3: ing_filter profile=0x%x mask=0x%08x action=0x%08x vports=1..5 rb_enable=0x%08x rb_action=0x%08x cpu_bypass=%u\n",
+		pr_info("xrdp_m3: ing_filter profile=0x%x mask=0x%08x action=0x%08x vports=1..5%s rb_enable=0x%08x rb_action=0x%08x cpu_bypass=%u\n",
 			XRD_ING_FILTER_PROFILE, xrdp_m3_ing_filter_mask,
-			xrdp_m3_ing_filter_action, rb_en, rb_act,
-			(unsigned)rb_bypass);
+			xrdp_m3_ing_filter_action, sfp_dp ? "+0" : "",
+			rb_en, rb_act, (unsigned)rb_bypass);
 	}
 	if (g_arl_static_armed)
 		xrdp_m3_arl_apply_static();
 	xrdp_m3_arl_age_start_worker();
+	xrdp_m3_bridge_sync_start();
 	return 0;
 }
 
@@ -8185,6 +10386,7 @@ static void xrdp_m3_phy_poll(phy_dev_t *phy, int port, int rounds,
 			     int interval_ms, int *last_rc)
 {
 	int i, rc;
+	int prev_link = -1, prev_speed = -1, prev_duplex = -1, prev_rc = -1;
 
 	if (rounds <= 0) {
 		pr_info("xrdp-m3: PHY port=%d addr=%u poll skipped (phy_poll=%d phy_wait_ms=%d)\n",
@@ -8192,13 +10394,26 @@ static void xrdp_m3_phy_poll(phy_dev_t *phy, int port, int rounds,
 		return;
 	}
 	for (i = 0; i < rounds; i++) {
+		bool log_it;
+
 		rc = phy_dev_read_status(phy);
 		if (last_rc)
 			*last_rc = rc;
-		pr_info("xrdp-m3: PHY port=%d addr=%u poll[%d] rc=%d link=%d speed=%s duplex=%s\n",
-			port, (unsigned int)phy->addr, i, rc, phy->link,
-			xrdp_m3_phy_speed_str(phy->speed),
-			xrdp_m3_phy_duplex_str(phy->duplex));
+		log_it = diag ||
+			 (int)phy->link != prev_link ||
+			 (int)phy->speed != prev_speed ||
+			 (int)phy->duplex != prev_duplex ||
+			 rc != prev_rc;
+		if (log_it)
+			pr_info("xrdp-m3: PHY port=%d addr=%u poll[%d] rc=%d link=%d speed=%s duplex=%s\n",
+				port, (unsigned int)phy->addr, i, rc,
+				phy->link,
+				xrdp_m3_phy_speed_str(phy->speed),
+				xrdp_m3_phy_duplex_str(phy->duplex));
+		prev_link = (int)phy->link;
+		prev_speed = (int)phy->speed;
+		prev_duplex = (int)phy->duplex;
+		prev_rc = rc;
 		if (rc || xrdp_m3_phy_link_valid(phy))
 			return;
 		msleep(interval_ms > 0 ? interval_ms : 100);
@@ -13660,7 +15875,7 @@ static void xrdp_m3_apply_ffc(void)
 		if (p) {
 			pr_info("xrdp_m3: ffc core4 detail: byte4=%#x full_flow_cache=%u byte5=%#x force_ic_ip_flow=%u\n",
 				readb(p + 4), (unsigned)((readb(p + 4) >> 7) & 1),
-				readb(p + 5), (unsigned)((readb(p + 5) >> 5) & 1));
+				readb(p + 5), (unsigned)(readb(p + 5) != 0));
 			iounmap(p);
 		}
 	}
@@ -13891,6 +16106,28 @@ static int run_stage3(void)
 		xrdp_m3_p214_fill_txf1();
 	if (e5_redirect_mode >= 0)
 		xrdp_m3_p215_set_redirect_mode(e5_redirect_mode);
+	if (e5_cpu_redirect) {
+		int rmode = (e5_cpu_redirect == 1) ? 1 : 0;
+		int rrc = xrdp_m3_p215_set_redirect_mode(rmode);
+
+		pr_info("xrdp_m3: stage3: p221 e5_cpu_redirect=%d -> CPU_REDIRECT_MODE(0x1bf9)=%d rc=%d\n",
+			e5_cpu_redirect, rmode, rrc);
+	}
+	if (e5_force_ic) {
+		int fic_rc = xrdp_m3_p217_set_force_ic(e5_force_ic);
+
+		pr_info("xrdp_m3: stage3: p217 force_ic apply value=%d rc=%d\n",
+			e5_force_ic, fic_rc);
+	}
+	if (e5_tcam_auto) {
+		struct xrdp_m3_p217_cfg p217c;
+		int p217rc;
+
+		xrdp_m3_p217_cfg_defaults(&p217c);
+		p217rc = xrdp_m3_p217_tcam_flow_add(&p217c, "auto");
+		pr_info("xrdp_m3: stage3: p217 tcam_flow auto add rc=%d\n",
+			p217rc);
+	}
 	xrdp_m3_p139_rq0_probe("post-clock-gates", false);
 	xrdp_m3_enable_cpu_queues();
 	if (diag) {
@@ -14353,10 +16590,14 @@ static int __init xrdp_m3_probe_init(void)
 		g_arl_extra_summary, g_arl_extra_cnt,
 		arl_mcast_fwd ? 1 : 0, g_arl_del_summary, arl_age_sec,
 		def_flow_mode, def_flow_sel, bridge_iso_map, e3_vport);
-	pr_info("xrdp_m3: dp3b loaded arl_add_extra=%s cnt=%u mcast_fwd=%d arl_del_mac=%s arl_age_sec=%d arl_learn=%d version=%s\n",
+	pr_info("xrdp_m3: dp3b loaded arl_add_extra=%s cnt=%u mcast_fwd=%d arl_del_mac=%s arl_age_sec=%d arl_learn=%d bridge_iso_map=%#x bridge_sync=%d lan_only=%d fdb_sync=%d sfp_bridge_hash=%d sfp_arl_en=%d bc_mc_to_cpu=%d version=%s\n",
 		g_arl_extra_summary, g_arl_extra_cnt,
 		arl_mcast_fwd ? 1 : 0, g_arl_del_summary, arl_age_sec,
-		arl_learn, XRD_M3_VERSION);
+		arl_learn, bridge_iso_map, arl_bridge_sync ? 1 : 0,
+		bridge_lan_only ? 1 : 0,
+		arl_fdb_sync ? 1 : 0, sfp_bridge_hash ? 1 : 0,
+		sfp_arl_en ? 1 : 0,
+		bc_mc_to_cpu ? 1 : 0, XRD_M3_VERSION);
 	pr_info("xrdp_m3: m2 loaded def_flow_mode=%d def_flow_sel=%d def_flow_extra=%#x m2_flow_sel_mask=%#x bridge_iso_map=%#x e3_vport=%d ffc=%d ffc_core4_rb=%#x full_flow_cache=%u e5_enable=%d e5_ttl=%d e5_l2_dst_mac=%s e5_l2_src_mac=%s e5_phy_egress=%d e5_tx_flow=%d e5_to_lan=%d e5_actions=%#x e5_fwd_action=%d e5_qos_method=%d e5_tc=%d e5_l2_offset=%d e5_l2_hdr_size=%d e5_l2_tags=%d e5_dir=%d version=%s e5_queue=%d\n",
 		def_flow_mode, def_flow_sel, def_flow_extra,
 		m2_flow_sel_mask, bridge_iso_map,
@@ -14370,6 +16611,16 @@ static int __init xrdp_m3_probe_init(void)
 		(unsigned)(e5_actions & 0xffff), e5_fwd_action,
 		e5_qos_method, e5_tc, e5_l2_offset, e5_l2_hdr_size,
 		e5_l2_tags, e5_dir, XRD_M3_VERSION, e5_queue);
+	pr_info("xrdp_m3: p217 loaded force_ic=%d tcam_auto=%d table=%d action=%d to_lan=%d egress=%d tx_flow=%d queue=%d forw_mode=%d qos_method=%d prio=%d ct=%d match=%d mcast=%d etype=%#x l3=%d src=%s dst=%s sport=%d dport=%d proto=%d in_vport=%d version=%s\n",
+		e5_force_ic, e5_tcam_auto, e5_tcam_table, e5_tcam_action,
+		e5_tcam_to_lan, e5_tcam_egress, e5_tcam_tx_flow, e5_tcam_queue,
+		e5_tcam_forw_mode, e5_tcam_qos_method, e5_tcam_prio,
+		e5_tcam_ct, e5_tcam_match, e5_tcam_include_mcast,
+		e5_tcam_etype, e5_tcam_l3proto,
+		e5_tcam_src ? e5_tcam_src : "",
+		e5_tcam_dst ? e5_tcam_dst : "",
+		e5_tcam_sport, e5_tcam_dport, e5_tcam_proto,
+		e5_tcam_in_vport, XRD_M3_VERSION);
  	pr_info("xrdp_m3: p134 flags: sample(dur_ms=%u interval_ms=%u max_lines=%u) rnr_trace_auto=%u delay_ms=%u exp(mode=%d auto=%u delay_ms=%u poll_ms=%u timeout_ms=%u gap_ms=%u observe_ms=%u force=%u)\n",
 		sample_dur_ms, sample_interval_ms, sample_max_lines,
 		rnr_trace_auto, rnr_trace_auto_delay_ms, exp_mode, exp_auto,
@@ -14425,6 +16676,28 @@ static int __init xrdp_m3_probe_init(void)
 		pr_err("xrdp_m3: invalid context_cfg=%d (allowed 0/1)\n",
 		       context_cfg);
 		return -EINVAL;
+	}
+	if (e5_force_ic != 0 && e5_force_ic != 1) {
+		pr_err("xrdp_m3: invalid e5_force_ic=%d (allowed 0/1)\n",
+		       e5_force_ic);
+		return -EINVAL;
+	}
+	if (e5_cpu_redirect < 0 || e5_cpu_redirect > 2) {
+		pr_err("xrdp_m3: invalid e5_cpu_redirect=%d (allowed 0=no change, 1=write 1, 2=write 0)\n",
+		       e5_cpu_redirect);
+		return -EINVAL;
+	}
+	if (e5_tcam_auto != 0 && e5_tcam_auto != 1) {
+		pr_err("xrdp_m3: invalid e5_tcam_auto=%d (allowed 0/1)\n",
+		       e5_tcam_auto);
+		return -EINVAL;
+	}
+	if (e5_tcam_auto) {
+		struct xrdp_m3_p217_cfg p217c;
+
+		xrdp_m3_p217_cfg_defaults(&p217c);
+		if (xrdp_m3_p217_cfg_validate(&p217c, "init"))
+			return -EINVAL;
 	}
 	if (cpu_redirect_mode < -1 || cpu_redirect_mode > 2) {
 		pr_err("xrdp_m3: invalid cpu_redirect_mode=%d (allowed -1=off,0=disable,1=all,2=trap_flows)\n",
@@ -14656,6 +16929,8 @@ static void __exit xrdp_m3_probe_exit(void)
 	bool c17 = g_rec17_created, c18 = g_rec18_created;
 	int wi, pi;
 
+	if (xrdp_m3_p217_last.valid)
+		xrdp_m3_p217_tcam_flow_del("exit");
 	xrdp_m3_debugfs_exit();
 	xrdp_m3_phy_watch_stop = true;
 	for (wi = 0; wi < XRD_LPORT_PORT_NUM; wi++) {
@@ -14692,6 +16967,7 @@ static void __exit xrdp_m3_probe_exit(void)
 	xrdp_m3_sa_stop = true;
 	cancel_delayed_work_sync(&xrdp_m3_sa_dwork);
 	xrdp_m3_cdly_cancel();
+	xrdp_m3_bridge_sync_stop();
 	xrdp_m3_arl_learn_cleanup();
 	if (g_rec17_irq_ok || g_rec18_irq_ok) {
 		u32 bits = 0;

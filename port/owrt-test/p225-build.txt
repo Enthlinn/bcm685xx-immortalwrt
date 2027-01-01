@@ -1,0 +1,69 @@
+# BGW320 M8 p225 build (SFP single-knob A/B repack + strict-mode FDB nonmember storm fix)
+# date: 2027-01-01
+# source: port/xrdp/xrdp_m3_probe_main.c (only source changed in p225)
+#   main.c sha256: a2b77d3857b5b8bd55f0949aeb331f3cfdfdb41bf663d6a0f853184a73a1b545
+#   main.c md5:    294aed03a2c85aaaed87735b0c026534
+#   version: m3-2027-01-01-p225
+#   changes:
+#     - bridge FDB sync: filter nonmember vports (xrdp_m3_arl_vport_bridged) in
+#       switchdev notifier AND apply path for both add and del; nonmember events
+#       are dropped before ARL/pin access and counted in fdb_skip_nonmember.
+#     - FDB sync logs: skip logs removed (counters instead); FDB ARL writes no longer
+#       log every add (log=false, tag kept for stats); bridge_fdb add log limited to
+#       n<=8 or n%1024==0; errors still logged.
+#     - arl_dump / DIAG ARL cfg adds fdb_skip_nonmember=<n> after skip_unbridged.
+#   thread/locking: all ARL/pin access still under existing g_arl_mtx; notifier only
+#   reads g_bridge_members atomically and queues under g_fdb_ev_lock.
+#
+# build: kernel linux-6.18.69 (immortalwrt build_dir), gcc 15.3.0 musl aarch64
+#   export PATH=immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin:$PATH
+#   export STAGING_DIR=$PWD/immortalwrt/staging_dir
+#   make -C immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69 \
+#        M=$PWD/port/xrdp MO=$PWD/port/xrdp/m3-build XRDP_BUILD_M3=1 \
+#        ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules -j24
+#   log: port/owrt-test/logs/p225-m3-build.log
+#   BUILD_RC=0; main.c warning=0; errors=0; modpost undefined=0 (only pre-existing
+#   vendor/header warnings: bdmf qualifiers, FIELD_GET redefined, NEXTHDR_IPV4 redefined)
+#
+# unstripped port/xrdp/m3-build/xrdp_m3_probe.ko:
+#   7,355,424 B md5 332ca1545f5a4cc6060f385e7303b335 sha256 1e452ef3fcc9f41872034b0a621b40a7b64c1447671017a4177ab5ca096de145
+#   nm -u count: 162
+# stripped port/xrdp/xrdp_m3_probe.p225.ko (aarch64-openwrt-musl-strip --strip-debug):
+#   1,871,296 B md5 31f88272238a2dbd8174caa6e4094ce0 sha256 89366d7b77ba9c05311201420cbab8c8135c6b3e95e997aadaa8c07036d582de
+#
+# repack: python3 port/owrt-test/p225_build.py (log: port/owrt-test/logs/p225-build.log, RC=0)
+#   base ELF: k618p223.elf sha256 c8470105fc1c9bed3332a90c0bcd7e8fadd08081a2679b633f1f05d4a910ffa4
+#   base DTB: k618p223.dtb sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+#   base raw=28,976,852 padded=28,977,152 slack=2,593,284
+#
+# p225 (NEW p225 ko; product default overlay = p224l byte-identical, bridge_lan_only=0):
+#   overlay p225_overlay sha256 0cbf6f11e5c59142f185c21d902fa88976e3dad91785005aac24385c7a2faf78 (936 B = p224l)
+#   k618p225.elf: 43,425,800 B md5 36c38392fa8b678a6176d15fbb1e5ed1 sha256 2cd10262cddb2592f3575987e5272c9805935db46216fc6d78446e92b678c9b1
+#     raw=28,977,656 padded=28,977,664 slack=2,592,772
+#     embedded ko readback sha256 89366d7b77ba9c05311201420cbab8c8135c6b3e95e997aadaa8c07036d582de (matches p225 ko)
+#   k618p225.dtb: 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+#
+# p225s (NEW p225 ko; strict overlay = p224s byte-identical, bridge_lan_only=1 sfp_bridge_hash=1 sfp_arl_en=1):
+#   overlay p225s_overlay sha256 a92a5d380410d22a83b1242ba699752c4364b962406f29b26d264ad1b6c70529 (869 B = p224s)
+#   k618p225s.elf: 43,425,800 B md5 ef25b0094953fe2c9be576e4be22521a sha256 98abb47f0201c10738a34f1c1146c3cc31c40ec255140dfea1f4366a14236fb6
+#     raw=28,977,592 padded=28,977,664 slack=2,592,772
+#     embedded ko readback sha256 89366d7b77ba9c05311201420cbab8c8135c6b3e95e997aadaa8c07036d582de (matches p225 ko)
+#   k618p225s.dtb: 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+#
+# p225h (SFP A/B: reuses p224 ko, NO ko rebuild; overlay = p224l + sfp_bridge_hash=1 sfp_arl_en=0):
+#   overlay p225h_overlay sha256 e04207097b241661c9229eb65e7b70c165f3f4392dada2675fc98d0b822399a0 (936 B)
+#   p224l->p225h diff: ONLY token sfp_bridge_hash=0 -> 1 (sfp_arl_en stays 0; bridge_lan_only=0)
+#   k618p225h.elf: 43,425,800 B md5 33c5ba2aa92a2e9847969aec477b796b sha256 422cf1b1d81593571c53603f46455934462a77f7edd27f96d2b1489842ab5cda
+#     raw=28,977,944 padded=28,978,176 slack=2,592,260
+#     embedded ko readback sha256 9ff6aae48e6c1ae71e7d0b2a65bc39fe96c94981b3cda03d1328c7de20436b49 (matches p224 ko)
+#   k618p225h.dtb: 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+#
+# p225a (SFP A/B: reuses p224 ko, NO ko rebuild; overlay = p224l + sfp_bridge_hash=0 sfp_arl_en=1):
+#   overlay p225a_overlay sha256 aaeb14088502ead8478f9790a87cc6ae8c3fab631bfc3d070c7c0651351778d6 (936 B)
+#   p224l->p225a diff: ONLY token sfp_arl_en=0 -> 1 (sfp_bridge_hash stays 0; bridge_lan_only=0)
+#   k618p225a.elf: 43,425,800 B md5 d52ac7a136db2e03082a47b953067c80 sha256 28e78f01f41f4fc4686a54b94ff570c796ce8319def44c0400c1a0ae8c0cdeb8
+#     raw=28,977,944 padded=28,978,176 slack=2,592,260
+#     embedded ko readback sha256 9ff6aae48e6c1ae71e7d0b2a65bc39fe96c94981b3cda03d1328c7de20436b49 (matches p224 ko)
+#   k618p225a.dtb: 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+#
+# copy: /mnt/c/tftproot/ and root@192.168.6.2:/tmp/tftp/ (4 ELF + 4 DTB, sha256 verified)

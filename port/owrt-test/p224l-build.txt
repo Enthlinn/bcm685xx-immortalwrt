@@ -1,0 +1,19 @@
+# BGW320 M8 p224l build (overlay repack only; same p224 ko; no kernel recompile)
+# date: 2027-01-01
+# base ELF: k618p223.elf sha256 c8470105fc1c9bed3332a90c0bcd7e8fadd08081a2679b633f1f05d4a910ffa4
+# base DTB:  k618p223.dtb sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+# embedded ko: port/xrdp/xrdp_m3_probe.p224.ko 1,871,584 B
+#   md5 859c1502aa7e3212fa4bb82c21674606
+#   sha256 9ff6aae48e6c1ae71e7d0b2a65bc39fe96c94981b3cda03d1328c7de20436b49
+# overlay p224l_overlay/etc/modules.d/60-xrdp-m3: 936 B
+#   sha256 0cbf6f11e5c59142f185c21d902fa88976e3dad91785005aac24385c7a2faf78
+#   product default: bridge_lan_only=0 (WAN RJ45 port0/m3lan0/vport1 allowed when bridged)
+# command: python3 port/owrt-test/p224_build.py p224l  (log: port/owrt-test/logs/p224l-build.log, RC=0)
+# OUT k618p224l.elf: 43,425,800 B md5 90c124f6045d2ad080fe5115baf77bd3
+#     sha256 ed8135ceb09d2faeb7f46433d6e0aef76227d71d1347dfafe2be86b50a56dd07
+#     raw=28,977,944 padded=28,978,176 slack=2,592,260
+#     embedded ko readback sha256 9ff6aae48e6c1ae71e7d0b2a65bc39fe96c94981b3cda03d1328c7de20436b49 (matches)
+# OUT k618p224l.dtb: 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc
+#     sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+# copies: /mnt/c/tftproot/ and root@192.168.6.2:/tmp/tftp/ (sha256 verified)
+# p224/p224s ELFs unchanged (md5 7a0efe6b... / 6819bca9...).

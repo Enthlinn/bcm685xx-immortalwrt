@@ -1,0 +1,46 @@
+# p226 (p225s root cause fix: recycle_rings=1 ring34=0; same p225 ko, no ko rebuild)
+# Built 2027-01-01. Base k618p223.elf; DTB k618p223.dtb.
+# Root cause: all p225/p224 C overlays left recycle_rings=0 (default), so after
+# ~1.7M CPU-rx frames in p225s storm the feed/recycle path exhausted and CPU-bound
+# SFP/ARP/ICMP frames stopped (IRQ36 0, m3sfp0 0). Same class as p192/p194;
+# p194 proved recycle_rings=1 (with ring34=0) stable 10 min. p226/p226s only add
+# recycle_rings=1 ring34=0 to p225/p225s overlays.
+
+## 1. Sources (unchanged p225 ko)
+port/xrdp/xrdp_m3_probe_main.c  sha256=a2b77d3857b5b8bd55f0949aeb331f3cfdfdb41bf663d6a0f853184a73a1b545 (version m3-2027-01-01-p225)
+port/xrdp/xrdp_m3_probe.p225.ko 1871296 B md5=31f88272238a2dbd8174caa6e4094ce0 sha256=89366d7b77ba9c05311201420cbab8c8135c6b3e95e997aadaa8c07036d582de
+p226_build.py sha256=42610b173b458bbb468150a1e578fb55d759e4d4a4d31759344e673b8c2f0259 (run log: p226-build.log)
+p226_overlay/etc/modules.d/60-xrdp-m3 961 B sha256=0b21e78f236b9ccd54754e26ae2db6e70cf4f3176cf6aec7da65e06bddd7fa6f
+p226s_overlay/etc/modules.d/60-xrdp-m3 894 B sha256=4824bdac9854527cbe1e41abb3b773da3a0b62604093818c6a07ac826aee60b7
+  p226  = p225_overlay  + " sfp_dp_diag=1 recycle_rings=1 ring34=0 arl_learn=1" (only diff: recycle_rings=1 ring34=0)
+  p226s = p225s_overlay + same diff (lan_only=1 sfp_bridge_hash=1 sfp_arl_en=1)
+
+## 2. Repack (port/owrt-test/p226_build.py)
+base: port/owrt-test/k618p223.elf 43,425,800 B
+  sha256=c8470105fc1c9bed3332a90c0bcd7e8fadd08081a2679b633f1f05d4a910ffa4
+  raw=28,976,852 padded=28,977,152 slack=2,593,284
+base DTB: port/owrt-test/k618p223.dtb 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc
+  sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+
+### k618p226.elf (+ k618p226.dtb)
+  ELF: 43,425,800 B md5=8a8b390082b49012fead98a1ab2ae122
+       sha256=f06e3ccca9d08d4698f80a9702c0c09061c894b0dc3540eade4bfc343ee7af0c
+  DTB: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc
+       sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  raw=28,977,684 padded=28,978,176 slack=2,592,260
+  overlay sha256=0b21e78f...; embedded p225 ko readback 1,871,296 B sha256=89366d7b... (OK)
+
+### k618p226s.elf (+ k618p226s.dtb)
+  ELF: 43,425,800 B md5=91b3f9974a94f78e5b19bb3ec9f8c2f3
+       sha256=22277a8f5b206bac60eec1a2e3f8520c4d6d47a2b9bc3339b18ada71fcdc7d9f
+  DTB: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc
+       sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  raw=28,977,616 padded=28,977,664 slack=2,592,772
+  overlay sha256=4824bdac...; embedded p225 ko readback 1,871,296 B sha256=89366d7b... (OK)
+
+## 3. Copy verification
+/mnt/c/tftproot/k618p226.elf  sha256=f06e3ccc...ee7af0c
+/mnt/c/tftproot/k618p226.dtb  sha256=910816d4...0b7929c5
+/mnt/c/tftproot/k618p226s.elf sha256=22277a8f...fcdc7d9f
+/mnt/c/tftproot/k618p226s.dtb sha256=910816d4...0b7929c5
+root@192.168.6.2:/tmp/tftp/ same sha256 verified.

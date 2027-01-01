@@ -1,0 +1,4 @@
+# BGW320 M8 C1 p222c0 rollback: same p222 ko, CPU bridge only (no ARL learn/aging,
+# no dynamic bridge sync/FDB sync; keep bridge_iso_map=0x3f as p206c0 because
+# isolation map 0 was a blackhole in p206b0).
+xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1 sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=0 arl_age_sec=300 bridge_iso_map=0x3f bridge_hash=1 bridge_lan_only=0 arl_bridge_sync=0 arl_fdb_sync=0 def_flow=1 def_flow_action=2 def_flow_mode=0 def_flow_sel=295 ffc=0 tx_qos_map=1 e5_enable=0 e5_cpu_redirect=0

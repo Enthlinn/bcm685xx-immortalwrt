@@ -1,0 +1,77 @@
+p218 build record (2027-01-01, M2/E5 TCAM diagnostics: full PD/scratch dump,
+TCAM action/trap/counter, force_ic)
+==================================================================================
+Source: /home/enthlinn/BGW320/port/xrdp/xrdp_m3_probe_main.c
+  version: m3-2027-01-01-p218 (XRD_M3_VERSION line 108)
+  main.c sha256: 5687032cbcfee98c9263794e0bae511f9c7b3fb7bb282e5e16be3f6e97e7db2f
+
+Kernel module build (p218, incremental over p217):
+  export PATH=/home/enthlinn/BGW320/immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin:$PATH
+  K=/home/enthlinn/BGW320/immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69
+  make -C $K M=/home/enthlinn/BGW320/port/xrdp MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules
+  log: logs/p218-m3-build.log sha256 f19cca6678209ce0dd6681928d3fa9f59b826317e094fbb94bab410db15ea53b
+  RC=0; xrdp_m3_probe_main.c warning=0/error=0 (only vendor bdmf/access_macros warnings + modpost MODULE_DESCRIPTION)
+  nm -u: 154 symbols (same p213..p217 baseline)
+  unstripped: port/xrdp/m3-build/xrdp_m3_probe.ko 7245720 B
+    md5 225cea3e0c7ef1383a89829297253e8e
+    sha256 03b60525b608426ccf8570a470240699e38f9594b0c62427a5b17bc5d23a5bea
+
+Strip:
+  cp port/xrdp/m3-build/xrdp_m3_probe.ko port/xrdp/xrdp_m3_probe.p218.ko
+  aarch64-openwrt-linux-musl-strip --strip-debug port/xrdp/xrdp_m3_probe.p218.ko
+  stripped p218 ko: port/xrdp/xrdp_m3_probe.p218.ko 1838376 B
+    md5 d2d5f4a8a7ff4ae50331ae82f9ca9c0d
+    sha256 f607bd7a15253a059438d565405184e592a2184862f75df6e6a05d5594388609
+
+p218 changes (line numbers in main.c after final edit):
+  - includes: rdp_drv_cntr.h (98), rdp_drv_tcam.h (99)
+  - version: 108 -> m3-2027-01-01-p218
+  - new param: e5_tcam_trap (charp, 0644, default "flow") at 509-511;
+    accepts flow/oam/omci/mcast/bcast/igmp/icmpv6/mac_trap_0 or 0..7 (3-bit field)
+  - cfg: trap_reason field in struct xrdp_m3_p217_cfg (942); rule state stores
+    tag/cntr_id/cntr_alloc/cntr_rd_rc/cntr_vals[6]/del readback/cntr_del_vals[6]
+    (964-987); parse_reason/name helpers (992/1007); defaults parse trap (1029);
+    validate trap<=7, match<=5 (1052..)
+  - match/field_mask: 4=ethertype-only (wild=1 fallback; mask=0 is rejected by
+    rdd_tcam_rule_add), 5=ethertype+ingress_port
+  - tcam_flow_add (1138): ictx.trap_reason=c->trap_reason; alloc counter, read via
+    drv_cntr_counter_read(TCAM_IPTV_DEF_CNTR_GROUP_ID, cntr, cvals[6]), log cntr
+    and trap/action; free counter on add/drv failure; save cntr snapshot on state
+  - tcam_flow_del (1341): read counter before delete, dealloc on successful
+    delete, log add/del readback
+  - tcam_flow_format (1383): prints defaults + env line (SYS_CONF core4 byte5,
+    force_ic, drv_tcam_keysize_get keysize) + last rule trap/counter readback
+  - new read-only debugfs tcam_cnt (0444): p218 tcam_cnt_format at 1457, read
+    handler 6115, file created at 6242; prints last rule counter add/del/live
+    read and core4 SYS_CONF byte5/force_ic
+  - force_ic core4 read helper at 4069 (reuses SYS_CONF @0x82300000+0x1b68)
+  - e5_dump_pb detail enhanced (4692): full PD 512B in four 64B hex lines
+    (header/parser/scratch/pd/resolution_results/contexts), scratch_hit from
+    PD+0x110 word bit31, scratch_key[192..223]=PD+192..223 / 32B,
+    scratch_res[256..277]=PD+256..277, ctx[0..127]=PD+384..511; scratch
+    nonzero counts toward `any`; scan/detail select behavior unchanged
+  - tcam_flow parser (5949): trap/trap_reason=, wild=1/bare wild -> match=4,
+    action=forward|host|drop already supported, other knobs preserved
+  - debugfs ready line includes tcam_cnt(ro)
+
+p218 repack (base k618p217.elf sha256 debb56c2...62b2; DTB k618p217.dtb):
+  python3 port/owrt-test/p218_build.py (log logs/p218-build.log
+  sha256 9f035c036d5c9a8d6b2926873a698fdfbadf5d32710e87473a98ebdcd2e5793c;
+  refuses overwrite; readback verifies retained entries, embedded p218 ko sha
+  f607bd7a..., 60-xrdp-m3 and 02_network; base untouched)
+  p218_build.py sha256: b3836d3d9dc9cdae8977fc86f3a238d90090656f33dbb73d9de0e3d150d0a706
+  p218/p218f embed identical stripped p218 ko; DTB all = k618p217.dtb.
+  p218 overlay = p217 params + e5_force_ic=0 e5_tcam_trap=flow (+ p218 defaults).
+  p218f overlay = same with e5_force_ic=1.
+
+  tag    overlay sha256 (60-xrdp-m3)               ELF md5                           ELF sha256
+  p218   e272d56d4724b09a58be53a8f36f32def991e3ee5993b5b1d8d6e8943145d588  9e3ca03f5435d329cbe2540946ca0677  c42cf54ed0356bdfd7dcdf8053352ea129ae2bfabc4a62a0b5bf668e1275aefd
+  p218f  aa6d0a7a5d440f0038c18b14c9a1c52b8d146b6132db98ecfe86734de8989974  44e118ebdb6054465b6fa1c9a2bc1236  b1b6e10535bc957ce9128cf1dd806a367a9bb66597ec731f769ab2a0e9eb96a6
+
+  All ELF size 43425800 B; DTB size 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc
+  sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5.
+  raw/padded/slack: 28945148 / 28945408 / 2625028 (all variants).
+  Embedded ko readback: 1838376 B sha256 f607bd7a15253a059438d565405184e592a2184862f75df6e6a05d5594388609.
+  Copied to /mnt/c/tftproot and root@192.168.6.2:/tmp/tftp/ (sha256 verified).
+
+No board test, no commit, no eMMC. p216/p217 ELF untouched.

@@ -1409,3 +1409,651 @@ pd 位于 +320..335 = `RDD_PROCESSING_RX_DESCRIPTOR_DTS`（`rdd_data_structures_
 - `vendor/crysister/.../runner/rnr-asm.py:440-462`（ins/ext 位宽语义）、`:87/312/1101`（jmp/jmp.0）
 - `port/xrdp/gen-src/rdp_subsystem/data_path_init.c:1308-1343,1395-1435`（dispatcher_reorder_viq_init / viq 表）
 - `port/xrdp/gen-src/rdp_subsystem/rdp_drv_dis_reor.h:62-96`、`rdp_drv_dis_reor.c:149-175`
+
+
+## 19. p217 方向：`force_ic_ip_flow=1` → TCAM/rule-based 路径（静态逆向，对照 p214/p215 失败）
+
+> 记号：**已验证**=直接来自本仓源码或 `/tmp/fw4.new.dis` 字节；**推断(U)**=未证实，需 p217 板测/读回。
+> p214/p215 全部失败（hit=30 @~17s、0 出口、0 trap、无 Oops）说明：NATC 命中路径经 `0x2674` gate 判定 `results[2][15:8]!=1` 后进入 `0x2380→0x23a8→0x23ac→0x263c` 链，该链不产生 BBH_TX 出口。本节转向 fw4 的另一条入口：`FORCE_IC_IP_FLOW=1` 时 runtimer 跳过 `0x29b4` NATC 查表，走 `0x2cb8` 的 TCAM(IP_FLOW) 查表。
+
+### 19.1 路径入口与表选择（已验证）
+- `0x18a4 ld.b r8,[0x1b6d]`（`RDD_FORCE_IC_IP_FLOW`，`rdd_data_structures_auto.h:6566-6579` 为整字节，全核 `rdd_data_structures_auto.c:3978-3997` = `0x1b6d`）；`0x18ac cbnz r8,0x18bc`。
+- `0x18a8 movi r23,0x1ae0`（默认 DS）；`0x18bc jmp 0x2cb8`，其 2 个延迟槽：`0x18c0 ins r23,r12,1,26,4`（`r23 = 0x1ae0 | ((r12>>26)&1)<<4` → DS 用 `0x1ae0`，US 用 `0x1af0`）、`0x18c4 movi.lo r24,0x18b0`。
+- `0x1ae0/0x1af0` = `RDD_TCAM_IC_CFG_TABLE` 的 16 字节项：表基址 `0x1aa0`（`rdd_data_structures_auto.c:3912-3931`，`IMAGE_4_TCAM_IC_CFG_TABLE_ADDRESS=0x1aa0` `rdd_runner_defs_auto.h:1046`）；索引：0 `0x1aa0` FLOW_DS、1 `0x1ab0` FLOW_US、2 `0x1ac0` QOS_DS、3 `0x1ad0` QOS_US、**4 `0x1ae0` IP_FLOW_DS、5 `0x1af0` IP_FLOW_US**（`rdd_data_structures_auto.h:8618-8628`）。所以 `0x2cb8` 路径查的是 **`TCAM_IC_MODULE_IP_FLOW_DS/US`**（不是 `FLOW_US/DS`，后者对应 `RDPA_IC_TYPE_FLOW`；`rdpa_ingress_class_ex.c:86-110`）。
+- 进入前 `0x1880/0x1884 st.w r0,[r16+356]/[r16+380]` 清零 `results[1]` 与 `results[7]`。
+
+### 19.2 `0x2cb8–0x2e20` 循环逐句（已验证）
+`r23` = cfg 项（IP_FLOW_DS/US）；`r16` = packet buffer；`r12` = PD W2（`0x17e4` 载入，bit26 = 方向位，推断 US/DS 位，U）。
+```
+2cb8 movi r28,0x2380        ; DMEM 0x2380：命令槽→字段表（内容 U）
+2cbc ld.h r22,[r23+4]       ; cfg.cmd_table（TCAM 命令流偏移/指针）
+2cc0 ld.h r14,[r23+6]       ; cfg.scratch_offset（包内 TCAM key 区偏移，64B 对齐）
+2cc8 ld.w r27,[r22]         ; 首命令字
+2ccc ext  r26,r27,5,15,0    ; 命令字段号 = word[19:15]
+2cd0 adds r20,r14,r16       ; r20 = key 区（packet+scratch_offset）
+2cd8 addis r19,r20,0x40     ; r19 = 结果区（key 区+64）
+2cdc addis r22,r22,0x4      ; 下一条命令
+2ce0 ld.h r15,[r28+r26*2]   ; 该字段 key 长度/掩码（U）
+2ce8 ld.w r27,[r22]         ; 下一命令字
+2cec ins  r21,r14,8,24,0    ; r21(本用 r16) 低位取 r14 高 8 位
+2cf0 op=0x08 rA=r10 rB=r14  ; 未定义原语（U）
+2cf4 ins  r29,r14,6,0,0     ; r29 = scratch 内 6 位偏移（64B 内）
+2cf8 ext  r26,r27,5,15,0
+2cfc ld.h r15,[r23+8]       ; cfg.key_size（drv_tcam_keysize_get；256-bit 模式默认 32）
+2d04 tcam_lkp.sync r20,r19,r15 ; 查表：key@r20、结果@r19、key 长 r15
+2d08 st.b r14,[r29]
+2d10 ld.h r20,[r23+0]       ; cfg.res_offset（=380=results[7]）
+2d14 ld.h r21,[r23+2]       ; cfg.context_offset（=496=flow[112]）
+2d18 ld.w r22,[r23+12]      ; cfg.classification_result（invert_match 时 0x80000000，否则 0）
+2d1c ld.w r23,[r19+16]      ; TCAM 结果 word4
+2d20 ld.d r14,[r19]         ; TCAM 结果 context word0-1（16B rule context）
+2d24 adds r21,r21,r16       ; r21 = packet+496
+2d28 andis r0,r23,0x80000000
+2d2c xors r22,r23,r22       ; results[7] = classification_result ^ hit_bits
+2d30 st.d r14,[r21]         ; 写 flow[112..119]（tcam_ip_flow_result）
+2d34 ld.d r14,[r19+8]
+2d38 op=0x04 rA=r8 rB=r0    ; 此处 r8=1（自 0x18a4 载入后未改），语义 U
+2d3c st.w r22,[r16+r20]     ; 写 results[7] 命中字（bit31=hit）
+2d40 st.d r14,[r21+8]       ; 写 flow[120..127]
+2d44 jmp  0x2cdc (2ds: 2d48 ld.b [r21], 2d4c st.b [r29])
+```
+- 随后 `0x2d4c–0x2e20` 为 1/2/4/8/16 字节长度变体（`ld.* [r21] → st.* [r29]` 紧邻 `jmp 0x2cdc`），`0x2d94 movi r30,0x12`、`0x2d9c jmp 0x2dc4` 等是命令流子程序（U）。
+- **表/键布局**：`rdd_tcam_rule_add`（`rdd_tcam_ic.c:901-990`）把 `table_id` 写进 `key[key_size-1]`/`mask[key_size-1]`（`:373-374`），TCAM 硬件以 key 末字节选表；`tcam_lkp.sync` 的返回结果位于 key 区 +0x40（r19），word4 的 bit31 为命中标志位。
+- **`0x2d38 op=0x04 rA=r8` 结论**：此时 r8 不是地址而是 `force_ic_ip_flow=1`，所以 `op=0x04` 不可能是"跳转到 r8"；它在 fw4 中出现 81 次，紧跟 `op=0x13/0x08/0xb5/0xa1` 等未定义原语或在 dispatcher `0x1e20`（r8=handler 地址）之后，**语义未确认(U)**，不得用它推断控制流；本路径的控制流仅由 `0x2cdc..0x2d44` 的 `jmp` 与未验证原语决定。
+- **循环退出条件**：`0x2d44 jmp 0x2cdc` 无条件回跳；静态未见对 `r27`/命令终止符的比较，退出依赖 TCAM 命令流终止符/`op=0x08` 语义（**U**，需 p217 读回 cmd_table 或动态 trace 验证）。
+
+### 19.3 模板 `0x1ae0` 的期望值（由 RDD 初始化推得，非实机读）
+`rdd_init.c:1156-1185` 注册 `tcam_ic_ip_flow_ds_module`/`us`：
+- `res_offset = offsetof(classification_results) + CLASSIFICATION_RESULT_INDEX_BRIDGE_OR_TCAM_IC_IP_FLOW*4 = 352 + 7*4 = 380 = 0x017c`（LE 字节 `7c 01`）。
+- `context_offset = offsetof(classification_contexts_list) + offsetof(RDD_FLOW_BASED_CONTEXT_DTS, tcam_ip_flow_result) = 384 + 112 = 496 = 0x01f0`（LE `f0 01`）。
+- `scratch_offset = offsetof(scratch) + TCAM_IC_SCRATCH_KEY_OFFSET`（`184 + const`，须 64B 对齐，`rdd_tcam_ic.c:346`）。
+- `key_size` 由 `drv_tcam_keysize_get` 写入（`rdd_tcam_ic.c:352`），`rdd_tcam_module_init` 先 `drv_tcam_mode_set(RDP_TCAM_KEY_256)`（`:761`）→ 期望 32。
+- `classification_result`：`rdd_tcam_ic.c:865-869` invert_match 时 0x80000000，否则 0。
+- `cmd_table`（+4）由 `rdd_tcam_table_create/_rdd_tcam_build_cmd_table` 写入（U 具体值，p217 读 `0x1aa0–0x1b00` 回即可）。
+- `RDD_TCAM_IC_CFG_DTS` 布局（16B）：res_offset(+0,u16)、context_offset(+2,u16)、cmd_table(+4,u16)、scratch_offset(+6,u16)、key_size(+8,u16)、reserved(+10,u16)、classification_result(+12,u32)（`rdd_data_structures_auto.h:6426-6494`）。
+- p213/p216 的 `rnr_dmem` 窗口尚未覆盖 `0x1aa0–0x1b00`、`0x2380–0x23c0`。**p217 必须先读这两窗**：若 `[0x1ae0]` 与期望不符（尤其 cmd_table=0 或 key_size≠32），说明 IP_FLOW 表未初始化/模块被跳过，p217 直接判 No-Go。
+
+### 19.4 `0x1e30–0x1ff0` 与 `0x278c`/`0x27e4`/`0x23a8` 路径（已验证）
+- **dispatcher 对 `results[7]`（TCAM IP_FLOW）的分支**（`0x1e8c–0x1ebc`）：`0x1e8c ld.w r30,[r16+380]`；`0x1e98 andis r0,r30,0x80000000`；`0x1e9c beq 0x2674`（未命中→gate）；命中：`0x1e90 ext r28,r30,6,0,0`（rule 索引=r30[5:0]）、`0x1e94 shli r8,r28,3`、`0x1ea0 bset r30,30,+101`、`0x1ea4 ld.w r8,[r4+r8]`、`0x1ea8 ors r14,r28,r1`、`0x1eac bset.1 r8,27,+7`、`0x1eb0 ins r12,r14,9,0,18`（r12[26:18]=rule）、`0x1eb4 st.h r14,[r16+342]`、`0x1eb8 st.b r0,[0x1bef]`、`0x1ebc jmp 0x149c`。
+- **`rule_based_resolution_invoke_bridge_ds` = `0x1ed4`**（`:1ed4 jmp.0 0x1ed8`）：`0x1ed8 ld.h r14,[r16+348]`；`0x1edc ld.w r30,[r16+380]`；`0x1ee0 andis r0,r30,0x80000000`；`0x1ee4 beq 0x1f10`；命中：`0x1ee8 ext r28,r30,6,0,0`；`0x1eec bset r14,11,+22`；`0x1ef0 bset.1 r30,30,+81`；`0x1ef4 ors r15,r28,r1`；`0x1ef8 op=0x0a`(U)；`0x1efc st.h r15,[r16+342]`；`0x1f00 ins r12,r15,9,0,18`；`0x1f04 jmp 0x1660`（2ds）。未命中：`0x1f10 ext r15,r30,8,8,0`；`0x1f14 cmpi r15,0x3`；`0x1f18 bne 0x2674`；否则 `0x1f1c..0x1f38` 组 r20/r21/r18 后 `jmp 0x1fd8`（2ds）。
+- **`0x1660–0x173c`（命中后公共 rule-based 处理）**：`0x1660 ld.h r19,[r16+32]`（parser 字段区，offset 32 起）、`0x1664 ins r19,r15,12,0,0`、`0x1668 op=0x04`、`0x166c st.h r19,[r16+32]`、`0x1670 st.h r19,[r16+136]`、`0x1674..0x1698` 改 L2/ethernet 相关（`movi r14,0x01a6`、`cmpi r15,0x2e`、`st.h [r14]` 等）、`0x169c..0x1718` 计算并最终 `0x1714 st.b r18,[r16+346]`、`0x1718 jmp.1 0x23a8`。**即 rule-based 命中后通常落到 `0x23a8`（释放/回收链），而不是直接发帧**——若规则上下文设置不满足（例如 `flow_based_forward`/context 与 L2 头/parser 不匹配），同样可能只释放不发。
+- **`0x278c` 的归属与去向**：`0x278c cmpi r20,0x23; 0x2790 beq 0x28ec`；`0x2794–0x27c8` 从 `[r16+336]`（resolution_context[0]）与 `[r9+2*idx]` 计算 `r10/r12`、`cmpi r20,0x37`、`0x27c8` 后 `0x27d0 jmp 0x2638`（2ds：`0x27d4 movi r14,0x010c`、`0x27d8 ins r10,r14,9,0,7` → **r10[15:7]=0x10c**）。→ `0x278c` 是 **egress 提交入口**（汇入 `0x2638` 公共尾），不是 trap；trap 路径是各 handler 里 `bb_msg cmd=1 b14=0` 到 host BB（如 `0x01a8/0x0594/0x05d4/0x0678/0x106c`）。
+- **`0x27d4/0x27dc`（`r19<0x40` 分支）**：`0x2620 cmpi r19,0x40; 0x2624 bmi 0x27dc`；`0x27dc jmp.1 0x2628`。它只把 `r10[15:7]` 预置 `0x10c` 后直接跳到 `0x2628`（跳过 `0x2638`），**最终仍进 `0x2628–0x2658` 尾**。p214/p215 的 60B 帧属此分支（`r19` = 长度类值），它不改变"是否发送"，只改 queue 字段 → **H-B(l2_size)/帧长不是失败原因**（与 p215 实测一致）。
+- **`0x27e4–0x2888`（`[r16+344]` bit15=1 时）**：从 `[r16+443]/[r16+440]/[r16+403]`、`0x12fc` 表、`0x1610` 表计算，输出改写 `r10/r11/r12` 后 `0x286c/0x2888 jmp 0x2638`（仍汇入尾）。
+- **`0x2380→0x23a8→0x23ac`**：`0x2380 ld.w r14,[r16+328]`；`0x2388 ext r8,r14,9,18,0`；`0x238c shli r15,r8,1`；`0x2390 bclr r14,26,+5`；`0x239c ext r8,r8,8,0,0`；`0x23a4 bclr.2 r8,8,+4`；`0x23a8 ext r8,r11,10,22,0`；`0x23ac ld.b r17,[r16+336]`；`0x23b4 bclr.2 r17,7,+8`（bit7=0→`0x23d4`）；`0x23b8 ins r17,r0,1,0,7`；`0x23bc movi r14,0x30`；`0x23c0 movi r18,0`；`0x23c4 ext r15,r11,7,14,0`；`0x23c8 subs r19,r15,r1`；`0x23cc bb_msg r0,r14,r18,b14=0,b13=1,cmd=0x07`（**BB 0x30=SBPM 释放**）；`0x23d0 movi r18,0x1e`；`0x23d4 call 0x0140`；`0x23d8 st.b r17,[r16+336]`；`0x23e0 jmp 0x263c`。→ **`0x23a8` 是"回收原包 + 汇入公共尾"**（若 r17 bit7=0 直接跳 `0x23d4` 后仍 `jmp 0x263c`）；不是直接丢包终止。
+- **公共尾自循环**：`0x263c movi r14,0x0012`；`0x2640 ins r14,r9,8,0,6`；`0x2644 bb_msg r0,r14,r0,cmd=0x09`；`0x2648 ins r14,r8,10,0,6`；`0x264c ctx_sleep 0x17e4,7`；`0x2650 bb_msg r12,r14,r10,b14=1,b13=0,cmd=0x08`；`0x2654 NOP(0xfc000000)`；`0x2658 jmp 0x23ac` → `0x23ac..0x23e0 jmp 0x263c` 回尾。`ctx_sleep` 恢复点= `0x17e4`（每包 wakeup 入口，重新载入 PD），所以尾更像"每包一次提交"而非死循环（**U**：`ctx_sleep` 的 2 个延迟槽是否执行 `0x2650`/`0x2658` 需动态确认）。
+
+### 19.5 公共尾 msg0/msg1/msg2 逐位映射（已验证指令，语义 U 处标注）
+- **msg0 = r12**：来源 = `0x17e4 ld.d r12,[r16+328]`（PD W2:W3，与 6856 `fp_tx_emit` 用 PD W2 构造 TX 字同源）。写点：`0x1dd8 ins r12,r8,8,0,18`（`r8=[r16+442]` → `[25:18]=flow[58]` 字节）、`0x2604 ins r12,r1,1,0,30`（**bit30=r1[0]**）、`0x1eb0/0x1f00 ins r12,r14/r15,9,0,18`（rule 路径 [26:18]=rule）。`[17:0]` **不是**由 flow 路径写入，而是 PD W2 的低 18 位原样带入（r12 从 `0x17e4` 开始即如此）；`0x1d28 bset r12,26`（U 条件）仅在特定分支设置 bit26。→ **host 无法控制 msg0 低 18 位与 bit26/bit30**（除非改 handler/上游分支）。
+- **msg1 = r14**：`0x263c movi r14,0x12` → `0x2640 ins r14,r9,8,0,6` → `0x2648 ins r14,r8,10,0,6` 覆盖 → `r14 = 0x12 | (r8[9:0] << 6)`；`0x2630 ext r8,r11,10,22,0` 即 `r8[9:0]=r11[31:22]`。**r9 的赋点**：在 `0x23d0 movi r18,0x1e` 之外，`r9` 在 `0x263c–0x2650` 邻域无写点（其值来自上游；`0x27d0` 路径/`0x2380` 路径均不写 r9）→ **r9 来源 U**（需动态 trace 或看 `0x0140` call/op 影响）。`r11` 来自 `0x17e4` 的 PD W1（`0x17e8 ld.d r10,[r16+320]` 后 `0x17ec addis r11,4`），`0x2628 ins r11,r19,14,0,0` 改写其 [13:0]=长度类值，`0x2638 subis r11,4`。→ msg1 高 10 位 = PD W1/`r11` 高位（similar to 6856 reorder `serial<<6`），host 无直接控制点。
+- **msg2 = r10**：`0x1dd0 ins r10,r8,9,0,7`（`r8=[r16+408]` → `r10[15:7]=contexts[24]=queue`）；`0x27c4 ins r10,r0,1,0,22`（清 bit22）；`0x27d8 ins r10,r14(0x10c),9,0,7`（小包路径覆盖 queue=0x10c）。**bit27**：只有 `0x03a0` 块 `0x03a0 oris r10,0x08000000` 设置过（那是 `0x03a0–0x03e4` 的另一条 cmd=8 发送，来源不同）；`0x2650` 尾、`0x0720`（r10 来自 `0x0660` 附近）、`0x0838`（r10 来自 `0x0814 ld.d r10,[r16+320]`=PD W0）均 **未显式置 bit27** → **bit27 不是所有 cmd=8 的必需位**（对 0x2650 尾不成立为必因）。
+- 6856 对照（clean-room，仅 ISA/BB 语义参考）：`rnr_natc_fastpath.S:325-343 rx_dsptchr_done` 发 `bb_msg dest=0x12|serial<<6` 的 `cmd=0x09` 后 `ctx_sleep`、延迟槽 `cmd=0x08`（b14=1），与 fw4 `0x263c–0x2650` 结构一致；6856 的 `cmd=1 b14=1` 才是 BBH_TX 发送（`rnr_natc_fastpath.S:374`），**fw4 全文件无一处 `cmd=1 b14=1`**（9 处 cmd=8 b14=1；cmd=1 b14=0 均指向 FPM/SBPM 控制目标）→ fw4 的"出帧"只能是 cmd=8 的 reorder 完成被 BBH 当作 TX 完成/或经 ring 提交；该假设与前 8 轮无出口矛盾，故 **fw4 出帧可能还依赖 `0x23ac..0x23e0`/`0x0140` 的 BB 提交**（U）。
+
+### 19.6 前置条件清单（对应问题 3）
+1. `0x25a0–0x25b4`：`r18=[r16+342]`（flow idx，由 dispatcher 写）、`r8=[r16+304]`、`r15=[0x2200+r18]`，`bclr r15,7,-114→0x23ec` 若 TX_FLOW[idx] valid=0 直接丢。→ 必须 valid=1（p214-A idx1 已过此门）。
+2. `0x25c0–0x2620` 长度/偏移计算：`r20=r11[13:0]`（长度）、`r15=0x6e`；`cmp r20,r15; ble.1` 超过 110B 走 `0x25cc subis r19,r23,0x12` 分支；`r19` 经 `r23`（`[r16+~]`）、`r8` 算出后用于 `dma_wr` 长度与 `0x2620 cmpi r19,0x40`。p214/p215 的 60B 帧走 `r19<0x40` → `0x27dc→0x2628`（只设 queue=0x10c）。
+3. `0x2608 ins r16,r0,8,0,0`：把 r16 低 8 位清 0；**不改上 24 位**，因 buffer 256B 对齐故等价 no-op；不会改坏 r16（**已验证**）。
+4. `0x2614 ld.h r14,[r16+344]`；`0x261c bset r14,15,+114` → 若 `[r16+344]` bit15=1 跳 `0x27e4`（重写 r10/r11/r12 后仍汇入 `0x2638`）；p215 未测该位，**U 是否为 0**。
+5. `0x1bf9`（`CPU_REDIRECT_MODE`，`rdd_runner_defs_auto.h:1129-1130`、`rdd_data_structures_auto.h:8585-8593` NONE=0/ALL=1/FLOW=2）：`0x262c ld.b r15,[0x1bf9]`；`0x2634 cbnz r15,0x2744` → 非 0 时走 `0x2744`（`0x2744 ld.w r14,[r16+336]`、`0x2748 op=0x13`、`0x274c subis r11,4`、`0x2750 bclr r14,30,-69`→若 bit30=0 跳 `0x278c`，否则 `0x2754 jmp 0x278c`）。**p215 的 C1/C2（redirect=1/2）已测且仍无出口** → `0x2744` 路径亦失败（与 `[r16+336]` bit30 已置有关？`0x0c38 ins r22,r1,1,0,30` 设置该位）。
+6. `0x1bf7`（`IC_DEBUG_COUNTER_MODE`，`rdd_runner_defs_auto.h:1131`）：`0x1e30 ld.b r8,[0x1bf7]`；非 0 时 `0x1e3c ld.w r8,[r16+504]`、`0x1e40 ext r8,r8,11,21,0`、`0x1e44 op=0x50 rA=r1 rB=r8`；p213 读 0x1bf7=0，故默认跳过。
+7. `0x1bef`：dispatcher 命中路径 `0x1e7c/0x1eb8 st.b r0,[0x1bef]` 清零（U 含义）。
+
+### 19.7 M8 能否用 TCAM IP_FLOW IC 规则做 L3 转发（回答 4）
+- **可以配置，机制已验证**：`rdpa_ingress_class_ex.c:86-110` 的 `RDPA_IC_TYPE_GENERIC_FILTER → TCAM_IC_MODULE_IP_FLOW_US/DS`；`rdpa_ingress_class.c:658-661`（XRDP）在 generic_filter flow add 后把 `RDD_FORCE_IC_IP_FLOW_ADDRESS_ARR` 写 1；`xx` fw4 0x18a4/0x18bc 检查该字节并进 `0x2cb8` IP_FLOW_DS/US 查表；`0x1e8c/0x1edc` 用 `results[7]` 的 bit31 与 index 进入 rule-based 流程，rule context 从 `flow[112..127]`（`context_offset=496`）读取。
+- **context 组成（已验证）**：`rdd_tcam_ic_result_entry_compose`→`rdd_ic_result_entry_compose`（`rdd_ic_common.c:36-110`）：`context_entry.queue=priority`；`to_lan=ctx->to_lan`；`flow_or_port = to_lan ? egress_port : tx_flow`；`rule=index`（ct_idx/`xrdp_m3_tcam_add_rule` 的 `ct_idx`）；`flow_based_forward=(forw_mode==rdpa_forwarding_mode_flow)`；`no_fwd/no_fwd_action/trap_reason` 由 `action` 决定（forward→no_fwd=0；host→no_fwd=1,no_fwd_action=1；drop/none→no_fwd=1,no_fwd_action=0）；`pbt_to_q/tc_to_q` 等音乐。`rdd_ic_context_t` 的 `egress_port` 是 **vport**（`rdpa_ingress_class_ex.c:613 result->egress_port = rdpa_port_rdpa_if_to_vport(...)`、`:729` 反变换）→ M8 写 `to_lan=1, egress_port=<LAN vport>`、`forw_mode=rdpa_forwarding_mode_flow`、`priority=<queue>`（与 `rdd_qos_mapper`/TC 要求一致）。
+- **M8 现有写规则的差异**：`xrdp_m3_tcam_add_rule`（`xrdp_m3_probe_main.c:664-760`）只写 `TCAM_IC_MODULE_FLOW_US`，且 `ictx.action=rdpa_forward_action_host`、`trap_reason=rdpa_cpu_rx_reason_flow`、`forw_mode=rdpa_forwarding_mode_pkt` → 这是 **US FLOW trap**，不是 IP_FLOW forward；且当前只在 `tcam_trap=1/2` 下调用（默认 `tcam_trap=0`，`:311-316,14321`）。p217 需要新增：`table_id=TCAM_IC_MODULE_IP_FLOW_US`（LAN 入口方向，US）或 `_DS`（按 `r12` bit26 方向，**U** 哪个方向位实际为 0/1，建议两条都装或先 US）、`action=rdpa_forward_action_forward`、`forw_mode=rdpa_forwarding_mode_flow`、`to_lan`/`egress_port`（或 `to_lan=0, tx_flow=<WAN tx_flow>`）、`priority`/`qos_method`，`policer=-1`，`cntr_id` 可选。
+- **关键风险/未知**：rule-based 命中后 fw4 走 `0x1ea0→0x149c` 或 `0x1ed4→0x1660`，其多处 `jmp 0x23a8`（回收链）与 `op=0x04/0x08/0x13/0x50/0x0a` 未定义原语；`0x1660..0x173c` 最终 `0x1718 jmp 0x23a8` → 未必直接出帧。**p217 有可能仍无出口**（U）。因此 Go/No-Go 建议并列"先 L2 硬件桥接"（p206 已验证出帧）为兜底。
+- **M8 host M8 sysconf 位**：`RDD_FORCE_IC_IP_FLOW_DTS` 是整字节（`rdd_data_structures_auto.h:6566-6579`），在 SYS_CONF 区 `0x1b68+5=0x1b6d`（`RDD_FORCE_IC_IP_FLOW_ADDRESS_ARR` 全核同址 `0x1b6d`，`rdd_data_structures_auto.c:3978-3997`）。M8 用 `xrdp_m3_sysconf_bases[12]`（`xrdp_m3_probe_main.c:2765-2781`）+ `xrdp_m3_apply_ffc`（`:13612-13655`）写 `bases[i]+0x1b68`；新增 `xrdp_m3_apply_force_ic` 对 12 个基址 `writeb(1, p+5)` 并读回即可（p217-0 先加）。**注意**：现有诊断打印 `xrdp_m3_probe_main.c:13664` 把 `force_ic_ip_flow` 读成 `(readb(p+5)>>5)&1`（位5），与整字节定义不符，p217 日志应以 `readb(p+5)!=0` 为准（小 bug，顺手修/知悉）。
+
+### 19.8 p217 规格（可直接交 dp3b；只改文档不改代码，以下为建议）
+- **P217-0（debugfs/读回，零风险）**：`rnr_dmem` 读 `0x1aa0–0x1b00`（TCAM IC cfg，含 0x1ae0/0x1af0 的 res/context/cmd_table/scratch/key_size）与 `0x2380–0x23c0`（命令槽表），以及 `rnr_dmem 0x1bf4/0x1bf7/0x1bf9`。判据：`[0x1ae0]` 符合 §19.3 期望；若 `cmd_table==0` 或 key_size≠32 → 表未建，直接 No-Go。
+- **P217-1（force_ic 单独开）**：在现有 E5 设置（NATC 条目在，但 `e5_fill_txf1=0`）基础上打开 `SYS_CONF byte5=1`（全核 0x1b6d，读回日志），发与 p214-A 相同的 60B UDP（LAN→WAN，key 同 p208/p210）。判据：NATC `hit` 不再增长；fw4 走 0x2cb8（可用新 debugfs `e5_dump_ctx` 打印 flow[112..127] 或 BB 计数验证）；因没有 TCAM 规则，`results[7]=0` → 0x1e9c beq 0x2674 → 同前无出口（预期）；用于确认方向与路径进入。
+- **P217-2（TCAM IP_FLOW_US forward 规则）**：在 `xrdp_m3_tcam_add_rule` 增加一种模式（或新组合 `tcam_l3=1`）：
+  - `table_id = TCAM_IC_MODULE_IP_FLOW_US`（先 US；若表未建/方向不符再试 `_DS`）；
+  - key/mask：用 `rdd_tcam_rule_add(table_id, field_mask, gen_indexes, &rkey, &key, &mask)` 生成 256-bit key；`rkey` 匹配测试流（建议先粗匹配 `INGRESS_PORT + ETHER_TYPE(IPv4) + IPV4_PROTO+P`，或同时按 src/dst ip+port；具体 `rdpa_ic_key_t` 字段/掩码枚举见 `rdpa_ic_*` 头文件）；
+  - `ictx`：`action=rdpa_forward_action_forward`、`forw_mode=rdpa_forwarding_mode_flow`、`to_lan=1`、`egress_port=<LAN 目标 vport>`（例如 WAN→LAN 方向目的 LAN 口对应 vport；LAN→WAN 则 `to_lan=0, tx_flow=<wan_flow>`）、`priority=<tc/queue>`（先 0）、`policer=-1`、`trap_reason=rdpa_cpu_rx_reason_flow`（不生效于 forward）、`cntr_id`（`drv_cntr_counter_alloc`）；
+  - `pri`：给较高优先级（如 1）避免被其它规则抢先；`ct_idx`：分配 `rdd_ic_context_index_get` 或沿用现有 `ct_idx`（传入 compose 为 `rule` 字段 = index，fw4 以 r30[5:0] 索引）；
+  - 先加 `xrdp_m3_tcam_lock` 保护，写后 `drv_tcam_rule_lkup/find` 回读校验（仿现有函数）。
+  判据：pktmon 在目标 NIC 看到重写后帧；`m2_reason`/`bbh_cnt`/`tx ring` 计数值增长；`rnr_dmem 0x2a2c`? 否——看 `results[7]`（若可加 debugfs 打印 flow 上下文/BB 计数）。**若命中但 0 出口**：打印 `flow[112..127]` 确认 context 被 TCAM 写入，并转入 P217-3。
+- **P217-3（若 P217-2 仍无出口）**：a) 用 `tcam_l3=1` 试 DS 表/双向；b) 试 `forw_mode=rdpa_forwarding_mode_pkt` + `to_lan=1`（`flow_based_forward=0` 走 packet 模式 marker，可能进入不同 handler）；c) 加 debugfs `e5_flow_ctx_dump` 在 `xrdp_m3` 侧读回 flow 上下文无法直接读 packet buffer（由 BBH 产生）——只能靠驱动内 `m2_*` 计数/新增 `rnr_trace` 或 BBH 计数（p213 已加 `txflow_dump` 类 m2 读），建议 p217 在驱动新增只读 `m2_pkt_ctx` 或用已有 `rnr_trace`。
+- **P217-4（兜底）**：若 TCAM rule-based 仍不出帧，回退 **L2 硬件桥接**（p206 已验证 `tx_qos_map=1` 后 LAN↔LAN 四方向硬件 FWD 出帧）作为"最小可行硬件加速里程碑"。
+
+### 19.9 证据索引（§19 新增）
+- `/tmp/fw4.new.dis`：`0x18a4–0x18c8`（force_ic 分支 + 表选择 + 延迟槽）、`0x2cb8–0x2d4c`（IP_FLOW TCAM 查表循环）、`0x2d4c–0x2e20`（变体拷贝）、`0x1e30–0x1ff0`（results[7]/rule-based 分派与 `0x1ed4`）、`0x1628–0x173c`（rule-based 后处理→`0x23a8`）、`0x278c–0x27dc`（egress 提交入口→`0x2638`）、`0x2380–0x23e0`（回收→`0x263c`）、`0x259c–0x2668`（TX_FLOW 校验 + 公共尾）、`0x0c00–0x0c40`（TRAP handler 检查 `0x1bf9`）。
+- 源码：`port/rdpa-core/rdd/rdd_data_structures_auto.h:6426-6494`（`RDD_TCAM_IC_CFG_DTS`）、`:6566-6579`（`RDD_FORCE_IC_IP_FLOW_DTS`）、`:8585-8593`（CPU redirect mode enum）、`:8618-8628`（tcam table enum）、`:10400-10484`（`RDD_RULE_BASED_CONTEXT_ENTRY_DTS`）；`port/rdpa-core/rdd/rdd_data_structures_auto.c:3912-3931`（cfg 表地址 `0x1aa0`）、`:3978-3997`（`0x1b6d` 全核）、`:4330-4349`（CPU redirect mode 地址）。
+- `port/rdpa-core/rdd/rdd_init.c:1156-1185,1315-1330`（IP_FLOW_DS/US 模块参数与 `rdd_proj_init`）；`port/rdpa-core/rdd/rdd_tcam_ic.c:346,352,373-374,747-771,901-990`（配置写表、key 末字节表 ID、规则添加）；
+- `port/rdpa-core/rdd/rdd_ic_common.c:36-110`（`rdd_ic_result_entry_compose`）；`port/rdpa-core/rdpa/rdpa_ingress_class_ex.c:86-110,613,729`；`port/rdpa-core/rdpa/rdpa_ingress_class.c:658-661,700-702,1429`（force_ic_ip_flow 写点与 SCENARIO）；
+- `port/xrdp/xrdp_m3_probe_main.c:664-760`（`xrdp_m3_tcam_add_rule`）、`:781-848`（tcam_trap/icmp 调用）、`:2765-2817`（sysconf bases / m2_fc 打印）、`:13612-13655`（`xrdp_m3_apply_ffc` 写 0x1b68 byte4/5）、`:14321`（模块参数列表）；
+- `vendor/crysister/bcm685xx-packages/bcm6856-rnr-offload/runner/rnr_natc_fastpath.S:325-343,374`（6856 rx_dsptchr_done/tx 的 bb_msg 语义参照，clean-room，非 stock）。
+- `/tmp/fw4.new.dis` `op=0x04` 共 81 处、`op=0x08` 5 处（`0x0a88/0x0b30/0x1654/0x2cf0/0x3158`）、`op=0x13` 多处：均为未定义原语，相关控制流结论保持 **U**。
+
+---
+
+## 20. p217 板测后追加：force_ic 路径可达性、偏移核对、TCAM 循环与 p218 矩阵（2027-01-01）
+
+> 输入：`docs/plans/M8-hwaccel-p217-results.md` §7（force_ic=1 空表 90 帧 + u/d/p 780 帧 0 出口，r2/r16/r56 恒 0），`/tmp/fw4.new.dis`，`port/rdpa-core/rdd/` 源码与 `port/owrt-test/logs/p217o-rnr-dmem.txt`（p217o dmem 实测）。只读推导，未改代码、未构建、未上板。标注：**H**=高置信（有源码/实测直证）、**M**=中、**U**=未证。
+
+### 20.1 问题 1：force_ic 分支可达性 — 本流量必然到达 0x18a4 并进入 0x2cb8（H）
+
+**结论先行**：`0x1898 br.0 mask=0x10 inv=1` 的谓词精确语义是 **U**（rnr-asm 未证），但它**不影响结论**：p208–p216 在 `force_ic=0` 下同一流量（if14/port0 → 10.0.0.2 UDP）稳定得到 NATC `hit=30`，而 NATC 循环只在 `0x29b4`，其全 fw4 唯一入口是 `0x18b0 jmp 0x29b4`（2 延迟槽 `0x18b4 movi r19,0x1be8`、`0x18b8 movi.lo r8,0x1d94`），到达 `0x18b0` 的唯一方式是 `0x18a4 ld.b r8,[0x1b6d]` 读出 0 后 `0x18ac cbnz r8` **不被取**。因此本流量**必然执行过 0x18a4**。p217 将 0x1b6d 改为 1 后，同一包在同一指令处 `cbnz r8` 必被取 → `0x18bc jmp 0x2cb8`（2 延迟槽 `0x18c0 ins r23,r12,1,26,4`、`0x18c4 movi.lo r24,0x18b0`），且 `0x18a8 movi r23,0x1ae0` 已把 r23 设为 **IP_FLOW_DS cfg 实例**。→ **force_ic 分支可达且被取（H）**；p217 失败不可能是"force_ic 没被读到"。
+
+**0x1874–0x18c8 段逐条**（`/tmp/fw4.new.dis`；分支目标为字地址×4）：
+- `0x1870 jmp 0x0944`（2 ds：`0x1874 movi r27,0x1ba8`、`0x1878 movi.lo r23,0x187c`）——注意 0x1870 是跳走，**0x187c–0x1898 不是 0x1870 的 fall-through**，而是从别处（`0x1b14`/`0x1b2c br.0 0x188c`）进入的汇合块。
+- `0x187c bset.2 r14,10,+116`→0x1a94；`0x1880 st.w r0,[r16+356]`；`0x1884 st.w r0,[r16+380]`（results[7]=0）；`0x1888 bset r17,20,+135`→0x1aa4（parser_result bit20 → 另一路径）；`0x188c/0x1890/0x1894` 三条 **UNVERIFIED op=0xa7**（r29/r12、r24/r3、r26/r17）；**`0x1898 br.0 0x18c8, mask=0x10, inv=1`**；`0x189c bset r17,20,+181`→0x1b70；`0x18a0 bset r17,30,+180`→0x1b70；`0x18a4 ld.b r8,[0x1b6d]`；`0x18a8 movi r23,0x1ae0`；`0x18ac cbnz r8,0x18bc`。
+- **若 0x1898 被取**（跳 0x18c8）：`0x18c8 st.w r0,[r16+392]`；`0x18cc..0x1918` 初始化 344/348 等；`0x1918 bclr.1 r19,24,+68`→0x1a24；`0x1920..0x1940` 构造；`0x1944 op=0x40`(U)；`0x194c..0x1954 op=0x0a`(U)；`0x1958..0x1968` op=0xa5/0xa6；`0x196c br.0 0x19a8, mask=0x10, inv=0`；后续 `0x19a8..0x19cc`：`0x19cc jmp.0 0x18a4`（r20=0x23c0、r24=0x1e78）、`0x19d0 jmp 0x19dc`、`0x19ec..0x19f0` op=0xa6×2+op=0xa7、**`0x19f4 br.0 0x18a4, mask=0x10, inv=0`**；不取 → `0x19f8 jmp.1 0x3084`。→ 绕行段最终仍汇入 `0x18a4`（0x19cc 或 0x19f4）；即便两条都不走，还有 3 处直接进 TCAM 循环：`0x1a0c jmp 0x2cb8`（r23=0x1aa0）、`0x1a1c jmp 0x2cb8`（r23=0x1ac0）、`0x1b44 jmp 0x2cb8`。
+- **op=0xa4–0xa7 与 `br mask=0x10`**：rnr-asm.py `BR06_TO_MNEM`（:86-99）已证条件只有 mask=1/2/3/4/8（beq/bne/bmi/bpl/ble/bgt/blo/bhs/bvs/bvc），mask=0x10（bit4）与 0xa4–0xa7 均为未证指令；模式上 0xa4/0xa5/0xa6/0xa7 几乎总是紧跟 `br.0 mask=0x10`（如 0x1894→0x1898、0x1b28→0x1b2c、0x26a0→0x26a4、0x0964→0x0968），推断 0xa4–0xa7 为谓词设置类、mask=0x10 为读该谓词位（**M**）。其精确真值表 **U**，但不阻塞本结论（见上）。
+
+### 20.2 问题 2：force_ic 偏移核对 — 0x1b6d 是独立单字节表，不是 SYS_CONF 结构字段（H）
+
+- `RDD_SYSTEM_CONFIGURATION_ENTRY_*` 宏（`port/rdpa-core/rdd/rdd_data_structures_auto.h:6543-6579`）**没有 byte5 字段**：仅 byte0-2（drop 向量）、byte4（`FULL_FLOW_CACHE_MODE` bit7）等；例如 `RDD_SYSTEM_CONFIGURATION_ENTRY_FULL_FLOW_CACHE_MODE_READ` 在 `+4` bit7（:6551-6552）。→ 0x1b6d **不是** SYS_CONF 的 bit0 字段，而是紧邻 SYS_CONF 地址（`0x1b68`）之后的独立字节表 `IMAGE_4_FORCE_IC_IP_FLOW_ADDRESS = 0x1b6d`（`rdd_runner_defs_auto.h:1064,1067`），全核同址 `rdd_data_structures_auto.c:3978-3997`（`RDD_FORCE_IC_IP_FLOW_ADDRESS_ARR` 16 核全 0x1b6d）。
+- **fw4 判据是整字节非零**：`0x18a4 ld.b r8,[0x1b6d]; 0x18ac cbnz r8,0x18bc`（不是 bit0 测试），与 p217 修好的 `force_ic_ip_flow` 显示口径一致。
+- 实测（`logs/p217o-rnr-dmem.txt:13,23`）：core4 `0x1b68 = 00 00 00 00 80 00 00 04`、core5 → `… 05`、core6 → `… 06`：byte4=0x80（full_flow_cache_mode=1）、byte5（0x1b6d）=0；byte7=core 序号标记。p217f/u/d/p 写后 `force_ic=1 rb=0x1`、`byte5=0x01`。→ **偏移/语义核对通过（H）**。
+- 注意 0x1b6d 与 0x1b68+5 数值上相等只是地址巧合，写文档时不要写成"修改 SYS_CONF 字段"（p217 源码注释里的 SYS_CONF byte5 是等价地址表述）。
+
+### 20.3 问题 3：TCAM 循环退出、命中传播与循环内配置（H/M/U）
+
+**cfg 实例实测（p217o dmem 0x1aa0 共 96B，每实例 16B；`RDD_TCAM_IC_CFG_DTS` 布局：res@0、context@2、cmd_table@4、scratch@6、key_size@8、reserved@10、classification_result@12，`rdd_data_structures_auto.h:6440-6484`）**：
+
+| cfg 地址 | 实例 | res | ctx | cmd_table | scratch | key_size | class_result |
+|---|---|---|---|---|---|---|---|
+| 0x1aa0 | flow_US | 0x16c | 0x180 | 0x1ec0 | 0xc0 | 0x20 | 0 |
+| 0x1ab0 | flow_DS | 0x16c | 0x180 | 0x1f80 | 0xc0 | 0x20 | 0 |
+| 0x1ac0 | qos_US | 0x174 | 0x1e8 | 0x1e00 | 0xc0 | 0x20 | 0 |
+| 0x1ad0 | qos_DS | 0x174 | 0x1e8 | 0x1e40 | 0xc0 | 0x20 | 0 |
+| 0x1ae0 | **IP_FLOW_DS** | 0x17c | 0x1f0 | **0x1e80** | 0xc0 | 0x20 | 0 |
+| 0x1af0 | **IP_FLOW_US** | 0x17c | 0x1f0 | **0x1f00** | 0xc0 | 0x20 | 0 |
+
+- `rdd_init.c:1154-1184`：IP_FLOW_DS/US 的 `res_offset = classification_results + 7*4 = 380 = 0x17c`（results[7]）、`context_offset = classification_contexts_list + offsetof(tcam_ip_flow_result)` = 0x1f0、`scratch_offset = scratch + TCAM_IC_SCRATCH_KEY_OFFSET`=0xc0；`table->classification_result` 未在表参数里设 → 0。**与 dmem 完全一致（H）**。
+- **关键结构不匹配（H，静态）**：`0x18a8 movi r23,0x1ae0` 是**硬编码**，force_ic 路径（0x18bc→0x2cb8）永远用 **IP_FLOW_DS（表 4）cfg 与其 cmd_table 0x1e80**；`0x18a4–0x18bc` 没有任何按入口方向/表号切换 r23 的指令（0x18a8 之后直到 0x2cb8 只有 0x18bc/0x18c0/0x18c4）。→ **p217u（默认 `e5_tcam_table=5` US，规则/cmd 写入表 5/0x1f00）在此路径永远不可见**；要从 force_ic 路径命中，必须用**表 4（DS）**。p217d（表 4）是有效对照，仍 0 出口 ⇒ 还有下一层原因。
+- 初始化核对（H/M）：`rdd_data_structures_init`（`rdd_init.c:1064`）调用 `rdd_tcam_cmd_init`（:1339-1352）写 handler 表 0x2380；`rdd_tcam_module_init`（`rdd_tcam_ic.c:745-772`）：首次 `drv_tcam_mode_set(RDP_TCAM_KEY_256)`、`rdd_tcam_table_create`（`drv_tcam_keysize_get` 得 0x20=256bit）、`_rdd_tcam_fw_module_init`（:332-355）写 6 个 cfg 字段（`GROUP_MWRITE` → cores 4..15）并写空 cmd 表。实测：`p217o-rnr-dmem.txt:12` 0x2380 = `2d44 2d50 2d5c 2d68 2d88 2d94 2da8 2db8 2e10 2e1c 2e28 2e50`（12 项 handler，对应 12 种 `TCAM_IC_CMD_TYPE_*`，`rdd_tcam_cmd_init` 写的正是 12 个入口）✓；`p217o-rnr-dmem.txt:5` 0x1e00 = `02 10 00 9f 00…` 恰为表 2 的**空表终止项**（`src_offset=2`=table id、`size=1`、`terminator=1`、`dst_offset=0x1f=key_size-1`，对照 `rdd_tcam_ic.c:294-307`）✓。→ **TCAM 初始化与空表命令结构完好**（未发现缺失的 enable/reset 步骤，M）。但 **p217 日志没有导出 0x1e80/0x1f00**（dmem 窗口只到 0x1e00+0x22），无法确认 `rdd_tcam_rule_add(4,...)` 是否把命令写进 0x1e80 以及终止项是否正确（U，p218 必测）。
+
+**循环 0x2cb8–0x2e50 结构（fw4.new.dis）**：
+- 入口 `0x2cb8 movi r28,0x2380`（handler 表基址）；`0x2cbc ld.h r22,[r23+4]`（cmd_table）；`0x2cc0 ld.h r14,[r23+6]`（scratch 0xc0）；`0x2cc4 adds r21,r16,r0`；`0x2cc8 ld.w r27,[r22]`（首条 cmd）；`0x2ccc ext r26,r27,5,15,0`（`cmd[19:15]`，5 位，作 handler 索引，具体缩放/对应 U）；`0x2cd0 adds r20,r14,r16`（r20=PD+scratch）；`0x2cd4 adds r29,r20,r0`；`0x2cd8 addis r19,r20,0x40`（结果区在 key 后 0x40）。
+- 循环体 `0x2cdc`：`addis r22,4`；`0x2ce0 ld.h r15,[r28+r26]`（handler 地址）；`0x2ce4 addis r14,r27,0`；`0x2ce8 ld.w r27,[r22]`（预取下条）；`0x2cec ins r21,r14,8,24,0`；**`0x2cf0 op=0x08 rA=r10 rB=r14`（U，疑为按 r26/r15 分派 handler）**；`0x2cf4 ins r29,r14,6,0,0`；`0x2cf8 ext r26,r27,5,15,0`；`0x2cfc ld.h r15,[r23+8]`（key_size=0x20，覆盖 r15）；`0x2d00 adds r14,r0,r14`；**`0x2d04 tcam_lkp.sync r20,r19,r15`（2 隐藏延迟槽 0x2d08 st.b 属 2ds）**；`0x2d10 ld.h r20,[r23+0]`（res_offset 0x17c）；`0x2d14 ld.h r21,[r23+2]`（0x1f0）；`0x2d18 ld.w r22,[r23+12]`（class_result=0）；`0x2d1c ld.w r23,[r19+16]`；`0x2d20 ld.d r14,[r19]`；`0x2d24 adds r21,r21,r16`；`0x2d28 andis r23,0x80000000`；`0x2d2c xors r22,r23,r22`；`0x2d30 st.d r14,[r21]`（ctx 前 8B → PD+0x1f0）；`0x2d34 ld.d r14,[r19+8]`；`0x2d38 op=0x04`(U)；`0x2d3c st.w r22,[r16+r20]`（**命中时 results[7] = 0 ^ 0x80000000 = 0x80000000**）；`0x2d40 st.d r14,[r21+8]`（ctx 后 8B → PD+0x1f8）；`0x2d44 jmp 0x2cdc`（2 ds：`0x2d48 ld.b r14,[r21]; 0x2d4c st.b r14,[r29]`）。
+- handler/stub：0x2380 表 12 项分别落 `0x2d44`(1B 拷贝)、`0x2d50`(2B)、`0x2d5c`(4B)、`0x2d68`、`0x2d88`(8B)、`0x2d94`(movi r30,0x12 + op=0x13 系)、`0x2da8`、`0x2db8`、`0x2e10`(1B)、`0x2e1c`(1B)、`0x2e28`(op=0x0a)、`0x2e50`(op=0x0a)；它们都以 `jmp 0x2cdc` 回环或 `jmp.0 0x2cdc`（`0x2e4c/0x2e74`）。
+- **循环终止机制 = U**：0x2cb8–0x2e50 内没有对 `cmd[31]`（TERMINATOR 位：`rdd_data_structures_auto.h:7144-7145` 在字节 3 bit7，即 32-bit LE 字的 bit31）的显式比较/跳出指令；`0x2cf0 op=0x08` 与 handler 内的 `op=0x0a/0x0e/0x13/0xea` 都未证。猜测终止由 `op=0x08`（或 handler 表第 12 项之后/`op=0x0a`）在读到终止项时跳出并走到 `0x1e8c` 或直接回分发器；**需要用 p218 的 dmem 命令表实测 + 反汇编对照确认**（U）。
+- **命中后代码路径（H）**：`0x1e8c ld.w r30,[r16+380]`（读 results[7]）；`0x1e90 ext r28,r30,6,0,0`（bits[5:0]）；`0x1e94 shli r8,r28,3`；`0x1e98 andis r0,r30,0x80000000`；`0x1e9c beq 0x2674`（**bit31=0 → 走 0x2674 通用分发闸门=无出口释放链**）；`0x1ea0 bset r30,30,+101`；`0x1ea4 ld.w r8,[r4+r8]`；`0x1ea8 ors r14,r28,r1`；`0x1eac bset.1 r8,27,+7`；`0x1eb0 ins r12,r14,9,0,18`；`0x1eb4 st.h r14,[r16+342]`；`0x1eb8 st.b r0,[0x1bef]`；`0x1ebc jmp 0x149c`（2 ds）。→ `0x149c` 是**命中后的 egress/处理入口**：`0x149c ld.h r19,[r16+342]; 0x14a0 movi.hi r19,0x2200`（读 TX_FLOW 表，索引 `[342]`）`0x14a4 ld.b r18,[0x1b6e]`；`0x14a8 ext r20,r17,2,8,0`；`0x14ac cbz.2 r20,0x14e8`；`0x14b0 ins r19,r19,9,0,16`；`0x14b4 movi.lo r19,0x1800`；`0x14b8 cbnz r18,0x14e8`；`0x14bc ld.h r18,[r16+136]`；`0x14c0 ext r18,r18,3,13,0`；`0x14c4 ld.b.alt r20,[r19]`；`0x14c8 ins r19,r20,7,0,3`；`0x14cc adds r18,r19,r18`；`0x14d0 ld.b r19,[0x1a8a]`；`0x14d8 ld.b r18,[r18]`；`0x14dc op=0x04`；`0x14e0 adds r18,r18,r19`；`0x14e4 ins r10,r18,9,0,7`；`0x14e8..` 继续。
+- **因此在 p217d（表 4 有效规则）下若命中，results[7] 应=0x80000000，PC 应进 0x1e8c→0x1ea0→0x149c→…；若未命中 results[7]=0 → 0x1e9c 跳 0x2674→0x2680→0x2380→0x23a8 静默释放（与 p217 观测 0 出口且 r56=0 完全吻合）。当前**无法区分"未命中"与"命中但 0x149c 后无出口"**（p217 未读 results[7]/0x1f0/TCAM counter）。
+
+### 20.4 问题 4：TCAM 硬件前提与 scratch key 预期
+
+(a) **写使能宏**：`RDD_TCAM_IC_CFG_*_WRITE_G` 与 `RDD_TCAM_IC_CMD_*_WRITE_G` 都用 `GROUP_MWRITE/MREAD`，`RDD_TCAM_IC_CFG_TABLE_ADDRESS_ARR`（4..15=0x1aa0）、`CMD_TABLE_ADDRESS_ARR`（4..15=0x1e00）、`HANDLER_TABLE_ADDRESS_ARR`（4..15=0x2380），索引 0..3=INVALID（`rdd_data_structures_auto.c:3912-3931,4396-4415,4528-4547`）；core 4..15 写使能与 p217 `force_ic` 写的 cores 4..15 一致（H，p217 实测 force_ic 生效 rb=1，TCAM cfg 在 dmem 亦实读到位）。
+
+(b) **未发现缺失的使能步骤（M）**：`drv_tcam_mode_set(RDP_TCAM_KEY_256)`、`drv_tcam_keysize_get`（→0x20）、`_rdd_tcam_fw_module_init`（6 实例 cfg+handler 表 0x2380+表 2 空 cmd 表 0x1e00 全部实测正常）都已在 M8 路径执行（`evidence`：p217o dmem 0x1aa0/0x2380/0x1e00）。**尚未证实的两点（U）**：(1) `rdd_tcam_rule_add` 后 0x1e80 的命令表内容与 active 切表（`_rdd_tcam_fw_cmd_table_update`：`table->active_cmd_table` 初值=`table_id` 来自 `table_create`，每次 add 交换 shadow 并写 `ARR[i]+MAX_CMD_SET_SIZE*sizeof(CMD)*active`；table 4 首次 add 前 0x1e80 应为空/终止项，add 后应出现规则命令；p217 日志没抓这段 dmem）；(2) `drv_tcam_rule_add(prio,&key,&mask,&ctx)` 传入的 prio/key/mask/ctx 是否与硬件格式一致（p217 `ctx_match=1` 是 host 侧 `drv_tcam_rule_lkup/find` 回读一致，只证 host 写入与回读自身一致，不证硬件命中）。
+
+(c) **scratch key 预期布局**：`TCAM_IC_SCRATCH_KEY_OFFSET` 需查 `rdd_tcam_ic.h`；fw4 在 `0x2cd0 adds r20,r14,r16`（r14=scratch 0xc0）→ key 位于 **PD 偏移 0x0c0 起**（`RDD_PACKET_BUFFER_DTS.scratch` = 184 = 0xb8；+8 → 0xc0），结果区在 0xc0+0x40=0x100；`tcam_lkp.sync r20,r19,r15` 用 key_size=0x20（32B，256-bit）。key 由 `rdd_tcam_rule_add` 生成的 cmds 逐字段从报文抽取（`cmd->src_offset`、`cmd->size`、`cmd->tcam_offset`，`rdd_tcam_ic.c:700-719`），终止项 dst_offset=31。**预期 key 字节序/顺序**由 `rdd_tcam_rule_add` 按 `rule_key_mask` 的字段顺序放置（p217 日志 `key=c0a801ab...0a000002 3040 d43c 0800 ... 01 1104` 即该序列；最终以 p218 `e5_dump_pb` 读 PD 0xc0..0xdf 与 debugfs 打印的 key/mask 逐字节对比为准；**U** 在字段偏移是否与 `fld_data->offset`/`tcam_offset` 一一对应）。
+
+### 20.5 p218 实验矩阵建议（每项最小单变量）
+
+1. **P218-0（诊断先导，必需）**：force_ic=1 + 表 4 规则（`e5_tcam_table=4`），`rnr_dmem` 增加窗口 `0x1e80:0x60`、`0x1f00:0x60`（表 4/5 cmd 表）与 `0x1e00:0x20`，rule add 前后各读一次；同时 `e5_dump_pb` 读 PD `0x0c0..0x0ff`（scratch key+结果）与 `0x17c`（results[7]）、`0x1f0..0x1ff`（ctx）。判读：0x1e80 是否出现规则命令+终止项（期望非空）；发 30 帧后 results[7] 是否=0x80000000、0x1f0 是否=ctx `000100a1…`。
+2. **P218-1（区分未命中 vs 命中后无出口）**：表 4 规则 `action=host`（`e5_tcam_action=1`）或 `match=3`（`etype+vport` 极宽）各 30 帧；若 `r56`/`r2` 增或 results[7] bit31=1 → 命中，问题在 0x149c 之后（另查）；若仍全 0 且 0x1e80 有命令 → 命中判定/TCAM key 或 table 4 查找失败。
+3. **P218-2（cmd 表归属）**：表 5 规则同时 dump 0x1e80/0x1f00，验证"force_ic 路径固定用 0x1ae0/0x1e80"结论；若 0x1f00 有命令而 0x1e80 空/旧，证实 p217u 无效原因。
+4. **P218-3（force_ic 路径 cfg 写死验证）**：对比 force_ic=1 + **表 4** 与 force_ic=1 + 表 5 的 `results[7]`/r56；若仅表 4 有反应（哪怕 trap）→ 证实 r23=0x1ae0 硬编码。
+5. **P218-4（TCAM counter / 命中计数）**：如 `drv_tcam_rule_lkup`/`xrdp_m3_p217_last` 回读能拿到 counter，或 `rdd_tcam_rule_find` 返回 count；否则加 debugfs 读 counter（p217 已分配 cntr_id），确认 TCAM 硬件是否真命中。
+6. **P218-5（key/priority）**：把规则 key 简化为 `match=3`、`prio=63`（最高）、`in=1`，排除 key 字节序/字段顺序/mask 错误；再逐步恢复 5 元组。
+
+### 20.6 结论（供 lead）
+
+- **H**：force_ic 路径可达（p208–p216 NATC hit 反证 0x18a4 必执行）；force_ic=1 时必走 0x2cb8 且 `r23=0x1ae0`（**IP_FLOW_DS，表 4**）。
+- **H**：0x1b6d 是独立字节表 `RDD_FORCE_IC_IP_FLOW`（全核同址、fw 整字节判非零），p217 写值生效。
+- **H**：TCAM 初始化/空 cmd 表/handler 表 0x2380 实测正常；表 4/5 的 cmd_table 分别=0x1e80/0x1f00，force_ic 路径只用 0x1e80。
+- **H**：未命中时 results[7]=0 → `0x1e9c beq 0x2674` → 0x2680/0x2380/0x23a8 静默释放（与 0 出口、0 trap 吻合）；命中应 results[7]=0x80000000 → 0x1e8c→0x1ea0→0x149c（TX_FLOW 0x2200 出口处理）。
+- **U（p218 首要）**：(a) 0x2cb8 循环终止指令与 `op=0x08/0x0a/0x13/0xea` 语义；(b) p217d 后 0x1e80 命令表内容与 `drv_tcam_rule_add` 写表是否正确；(c) 命中/未命中现场（results[7]/0x1f0/scratch）；(d) `drv_tcam_rule_lkup/find` 回读一致但硬件不命中是否因 prio/key/tcam_offset 格式；(e) 0x1898 `mask=0x10`/op=0xa4–0xa7 精确语义。
+
+## 21. p218f 后追加：force_ic 选择 module4/5 的 `r12[26]`、module5 规则错配与 key 布局差异（2027-01-01）
+
+### 21.1 结论摘要（直接回答 p218f 四问）
+1. **为何 scratch key 末字节是 0x05**：force_ic 分支在 `0x18a8 movi r23,0x1ae0` 后，`0x18bc jmp 0x2cb8` 的**延迟槽** `0x18c0 ins r23,r12,1,26,4` 把 `r12` 的 bit26 插入 `r23` 的 bit4。`0x1ae0` 的 bit4=0，所以：
+   - `r12[26]==0` → `r23=0x1ae0` = `TCAM_IC_MODULE_IP_FLOW_DS`（module 4，表 4，cmd_table `0x1e80`）；
+   - `r12[26]==1` → `r23=0x1af0` = `TCAM_IC_MODULE_IP_FLOW_US`（module 5，表 5，cmd_table `0x1f00`）。
+   p217o DMEM `0x1aa0` 实测 6 个 cfg（每 16 字节）证实：cfg[4]=`017c 01f0 1e80 00c0 0020 …`，cfg[5]=`017c 01f0 1f00 00c0 0020 …`（res=0x17c→`classification_results[7]`，ctx=0x1f0，scratch=0xc0→PD+192，key_size=0x20）。观测 key `[29]=01 [30]=11 [31]=05` 中 `[31]` 是**终止命令的 table_id**、`[29]` 是实测 `in_vport=1`，因此 fw 执行的是 **module 5（IP_FLOW_US）的 0x1f00 命令表**，而 p218f 的测试规则加在 **表 4 且 in_vport=2**，module 与 in_vport 两处都不匹配 → 命中不了是预期结果，并非“TCAM 有 bug”。
+2. **ingress vport 实测是 1**：`INGRESS_PORT` handler `0x2e10`：`ext r14,r12,8,18,0`（`r12[25:18]`）→ `st.b r14,[r29]`，写出 `key[29]=01`。p218f 的 `in=2` 规则从一开始就不可能匹配（p218f 日志 `POST_DEV` 也显示 in_vport=1 侧 `if14` 在收包）。因此 **p218 测试应把规则加在 `table=5` 且 `in_vport=1`**（脚本里虽列了 `us5_in1_*` 但 run-in 未走到或仍用 in=2，待核）。
+3. **key 布局差异的原因不是 fw 固定重排**：fw 的 handler 确实按命令表 `dst_offset`（循环内 `0x2cf4 ins r29,r14,6,0,0`）写 key，没有固定字段重排。见 21.2 的 handler 逐条语义。观测 key 布局 `[sport@0,dport@2,src_ip@4,dst_ip@8,4B@12,in@29,proto@30,table@31]` 只可能来自 `0x1f00` 当时实际装入的命令表，而 host 对 debugfs 规则生成的命令表布局是 `[src_ip@0,dst_ip@4,sport@8,dport@10,etype@12,in@29,proto@30,table@31]` → **0x1f00 内容与 host 认为的不一致**（或因 `shadow_cmd_table` 全局轮换/切换/删除后未重建等）。`key[12..15]=52 c9 7d 3c` 恰是测试包源 MAC `20:78:52:c9:7d:3c` 的 bytes 2..5（对应 parser `SA1_2` 偏移 146），提示 0x1f00 里的表可能来自一条带 **SRC_MAC** 字段的规则，而不是 debugfs 规则 —— 也可能是 p218f 当次 c4b1 buffer 的残留（见 21.3 的保留）。
+4. **可执行下一步**：p219 首先 dump `dmem 0x1e80 0x40` 与 `0x1f00 0x40`（加完表 5 规则后、发包前），并改测 `table=5, in_vport=1`；同时把 `tcam_flow` debugfs 增规则时打印 `table->num_cmds` 与每条 `cmds[]`（或 `_rdd_tcam_swap` 后的实际 4B 编码）。
+
+### 21.2 fw TCAM 循环与 handler 语义（静态，高置信）
+- 循环 `0x2cb8–0x2e50`：`r22=[r23+4]`(cmd_table)；`r14=[r23+6]`(scratch=0xc0)；`r20=r16+r14`(key 基址=PD+192)；`r19=r20+0x40`(result=PD+256，16B)；`r28=0x2380`(handler 表)。
+- 每条命令：`r27=[r22]`；`r26=(word>>15)&0x1F = (cmdid<<1)|zero`；`r15=[0x2380+r26]`（2B 代码指针）；`r14=word`；`r22+=4`；`r21=r14>>24`(src_offset)；`ins r29,?,6,0,0`（低 6 位=dst_offset，高 26 位=key 基址）；`op=0x08`(U，执行 handler)；`ext r26,r27,5,15,0` 预取下条。
+- handler（地址来自 `rdd_runner_4_labels.h:63-74` 与 p217o `0x2380` dump 一致）：
+  - `0x2d44` PARSER_1：延迟槽 `ld.b r14,[r21]; st.b r14,[r29]`；
+  - `0x2d50` PARSER_2：`ld.h/st.h`；`0x2d5c` PARSER_4：`ld.w/st.w`；`0x2d68` PARSER_6：6B（含 `ld.d`、`ins`、`st.h`+`st.w`）；`0x2d88` PARSER_8：`ld.d/st.d`；
+  - `0x2d94` PACKET：`r30=0x12+src_off`、`r15=size` → `0x2dc4` 公共段；`0x2da8` L3：`r30=[r16+161]`（parser L3 偏移）+…；`0x2db8` L4：`[r16+160]`；
+  - `0x2e10` INGRESS_PORT：`ext r14,r12,8,18,0`(=`r12[25:18]`)→`st.b r14,[r29]`；
+  - `0x2e1c` GEM_FLOW：`ld.b r14,[r16+337]`→`st.b r14,[r29]`（PD+337 在 resolution_context[1] 附近，U 来源）；
+  - `0x2e28` SOURCE_IP：`r14=PD+8+[r16+161]`（IP 头指针），`ins r14,r29,16,0,16`，`r15=0`，`op=0xea`（U，疑 4B 拷贝）→写 `key[r29]`；
+  - `0x2e50` DESTINATION_IP：同上但 `addis r14,0x18`（IP 头+16=dst IP）。
+- 终止命令：`_rdd_tcam_fw_cmd_table_update`（`rdd_tcam_ic.c:300-307`）写 `SRC_OFFSET=table->id, SIZE=1, TERMINATOR=1, CMDID=0, DST_OFFSET=key_size-1`；字节序 `[src, size<<4|cmdid, 0, term<<7|dst]`（fw 为 BE 读；`(word>>15)&0x1F` 与 `cmd` 结构 `rdd_data_structures_auto.h:7098-7135` 吻合）。p217o `0x1e00` 的 `02 10 00 9f` 正是 table_id=2 的终止命令，验证格式。**终止位如何让循环退出仍未在 fw 指令里定位**（`op=0x08` 内部？U）。
+- `results[7]`（`0x17c`）由 `0x2d3c st.w r22,[r16+res_offset]`（`class_result ^ hitbit`）写入；`scr_hit=readl(PD+0x110 bit31)` 是 `tcam_lkp.sync` 写在 `result+16` 的状态字，与 `results[7]` 不同；p218f 两者均 0 → 确实 miss。
+
+### 21.3 为什么 0x1f00 的表与 host 规则不符（候选与 U）
+- **H-a（最可能）**：p218f 测试时 `table=5` 的 active cmd table（0x1f00）不是刚加的 debugfs 规则生成的，而是**残留/被别的规则覆盖**：
+  - `shadow_cmd_table` 是**全局静态**（`rdd_tcam_ic.c:203`），每次任何 table 的 `_rdd_tcam_fw_cmd_table_update` 都写 `shadow_cmd_table*16` 再交换；`rdd_tcam_rule_add/delete` 按字段变化重建 cmd table。若该重建/交换与 cfg 更新不是原子的，或某条路径（如 `rdd_tcam_rule_delete`、init）只改名/清表未重写，`cfg[5].cmd_table` 可能指向旧槽位。
+  - 观测布局含 `src MAC 2..5 @12`，更像 **stock/默认的 TCAM 规则**（带 L2 字段）而非 debugfs 的 L3/L4 规则。p218f 的 `e5_dump_pb` c4b1 buffer 也可能是此前某次处理的残留（`scr_hit=0`；该 buffer 同时带 NATC hit 标志 `res[2]=0x80000000`，可能来自先 TCAM miss 再 NATC hit 的同一次处理，也可能是旧包）。
+- **H-b**：host 把表写进了错误的 **grouped segment**（`GROUP_MWRITE_8(g, idx*4, v)` 的 `g` 与 core4 的 DMEM 映射）。但 p217o `0x1e00` 看到 table2 终止命令正确落在 core4/5/6，说明至少该槽位写对了；仍应 dump `0x1e80/0x1f00` 实证。
+- **H-c**：`_rdd_tcam_field_allocate` 的 `key offsets` 与 debugfs 打印的 `dbg key` 一致（打印就是 rule key），因此不是由 host 打包差异造成——除非 `tcam_flow` debugfs 走的是**另一套**字段分配（需确认 p217 debugfs 添加规则是否就是调用 `rdd_tcam_rule_add`；`add_rc=0 drv_rc=0 idx=0`）。
+- **H-d**：`r12[26]` 的真实来源：`0x17e4 ld.d r12,[r16+328]`（pd W2:W3）→ `0x1838 ins r12,r14,8,11,18` → `0x1b20 bset r12,26,-165`（前一分支 `0x1b04 br.0 mask=0x10 inv=0 → 0x1b18`）。我们实测 `r12[26]=1`（选 US）。是否是“方向/端口类型”位待确证；**若固定为 1，则表 4 的 DS 规则永远不会被 fw 在 force_ic 路径用到**。
+
+### 21.4 p219 最小实验（建议）
+1. **P219-1（最高优先，零代码）**：加规则 `table=5 in_vport=1`（其余同 p218f），发包前 `dmem 0x1f00 0x40`、`dmem 0x1e80 0x40`，并 `echo "4 1" > e5_dump_pb` 取 `scr_key`；判据：key 尾 `01 11 05`、`key[0..3]=c0a801ab/0a000002`（若与 host key 一致）、`dmem` 前 4 条 cmd 的 dst 字节 = 00/04/08/0a/0c/1d/1e，且 `results[7]` bit31=1、TCAM counter +30、`m3lan*` 不增。
+2. **P219-2**：同 P219-1 但 `in_vport=1` 且只看 `scr_key` 与 `dmem` 是否一致；若仍出现 `[sport@0..]` 旧布局 → 证明 0x1f00 未被 host 更新（H-a），改由新 debugfs 打印 `cfg[5].cmd_table`、`dmem` 表头 8 个字即可锁定。
+3. **P219-3**：最小字段规则（只 `in_vport=1` + `table=5`，`key` 仅 1B）→ 期望 fw key = `00…00 01 …05`（byte29=01、byte31=05）；若成立，则证明 host→fw 命令表链路正常，前述差异纯属 0x1f00 内容问题。
+4. **P219-4**：读回 TCAM entry / `tcam_cnt`：在 P219-1 命中后检查 counter 是否 +30；并确认 `drv_tcam_rule_lkup` 的 SRAM 写法与 `tcam_lkp.sync` key 字节序（`host key` 是 BE 显示，fw 写 key 用 `st` 到 PD+192，比较 `dmem`/PD dump 原始字节）。
+5. **P219-5**：若 P219-1 命中后仍 0 出口，则再回 §15/§16 的 `cmd=8` 尾部问题（此时才轮到 TX_FLOW/尾字段）；同时强制 `in_vport=1` 也解释了为何此前 p214/p215/p217 的 DS key 命中而 TCAM 从未命中——**force_ic=1 时 NATC 规则仍会命中（res[2]=0x80000000），容易误以为 TCAM 命中了**。
+
+### 21.5 附：关键地址/字节
+- `0x18a8` `movi r23,0x1ae0`；`0x18ac cbnz r8→0x18bc`；`0x18b0 jmp 0x29b4`(ds `movi r19,0x1be8`/`movi.lo r8,0x1d94`)；`0x18bc jmp 0x2cb8`(ds `ins r23,r12,1,26,4`/`movi.lo r24,0x18b0`)。
+- cfg `0x1ae0`(module4): `017c 01f0 1e80 00c0 0020`；`0x1af0`(module5): `017c 01f0 1f00 00c0 0020`（p217o-rnr-dmem.txt）。
+- p218f `ds4_in2_host_E5 c4b1`：`scr_hit=0`，`scr_key=[3040 d43c c0a801ab 0a000002 52c97d3c … 01 11 05]`，`res[2]=0x80000000`。
+
+---
+
+## 23. p218f 复核（TCAM 命中真的发生了）+ p220 实验矩阵（2027-01-01）
+
+### 23.1 结论摘要
+1. **p218f 的 `us5_in1_host` 规则确实命中了 TCAM**。`scr_hit=0` 与 `res[7]=00000080` 都是 host 按小端 `readl` 读大端结果的显示 bug（`port/xrdp/xrdp_m3_probe_main.c:4773`、`:4759-4760`）：实测内存 `PD+0x17c..0x17f = 80 00 00 00`，即 fw 写入的 BE `0x80000000`（`0x2d3c st.w r22,[r16+r20]`，`res_offset=0x17c`）。
+2. 命中后 fw 落入 `0x1ed8–0x1f04`（`rule_based_resolution_invoke_bridge_ds` 的 hit 分支）：`0x1edc ld.w r30,[r16+380]`（=`results[7]`）→ `0x1ee0 andis r0,r30,0x80000000` 非零 → `0x1ee8 ext r28,r30,6,0,0`(=0) → `0x1efc st.h r15,[r16+342]`（idx=0）→ `0x1f00 ins r12,r15,9,0,18`（r12[26:18]=0）→ `0x1f04 jmp 0x1660`（2 ds）。
+3. **但 host 规则的动作没有生效**：`us5_in1_host` 轮 `m2_reason[56]=0`、`r2=0`、`r16=0`，只有 `r41`（ip_flow_miss）+18；`m3lan0 rxP+45 / br-lan rxP+45 / txP+0` 与无命中基线轮（`ds4_in2_host`：m3lan0+54、r41+75）同型。规则 ctx（`020308a1 01020000 00c0fe00 00000000`）确在 `PD+0x1f0`（`context_offset`），字段含 no_fwd/no_fwd_action/trap_reason（与 fwd ctx 的 `000100a1…` 差 3 位），但未被消费，或消费后没有产生 flow 原因 trap。
+4. **p218f 的 `us5_in1_fwd`“命中后 0 出口”尚未被证实**：该轮 E5 捕获的 buffer（c4b1）key 是背景 DNS 包（`e4380035…`），不是测试流；测试流是否命中/出口须 p220 重测。
+5. 同一 buffer 里 `res[2]`（PD+0x168）= BE `0x80000000`（NATC hit，`0x2a2c` 写 `[r16+0x168]`）→ force_ic=1 下 **NATC/flow 分支仍会命中**，不能当成 TCAM 命中的证据；反之 TCAM 命中的唯一硬证据是 `results[7]`（PD+0x17c）BE bit31。
+
+### 23.2 A 的证据链（逐条）
+- **host 字节序 bug**：`xrdp_m3_probe_main.c:4773` `scr_hit = (readl(pb + 0x110) >> 31) & 1;`、`:4759-4760` `r[i] = readl(pb + 352 + i*4)`。`readl` 小端；fw 以 BE 存 `0x80000000` → 读回 `0x00000080`，bit31=0。修正：对 `pb+0x113` 用 `readb` 取 bit7，或 `be32_to_cpu(readl(...))`；`res[]` 打印需注明内存为 BE。`scratch_res` 用 `%*phN` 按内存字节序打印，故 `PD+0x110..0x113 = 80 00 00 00`。
+- **fw TCAM 结果段** `/tmp/fw4.new.dis` 0x2d18–0x2d40：`0x2d1c ld.w r23,[r19+16]`(TCAM status)→`0x2d28 andis r23,0x80000000`→`0x2d2c xors r22,r23,r22`（`cfg[module].+12=0`，hit 时 r22=0x80000000）→`0x2d3c st.w r22,[r16+r20]`（r20=`[r23+0]=0x17c`）；`0x2d30 st.d r14,[r21]`/`0x2d40 st.d r14,[r21+8]` 把 TCAM result 16B 拷到 `PD+ctx_off(0x1f0)`。
+- **观测**（`port/owrt-test/logs/p218f-us5_in1_host-e5detail*.txt`、`p218f-us5_in1_host-E5*.txt`）：`scratch_res[256..277]=020308a1 01020000 00c0fe00 00000000 80000000 0000`；`PD[0x1f0..0x1ff]=020308a1 01020000 00c0fe00 00000000`（= host 打印的 rule ctx）；`res0..7(LE)=…00000080…00000080` → `res[2]=res[7]=0x80000000`（BE）。
+- **ctx 语义**（`port/rdpa-core/rdd/rdd_ic_common.c:36-96` `rdd_ic_result_entry_compose`→`RDD_RULE_BASED_CONTEXT_ENTRY_DTS`）：forward→`no_fwd=0`、`flow_based_forward=(forw_mode==flow)`；host→`no_fwd=1,no_fwd_action=1,trap_reason=ctx->trap_reason`；`queue=priority`、`flow_or_port= to_lan? egress_port : tx_flow`、`rule=index`。p218f `us5_in1_host` ctx 与 `us5_in1_fwd` ctx 字节差：host=`02 03 08 a1…` vs fwd=`00 01 00 a1…` → byte0 bit1、byte1 bit1、byte2 bit3 三处，分别对应 no_fwd / no_fwd_action / trap_reason=rdpa_cpu_rx_reason_flow(2)（精确位偏移未逐宏核对，U）。两 ctx 尾部常量 `…0102000000c0fe0000000000` 相同（cntr_id/policer/qos 等）。
+- **计数**（`p218f-summary.txt`）：us5_in1_host：DELTA total+49 r2+0 r16+0 r41+18 r56+0；DEV m3lan0 rxP+45 txP+0、m3lan1+4、m3lan4+4、br-lan rxP+45 txP+0；BBH core0/1 ddrpd 41、core4 55、srampd=0；PKTMON test UDP Tx=212 Rx=0 rewrites=0。us5_in1_fwd：total+53 r41+53，m3lan0 rxP+27。
+- **force_ic 路径里 NATC 命中**：`0x2a2c st.w r8,[r16+r15]`（r8=0x80000000，r15=`[0x1be8+0]=0x168`）写 `res[2]`；p218f/p214 的 `res[2]=0x80000000` 与之吻合。
+
+### 23.3 B：fwd 命中→0 出口的更新判断
+- p218f 的 `us5_in1_fwd` 抓包是**背景包**，所以 **“TCAM fwd 规则命中后 0 出口”仍未被直接证实**；目前被证实 0 出口的只有 §14–§16 的 **flow-cache 注入**（NATC/流表）路径。
+- TCAM 命中后 fw 走的是 **rule-based 路径**（`0x1ed8–0x1f04 → 0x1660`），而不是 flow-cache 的 `cmd=8` 尾（`0x2450–0x2684`、`0x2638–0x2658`）；因此 p215 的 B1/C1/Q 等尾旋钮对 TCAM fwd 不适用，TCAM fwd 的关注点应是 `0x1660` 之后如何按 `RDD_RULE_BASED_CONTEXT_ENTRY` 出口，以及 `e5_tcam_forw_mode`（默认 1=flow，`:524-526`）。
+- 若 p220 证实 TCAM fwd 命中仍 0 出口，优先二分：(a) `forw_mode=0`（pkt）对 `forw_mode=1`（flow）；(b) `to_lan=1 egress_port=2` 与 `to_lan=0 tx_flow=2`；(c) vport 映射/隔离（`egress_isolation`、lport/vport 表）。
+
+### 23.4 为什么 host 规则动作没生效（H 排序）
+- **H6（最可能）**：`0x1ed4` 的标签是 `rule_based_resolution_invoke_bridge_ds`，该消费点可能只挂在 **bridge DS 路径**；US 方向是否经过它未证实（U）。若 US 方向不消费 `results[7]`，则 TCAM 命中只“记分”而包继续走普通桥接/CPU 路径——与 `m3lan0 rxP+45`、`r41+18` 而 `r2/r56=0` 的现象一致。
+- **H7**：`m2_reason[2]` 是否就是 `rdpa_cpu_rx_reason_flow(2)` 的槽位未核实（p208 时 `m2_reason[56]=udef_0` 支持“槽位=enum 值”）；若 `trap_reason` 采用的不是 2 或 fw 另有映射，也会表现为无 `r2` 增量。p220 应 dump `m2_reason[0..63]` 全表。
+- **H5**：hit 分支在 `0x1efc` 把 `[r16+342]` 置为 `r15 = r28|r1`；若 `r1` 在该上下文中非 0（或 `op=0x0a` 实际重新赋了 r15），会得到非预期的 flow idx，后续解析失败。需将 `r1` 的实际值和 `0x1ef8 op=0x0a` 一并核实（U）。
+- **H4**：`RDD_RULE_BASED_CONTEXT_ENTRY` 的消费需要 `[r16+348]`（resolution_context[12]）等前置字段；`0x1ed8 ld.h r14,[r16+348]` 中若为零/未初始化，可能跳过 action。
+
+### 23.5 p220 实验矩阵（单变量，按序）
+| 编号 | 变更（参数以 `p218_variant.py` 变体为准） | 预期/判据 |
+|---|---|---|
+| P220-0 | 修 host e5 detail 打印：`scr_hit` 按 BE、`res[]` 注明字节序（仅调试打印） | hit 轮 `scr_hit=1`，miss 轮 0 |
+| P220-1 | 重跑 `us5_in1_host`：读 `PD+0x1f0` 原始 ctx + `m2_reason[0..63]` 全表 | 期望 `m2_reason[2]+30`（flow trap）；若仍 0 → H6/H7 |
+| P220-2 | `us5_in1_fwd`（table5,in=1,forward），重抓 E5 测试流 buffer（勿只看 c4b1） | 期望 TCAM hit + 测试 UDP 在 10.0.0.2 Rx=30、txP 增、bbh 计数增 |
+| P220-3 | 同 P220-2 但 `e5_tcam_forw_mode=0`（flow→pkt） | 期望 ictx `flow_based_forward=0`，走非 flow 出口；用于区分 flow 路径死锁 |
+| P220-4 | 同 P220-1 但 `action=drop`（无 no_fwd_action） | 若命中被消费：测试 UDP 0 到达且 m3lan 不增；若仍到 m3lan0 → 未消费（H6） |
+| P220-5 | 同规则换 `table=4`(DS) vs `table=5`(US) | 区分 fw 方向选择（`r12[26]`）与表号；期望仅实际方向的表命中 |
+| P220-6 | 同轮 `dmem 0x1e80/0x1ec0/0x1f00/0x1f40` + `e5_dump_pb` | 验证 host cmd table 与 fw/PD key 布局一致（解 §21 矛盾） |
+| P220-7 | 静态：穷举 `0x1660–0x1700` 之后到 trap/punt/出口的全部分支（含 `r14` bit11、`[r16+348]` 来源） | 产出“hit 之后缺哪个前置条件”的候选清单 |
+
+### 23.6 附：关键位置
+- host：`port/xrdp/xrdp_m3_probe_main.c:4755-4773`（`e5_dump_pb` 读法）；`:1200-1320`（p218 `tcam_flow` 添加/打印；`e5_tcam_forw_mode` 默认 1 于 `:524-526`；`e5_tcam_queue` 于 `:523`）；`:757-760`（`tcam_trap` 默认 host ictx）。
+- fw：`/tmp/fw4.new.dis` 0x2cb8–0x2d44（TCAM lookup 结果段）、0x2d44–0x2e6c（handler 表）、0x1ed4–0x1f04（hit 消费/分支）、0x1660–0x16a8（hit 后续）；`0x1be8` cfg 表 = `0168 0180 00b8 0004`。
+- 数据：`port/owrt-test/logs/p218f-summary.txt`、`p218f-us5_in1_host-*.txt`、`p218f-us5_in1_fwd-*.txt`、`p219-dmem-*.txt`、`p219-rnr-dmem.txt`、`p217o-rnr-dmem.txt`、`p218f-run-in.txt`。
+
+---
+
+## 24. 定向 fw4 控制流/数据流分析：`results[7]`（IP_FLOW TCAM）的消费链、key 布局矛盾与 p220（2027-01-01，承接 m05243）
+
+> 只读分析，基于 `/tmp/fw4.new.dis`、`/tmp/fw4.bin`、`port/rdpa-core/rdd/rdd_data_structures_auto.h`、`rdd_runner_4_labels.h` 与 p218f/p219 日志；`U`=未证实。
+
+### 24.1 结论速览
+
+- **T1（4 个 `results[7]` 读取点的身份）**：`0x1db4` 在 **`0x1d94` 块**（TCAM/NATC 统一后继）；`0x1e8c` 在 **`0x1e78` 块**；`0x1edc` 在 **`0x1ed4` 块**（标签 `rule_based_resolution_invoke_bridge_ds`，DS 桥接）；`0x1fa8` 在 **`0x1fa0` 块**（`op=0x13` 之后）。四个块均无静态分支直接指向，全部是 **`op=0x04`（间接调用）/`op=0x13`（间接跳转）的推测后继**（`U`，但 5 处同构 `ins→ld.h 表→op=0x04` 已证 `op=0x04` 为表项调用）。
+- **T2（`0x1d94` 的入口 = TCAM 查表例程的后继）**：`0x2cb8` 例程尾部 `0x2d38 op=0x04 rA=r8` 调用 `r8`；`r8=0x1d94` 由 `0x18b8 movi.lo r8,0x1d94` 预置（`0x18b0 jmp 0x29b4` 的延迟槽，`0x18a4–0x18bc` 是 `FORCE_IC_IP_FLOW([0x1b6d])` 公共入口）。虽然 `0x18ac cbnz r8→0x18bc` 跳过 `0x18b0`，但 0x18b0 自身为 `jmp`(2 ds)，其延迟槽 `0x18b4/0x18b8` 仍执行（`[0x1b6d]!=0` 时 `0x18bc jmp 0x2cb8` 的 2 ds 又设 `r23|=dir`、`r24=0x18b0`）。⇒ **凡走 `0x18a4`→TCAM 查表的包，查表完成后经 `op=0x04 r8 → 0x1d94`**；`[0x1b6d]==0` 时 0x18b0 直接 `jmp 0x29b4`（NATC）也带 `r8=0x1d94`。故 **0x1d94 是 IP_FLOW/NATC 共用后继**。
+- **T3（`0x1e30` = TCAM 命中消费块，读 rule ctx 的 bit17=`no_fwd_action`）**：`0x1dbc bset r8,31,+29`：`results[7].bit31==1` → **`0x1e30`**。`0x1e34 ld.d r14,[r16+496]` 读 16B rule ctx（`contexts_list[112..127]`）；`0x1e48 ext r15,r14,1,17,0` = **`r14` bit17 = `RULE_BASED_CONTEXT_ENTRY_NO_FWD_ACTION`**（`rdd_data_structures_auto.h:10330-10334`：OFFSET=1、MOD8=1；`trap_reason` 在 OFFSET=2、MOD8=2、宽 3，`:10345-10351`）。p218f 规则 ctx `02 03 08 a1 01 02 00 00 00 c0 fe 00 00 00 00 00` 按该结构解码：**`no_fwd=1`（b0 bit1）、`no_fwd_action=1`（b1 bit1）、`flow_based_forward=1`（b1 bit0）、`trap_reason=2`（b2[4:2]=010）、`to_lan=1`（b4 bit0）、`flow_or_port=2`（b5）** —— 与 host 设定 `action=host / trap_reason=flow(2)` 自洽。⇒ `0x1e50 cbz.1 r15,0x2674` **不跳**（r15=1），落 `0x1e54`：`r30=0x213 → r15=0x100|r14[12:10](=0) → 0x1e6c jmp 0x2674 (ds: r30=r15+0x38=0x138)`。`0x2674 ext r8,r30,8,8,0=0x01` → `cmpi 1` → **`0x278c` 发送块**（ds `ext r20,r30,8,0,0=0x38`，`0x278c cmpi r20,0x23` 不成立 → 0x2794 构描述符→`0x28d8 dma_wr mode=2`→`jmp 0x2638`）。
+- **T4（0x1e8c/0x1edc/0x1fa8 的归属）**：
+  - `0x1e78` 块：`results[1].bit31→0x2674`；`results[7].bit31==1` → `0x1e90 ext r28,r30,6,0,0`（rule idx=r30[5:0]）→`0x1ea4 ld.w r8,[r4+r8]`（`r4` 指向的 host 表）→ `0x1eb4 st.h r14,[r16+342]` → **`jmp 0x149c`**（`action_pbit_to_queue_local_switching`）。入口：`0x19c8 movi.hi r24,0x1e78 → 0x19cc jmp.0 0x18a4`，即 **`0x1990–0x19f8` 这组入口（含 ingress filter 分支 `0x199c jmp.1 0x23a8`）的返回点**。
+  - `0x1ed4`：标签即 `rule_based_resolution_invoke_bridge_ds`，命中 → `0x1eec..0x1f00` 写 `ctx[342]`、`r12[26:18]` → **`jmp 0x1660`**；未命中 `0x1f10 cmpi r15,3` 等→`0x2674/0x1fd8`。按命名与 stock `rdd_bridge` 语义，**该块只服务 DS 侧 bridge 解析**（`U`：是否有 US 等价块未在 fw4 找到直接标签）。
+  - `0x1fa0` 块：`0x1fa4 op=0x13 rA=r19,rB=r20` 后 `0x1fa8 ld.w r30,[r16+380]`；看 `results[7]` bit31 → `0x1fc0` 表。
+- **T5（key 布局矛盾）**：p219-A 的 cmd 表（DMEM `0x1f40`，以 16B `RDD_TCAM_IC_CMD_DTS` 解码）dst=[0,4,8,12,29,30,31]、cmdid=[SRC_IP(10), DST_IP(11), PARSER_4(2), PARSER_2(1), INGRESS_PORT(8), PARSER_1(0), PARSER_1(0,term)]、src_off=[0xa8,0xac,0xa4,0x9a,0x00,0xa3,0x05]，即 **host key：src@0,dst@4,spdp@8,etype@12,in@29,proto@30,table@31**；而 p218f 实测 fw scratch key（PD+0xc0）：**spdp@0,src@4,dst@8,etype@12,in@29,proto@30,table@31**。前三个 dst 互相矛盾（`[12..]` 之后一致）。**最可能**：①抓到的 `PD+0xc0` 包 buffer 并非 table5 该包（buffer 池复用/轮询时机/别的方向或别的规则残留）；②fw4 实际读取的 cmd 表不是 dump 时刻的 `0x1f40`（采集在不同时刻）；③还有更早/更晚执行的模块用同一 scratch 覆盖，且其字段顺序是 spdp 在前的另一套 cmd 表（`U`）。p219-A 的 TCAM hit 证明当前 cmd 表至少有一组可用，但 **哪一个 dst 布局与命中包对应未被同一时刻的采证闭合**。
+- **T6（r41 来源未闭合，`U`）**：p218f/p219 里 `m2_reason[41](ip_flow_miss)+18` 而 `r2/r56=0`。**静态上**：`0x18a4`→`0x2cb8`→`0x1d94`→`0x1e30` 链路在 `no_fwd_action=1` 时通向 `0x278c` 发送块，按理有 BBH 提交；但实验观测既无出口也无 flow trap。两种互斥假设待 p220 判别：
+  - **H9a**：US 流量未走 `0x18a4/0x1d94` 链路（`0x18a4` 被 `0x1b6d` 控制且仅有特定入口进入；US 的 `FORCE_IC_IP_FLOW` 可能未置位 / 走了 `0x1990→0x19c8→0x1e78→0x1e8c→0x149c` 这组的“bridge/local switching”路径，其结果是 `r41` 计到 CPU 或落 `0x23a8` 回收）。
+  - **H9b**：走了 `0x1e30`→`0x278c`，但 `0x278c` 的 TAIL 描述符里某些字段/`r8/r9`（→`bb_msg cmd 9/8` 的 payload）不满足出口条件/被 `0x2638` 尾段回收，CPU 最终以默认 reason 41 取到包（`r41` 是 CPU 侧缺省 reason，而非 fw 显式写入）；这需要看 `0x278c` 构出的描述符与 `0x2638` 的 `r8/r9` 具体值（目前未闭合）。
+  - 判别法见 24.4（E1/E2 只需 host 侧改 `no_fwd_action` / action）。
+
+### 24.2 `0x2cb8–0x2e74` TCAM 查表例程伪码（静态推断）
+
+```
+; 入口: r23 = cfg entry (rdd_tcam_ic_cfg: [+0]res_off,[+2]ctx_off,[+4]cmd_table,[+6]scratch,[+8]keysize,[+12]invert=0)
+;       r16 = pkt buf base, r12 = per-pkt ctx, r24 = 返回/继续地址
+2cb8  r28 = 0x2380                       ; handler 表（BE u16 ×12, cmdid 0..11）
+2cbc  r26 = ld.h [r23+4]                 ; cmd 表指针
+2cc0  r14 = ld.h [r23+6]                 ; scratch offset (0xc0)
+2cc4  r27 = ld.w [r26]                   ; 第 1 条命令字（BE）
+2cc8  r21 = ld.b [r23+8] & ...           ; keysize→r15
+2ccc  r26 = cmdid(r27)                   ; bits[19:16]（见 24.3 注）
+2cd0  r20 = r16 + r14                    ; key base = PD + scratch
+2cd4  r29 = r20                          ; dst 基址 = key
+2cd8  r19 = r20 + 0x40                   ; result   = key + 64
+2cdc  loop:
+2cdc    ld.b r14 = [r26]                 ; (进入时) 取首命令，随后 r26 已 +4
+2ce0    r26 += 4
+2ce4    r15 = ld.h [r28 + r26_prev_cmdid*2]   ; handler 地址
+2ce8    r14 = ld.w [r26]                 ; 下一条命令字（超前读）
+2cec    r21 = r16 + SRC_OFFSET(旧命令 byte0)
+2cf0    op=0x08 rA=r10,rB=r14            ; U：疑为间接调用 r15（或 r15/r14 参数）
+2cf4    r29 = key + DST_OFFSET(旧命令 byte3[5:0])
+2cf8    r26 = cmdid(r14)
+2cfc    r15 = keysize (0x20)
+2d00    tcam_lkp.sync r20, r19, r15      ; TCAM 查表(多字指令, 2 ds)
+2d18    st.b r14,[r29]                   ; 写 1B 到 key[dst]
+...
+2d20    r20 = ld.h [r23+0] (res_off)     ; ctx 结果拷贝
+2d24    r21 = ld.h [r23+2] (ctx_off)
+2d28    r22 = ld.h [r23+12] (=0)         ; invert
+2d2c    r23 = ld.w [r19+16]              ; TCAM status 词
+2d30    ld.d r14 = [r19] ; st.d [ctx]    ; 16B TCAM result → ctx
+2d34    r23 &= 0x80000000
+2d38    r22 = r23 XOR r22
+2d3c    op=0x04 rA=r8,rB=r0              ; 调用/跳到 r8 (0x1d94) ；r8 由调用者预置
+2d40    st.w r22,[r16+res_off]           ; results[7] @0x17c (TCAM hit bit31)
+2d44    ld.d [r19+8] → st.d [ctx+8]      ; 结果后半
+2d4c    jmp 0x2cdc                       ; 循环（终止/返回：terminator 命令如何退出未静态闭合，U）
+```
+
+- handler 表（`0x2380`，cmdid）：`2d44 PARSER_1`(1B 拷贝)、`2d50 PARSER_2`、`2d5c PARSER_4`、`2d68 PARSER_6`、`2d88 PARSER_8`、`2d94 PACKET`、`2da8 L3`、`2db8 L4`、`2e10 INGRESS_PORT`（`ext r14,r12,8,18,0; st.b → key[dst]`）、`2e1c GEM_FLOW`、`2e28 SRC_IP`、`2e50 DST_IP`。枚举见 `rdd_data_structures_auto.h:8600-8613`。
+- `0x2e28`（SRC_IP）：`op=0x0a(U); ld.b r14,[r16+161]; addis r14,8; ins r14,r29,16,0,16` → 把 **4 字节**从 `PD + parser_result[33] + 8` 写到 `key + DST_OFFSET`；`0x2e50`（DST_IP）同理但 `addis r14,0x18`。⇒ **handler 按 `DST_OFFSET`（命令字 byte3[5:0]）写 key，不按字段名写固定偏移**。因此 key 布局完全由 cmd 表的 dst 列决定；若实测 key 为 spdp@0，则执行时表项 dst 也是 spdp→0（即 **当时另有 dst 布局不同的 cmd 表在生效**）。
+- 命令字位域（`RDD_TCAM_IC_CMD_DTS`，`rdd_data_structures_auto.h:7094-7156`）：`byte0 SRC_OFFSET`、`byte1[7:4] SIZE`、`byte1[3:0] CMDID`、`byte2 bit7 ZERO`、`byte3 bit7 TERMINATOR`、`byte3[5:0] DST_OFFSET`；实测 7 条命令逐条验证 `cmdid=byte1&0xF`、`term=byte3&0x80`（term 命令 byte0=table_id，见 `port/rdpa-core/rdd/rdd_tcam_ic.c:281-324` 注释）。
+
+### 24.3 注：`0x2ccc` 的 `ext r26,r27,5,15,0` 与实测 cmdid 不符（`U`）
+
+反汇编打印 `ext r26,r27,5,15,0`（bits[19:15]，值 20 等），但 7 条实测命令 **只有 bits[19:16]（byte1 低半字节）= CMDID 全部吻合**（10,11,2,1,8,0,0）。可能 0xAD 型 `ext` 的宽度编码/位序与 0xAC 型不同（0xAC/0xAD 成对，类似 0xA8/0xA9 的 ins），**待 rnr-asm/decoder 侧确认**；不影响“handler index = cmdid”结论。
+
+### 24.4 p220 最有判别力的实验（3–4 个）
+
+| 编号 | 改动（单变量） | 观测量 | 判别 |
+|---|---|---|---|
+| **E1** | US(table5, in_vport=1) 规则仅改 **`no_fwd_action`：1→0**（其余同 us5_in1_host） | `m2_reason` 各 reason、丢包/出口计数、pktmon | `0x1e30` 若执行：bit17=0 → `0x2674` with `r30=0x213` → `0x2380`（丢弃/回收，**不会**出现 r41+18）；若仍 r41+18/照旧 → **0x1e30 未执行**（H9a 成立） |
+| **E2** | US 规则改 **action=forward**（`no_fwd=0`，并给 `to_lan/tx_flow` 或 `flow_based_forward` 组合） | 是否出现出口帧/BBH 计数/natc | 若仍 0 出口且 r41 不变 → `0x18a4` 链路整体未服务于 US；若出口 → 链路通，问题在 host/trap 编码（H9b） |
+| **E3** | 建两条单字段规则：**A 仅 `src_ip` 匹配**、**B 仅 `sport/dport` 匹配**（同 in_vport/table），分轮测 hit | 哪条规则能命中（`%*phN` 内存序）/`m2_natc hit` | 判别 fw 实际生效的 key 布局：若 **B** 命中→ fw 用 spdp@0 的表（与 host 写的 src@0 不一致 → 说明 host 写的 cmd 表未被 fw 使用）；若 **A** 命中→ key 布局一致、p218f 的 scratch 采样是别的 buffer（H9a 的采样伪影） |
+| **E4** | us5_in1_host 命中后在同一轮**导出整个 64B PD+0xc0 key + PD+0x1d4..0x1ef(res_ctx/results) + PD+0x1f0(rule ctx)**（需 host 只读补丁，lead 决定） | 各段内容是否同包自洽 | 闭合：rule ctx `no_fwd_action` 是否=1；`[r16+337]`(res_ctx[1]) 与 `r12[26:18]` 在 0x1e58 查表时的实际索引 |
+
+> 注：如 lead 不愿在 p220 打补丁，则 **E1+E3 两个纯 host 侧单变量（改 rule 字段，不改 ko）** 即可先判 H9a/H9b 与 key 布局，成本最低。
+
+### 24.5 本节新增未知
+
+- `op=0x04`（call r8）/`op=0x13`（jmp r？）/`op=0x08`（call handler）/`op=0xa0`/`op=0x0a`/`op=0xea`/`op=0xeb` 的精确语义（只从同构用法推断，`U`）。
+- TCAM 例程的 **终止/返回路径**（term 命令后如何退出循环并“返回”调用者）未静态闭合。
+- `0x1e30` 中 `0x1e68 ld.h.alt r8,[r9+r8]` 之表（`r9` 基址）内容未知。
+- US 方向是否存在 `rule_based_resolution_invoke_bridge_ds` 的对应块（未找到标签）。
+- CPU 侧 reason=41 的产生点（fw4 中未检索到直接写 41 的常量；疑为 CPU 侧缺省 reason）。
+- 附：`movi.hi r24,0x1e78` 的实际数值语义（若为 0x1e78<<16，则 r24 不可能是 0x1e78；疑反汇编对 movi.hi 打印有误或 r24 另作他用，`U`）。
+
+---
+
+## 25. §25（p220 后）：host 规则为何 r58=+30、fwd 规则为何走不到 0x278c、results[2] 归属
+
+证据基线：`/tmp/fw4.new.dis`（与 `port/rdpa-core/rdp_subsystem/runner_fw_4.c` 同源，md5 `66f8c286645ee10ac4ce4c75f7df4383`）、
+`/tmp/fw4.bin`、`port/owrt-test/logs/p220-*`、`port/xrdp/xrdp_m3_probe_main.c`、`port/xrdp/gen-src/rdd/rdd_data_structures_auto.h`、
+`kernel-4.1.45/kernel-include/sdk/rdp-include/target/rdd/rdd_ic_common.c`、`rdpa_cpu_basic.h`。
+
+> **对 §24 的更正**：§24 把 `0x278c` 称为“发送块/BB/出口”是错误的。`0x278c` 是 **CPU trap / 上送路径**
+> （把 reason 写进 CPU 消息并经 `bb_msg cmd=8` 发给 `BB_ID_DISPATCHER_REORDER`，最终进入主机 CPU ring，`m2_reason[58]` 计数）。
+> §25.1 给出逐条证据。P220-1 的 `r58=+30` 正是 30 个 `action=host` 包经过 `0x278c` 上送的直接结果。
+
+### 25.1 `r58` 是什么：fw reason 编码 = `0x38 + trap_reason`，经 0x278c→0x263c→0x2650 上送
+
+1. **fw 把 reason 写在 CPU 消息 word2 的 bits[21:16]**：`0x27c0 ins r10,r20,6,0,16`（`/tmp/fw4.new.dis` 0x27c0；
+   `r10` 是 `0x2650 bb_msg r12,r14,r10` 的第三操作数）。
+2. **`r20` 的来源（host 规则）**：
+   - `0x1e50 cbz.1 r15,0x2674`（`0x0247e99d`）：`r15 = ctx bit17`（见 25.2）。
+   - host 规则 `bit17=1` → 不跳，继续 `0x1e54..0x1e6c`：
+     `0x1e60 movi r15,0x0100` + `0x1e64 ins r15,r14,3,10,0` → `r15 = 0x100 | trap_reason`（`trap_reason` 取 `r14=ctx word0` 的 bits[12:10]）；
+     `0x1e6c jmp.0 0x2674`（`0x06800618` 目标 0x2674）的 2 个延迟槽在顺序地址 `0x1e70/0x1e74`：
+     `0x1e70 ins r12,r8,8,11,18`、`0x1e74 addis r30,r15,0x38` → **`r30 = 0x138 + trap_reason`**（trap=flow(2) → `0x13a`）。
+   - `0x2674` 公共闸：`2674 ext r8,r30,8,8,0`（取 `r30[15:8]`）；`2678 cmpi r8,0x1`；
+     **`267c beq.1 0x278c`**（1 延迟槽 `0x2680 ext r20,r30,8,0,0` → `r20 = r30 & 0xff = 0x38 + trap_reason`）。
+     `0x13a[15:8]=1` → 命中分支 → `r20 = 0x3a = 58`。
+3. **0x278c 段**（`0x278c..0x27d0`）：`cmpi r20,0x23`（若 0x23 走 `0x28ec` 特殊分支）；常规在 `0x2794..0x27c0` 从 `[r16+336]`（resolution_context[0]）、
+   `r11`、`r12` 组 CPU 消息，`0x27c0 ins r10,r20,6,0,16` 写入 reason；`0x27c8 cmpi r20,0x37`（0x37 走 0x2928 特殊分支）→ `0x27d0 jmp 0x2638`。
+4. **0x2638–0x2658 上送尾段**（与 `0x263c..0x2650` 同处一行区）：
+   - `0x2638 subis r11,r11,4`；
+   - `0x263c movi r14,0x12`；`0x2640 ins r14,r9,8,0,6`；`0x2644 bb_msg r0,r14,r0,b14=0,b13=0,cmd=0x09`（`DISPATCHER_PD_ACK`，BB_ID=0x12=DISPATCHER_REORDER）；
+   - `0x2648 ins r14,r8,10,0,6`；`0x264c ctx_sleep 0x17e4,7`；**`0x2650 bb_msg r12,r14,r10,b14=1,b13=0,cmd=0x08`**；
+   - `0x2658 jmp.0 0x23ac`。
+   对照 `rdd_data_structures_auto.h:8727-8760`（`RDD_BBMSG_TYPE`）：`cmd=8 = BBMSG_TYPE_RUNNER_REORDER_PD_WRITE`，
+   `cmd=9 = BBMSG_TYPE_RUNNER_DISPATCHER_PD_ACK`；`rdd_data_structures_auto.h:8896`：`BB_ID_DISPATCHER_REORDER = 18 (0x12)`。
+   `cmd=8 b14=1` 的 `rA=r12`（消息 word0）、`rC=r10`（消息 word2，含 reason bits[21:16]）就是写给 CPU 的 PD/消息 →
+   主机收包并计入 `m2_reason[reason]`。
+5. **reason 编号表**：`rdpa_cpu_basic.h:43-70`：0=oam、1=omci、**2=flow**、…、56..63=udef_0..7。
+   fw 内部用 `0x38 + trap_reason`（即 56+trap）编号：trap=flow(2) → **58**（在 `rdpa_cpu_rx_reason` 表里对应 58=udef_2 的名字，
+   但 host 的 `m2_reason[]` 数组直接以 fw 写出的编号 58 计数；P220-1 的 `+30` = 30 个命中包 × 1 次）。
+   → **`m2_reason[56+trap_reason]`** 是 host 规则触发的通用规则：trap=0→56，trap=2→58，trap=4→60。
+
+### 25.2 `0x1e30` 分段：fw4 只分 **host（bit17=1）** vs **非 host（bit17=0）**
+
+0x1e30 只由 `0x1dbc bset r8,31,+29`（`r8=results[7]`，目标 `0x1dbc+29×4=0x1e30`）进入——即 **`results[7].bit31==1`** 时。
+进入后（`/tmp/fw4.new.dis` 0x1e30–0x1e6c）：
+
+| 指令 | 语义 |
+|---|---|
+| `1e30 ld.b r8,[0x1bf7]` | `IMAGE_4_IC_DEBUG_COUNTER_MODE`（`rdd_runner_defs_auto.h:1128`），默认 0 |
+| `1e34 ld.d r14,[r16+496]` | `r14 = TCAM rule ctx word0`（PD 0x1f0：host 写入的 16B `RDD_RULE_BASED_CONTEXT_ENTRY_DTS`，由 TCAM 引擎回填到 PD 496..511），`r15 = word1` |
+| `1e38 cbz r8,0x1e48` | 调试计数器关（0）→ 跳过 0x1e3c–0x1e44（读 ctx word2 的 cntr_id `[r16+504]` + `op=0xa6`） |
+| `1e48 ext r15,r14,1,17,0` | **`r15 = ctx word0 bit17 = no_fwd_action`**（`rdd_ic_common.c:84-91`：forward→0；host→1；drop/none→0） |
+| `1e4c ld.b r8,[r16+337]` | `res_ctx[1]` |
+| `1e50 cbz.1 r15,0x2674` | **`bit17==0`（forward 或 drop）→ 跳 0x2674**；延迟槽 `1e54 movi r30,0x213` **两种情况都先执行** |
+| `1e54..1e6c`（host 路径） | `movi r30,0x213`；`ins r8,r12,1,26,8`；`shli r8,r8,1`；`movi r15,0x100`；`ins r15,r14,3,10,0`（`trap_reason`）；`ld.h.alt r8,[r9+r8]`；`jmp 0x2674`，延迟槽 `1e70 ins r12,r8,8,11,18`、`1e74 addis r30,r15,0x38` → `r30=0x138+trap` |
+
+两条路在 `0x2674` 分流：
+- **host → `r30[15:8]=1` → `0x267c beq 0x278c`** → reason=0x38+trap → CPU（25.1）。P220-1 实测走通。
+- **forward/drop → `r30=0x213`（[15:8]=2）→ `beq` 不成立 → `0x2680 ext r20,r30,8,0,0=0x13` → `0x2684 jmp.1 0x2380`**。
+
+### 25.3 forward（以及 drop）在 fw4 中实际走向：`0x2380` 回收循环——既不 trap 也不发 TX
+
+`0x2380..0x23e0`（`/tmp/fw4.new.dis`）：
+```
+2380 ld.w r14,[r16+328]      ; pd W2（P220-3 buf0 W2=0x449c0081）
+2384 ext r8,r14,9,18,0
+2388 shli r15,r8,1
+238c movi r8,0xa8
+2390 bclr r14,26,+5          ; 测 pd W2 bit26
+2394 ld.h.alt r8,[r9+r15]
+2398 jmp 0x23a8              ; 2 ds：239c ext r8,r8,8,0,0；23a0 U
+23a8 ext r8,r11,10,22,0
+23ac ld.b r17,[r16+336]      ; res_ctx[0]
+23b0 movi r18,0x12
+23b4 bclr.2 r17,7,+8         ; bit7==0 → 0x23d4
+23b8 ins r17,r0,1,0,7        ; bit7←0
+23bc movi r14,0x30           ; BB_ID_SBPM
+23c0 movi r18,0x0
+23c4 ext r15,r11,7,14,0
+23c8 subs r19,r15,r1
+23cc bb_msg r0,r14,r18,b14=0,b13=1,cmd=0x07   ; SBPM free（RX_SBPM_BUFFER_FREE / BH_TX_REPORT_NACK）
+23d0 movi r18,0x1e
+23d4 call 0x0140
+23d8 st.b r17,[r16+336]
+23e0 jmp 0x263c              ; 2 ds → cmd=9、ctx_sleep、cmd=8 后 jmp 0x23ac 循环
+```
+要点：
+1. `0x263c/0x2644/0x264c/0x2650` 这一段末尾的 `cmd=8`（`REORDER_PD_WRITE`）**不是给 CPU 的 reason 上送**：
+   fwd 路径里 `r10/r11/r12/r13` 一直是 `0x17e4`/`0x2380` 读出的 PD 原值（`r10..r13 = PD W0..W3`，来自 `0x17e4 ld.d r12,[r16+328]`、`ld.d r10,[r16+320]`），
+   `0x23a8 ext r8,r11,10,22,0` 取的是回到 `DISPATCHER_REORDER` 的 reorder 槽号，并没有 `0x27c0` 那样的 reason 写入。
+   P220-2/3 的实测正是：`r58=0`、各 NIC `rx_packets` 0 增长。
+2. **fw4 全局（51 个 `bb_msg`）没有任何发往 TX 端口的消息**：
+   `rdd_data_structures_auto.h:8727-8760` 列出的 `bb_msg cmd` 语义 + 各站点 dest：
+   - `cmd=1`：`0x01a8`/`0x106c` → dest `0x30`（SBPM alloc）；`0x0594`/`0x05d4`/`0x0678` → `r20=0x17`（FPM alloc，见 `0x056c movi r20,0x0017`）。均**不是** `BBMSG_TYPE_BBH_TX_PACKET_DESCRIPTOR` 的 TX 用法。
+   - `cmd=2/3/6/7`：FPM/SBPM、`0x17`/`0x30`；`cmd=8`：dest `0x12`（DISPATCHER_REORDER）为多；`cmd=9`：同上；`cmd=0x0b`：`REORDER_TOKEN_REQUEST`。
+   - **没有 dest ∈ {`BB_ID_QM_BBHTX(28)`、`BB_ID_TX_XLMAC0_0_10G(32)`、…、`BB_ID_TX_PON_ETH_PD(46)`}** 的 `bb_msg`。
+   - 12 处 `dma_wr` 也只服务 RX 缓冲/头部搬移（如 `0x25f8`、`0x2768`、`0x28d8`、`0x2918`、`0x1cb4`），没有向 TX PD/BBH-TX FIFO 的写。
+3. **结论**：在本 fw4 中，**TCAM IP_FLOW 规则命中后，`action=forward` 的 ctx（`no_fwd=0, no_fwd_action=0`）不会让 fw4 把包发往任何出口**；
+   它和 `action=drop` 走完全相同的 `0x1e50→0x2674(r30=0x213)→0x2380` 回收路径（差异只在 ctx 的 `no_fwd` 位，fw4 此段未读 `no_fwd` 位）。
+   因此 P220-2/3 的静默丢**不是**某个结果字段/counter 配错，而是 **fw4 的 TCAM 路径没有 forward 出口**。
+   这一条解释了两个 P220 现象：`r58=0`（没走 0x278c）且 0 出口（没发 TX）。
+4. **`0x1e78..0x1ebc` 块（看 cfg/结果后 `jmp 0x149c`）在静态反汇编中没有入口**：
+   `grep "byte 0x1e78\|byte 0x1e70"` 无分支目标，只有顺序落入（`0x1e6c jmp` 之后）；
+   它可能是死代码或经未识别计算跳转（`op=0x04/0xa0`，`U`）到达。若它是“真正的 forward 出口”，需解开 `0x1e00 ffs` 表之外的另一张 dispatch 表（`U`）。
+5. **`flow_based_forward`（ctx bit16）在 0x1e30–0x1e6c 没被读**：P220-3 的 ctx `000100a1`（`flow_based_forward=1`）与 P220-2 的
+   `400000a1`（`tc_to_q=1`, pkt 模式）在 fw4 这一段的表现相同（都因 `no_fwd_action=0` 进 0x2380）。
+   ⇒ **仅凭 host 侧 ctx 字段（to_lan/tx_flow/queue/flow_based_forward/tc_to_q）无法让 TCAM forward 走到 0x278c**；
+   能进 0x278c 的唯一 ctx 条件就是 `no_fwd_action(bit17)=1`（即 `action=host`）。
+6. 关于 P220-4（drop）：`rdd_ic_common.c:91-95` drop→`no_fwd=1, no_fwd_action=0`，与 fwd 一样进 0x2380 → 预期同 P220-2（静默丢 + r58=0）。
+
+### 25.4 附：P220-3 diff 的补充（`res7_b31=0` 的路径）
+
+P220-3 dump buf0 是 `res0..7 = 0,0,80000000,0,0,0,0,0`（`res7_b31=0`，见 `p220-P220-3-e5all.txt:6-8`），
+所以 P220-3 的包在 `0x1dbc` **未**进 0x1e30，而是走 `0x1dc0`（`results[2].bit31==1`）→ `0x1dcc..0x1dfc`
+（`r25 = actions|0x10000`，`ffs` → 无 action → idx 16 → 表 `0x1fc0`[16]=`0x2450` header-update）→ `0x259c`（TX_FLOW[idx=[342]&0x1ff]）…
+→ 最终仍在 `0x2638/0x23ac` 回收，无出口。这说明：**无论走 0x1e30 还是 action 表，fw4 都没有 TX 出口**。
+（注：buf1 的 `res7=0x80000000`/ctx 内容是更早 p210/p216 实验残留；`e5_dump_pb` 打印未清零，因此 `res2_be=80000000` 在 P220 无 NATC 安装时也可能是残留，见 25.5。）
+
+### 25.5 `results[2]`（PD 360）含义与写入者
+
+`r[i]` 在驱动里读 PD `+352+i*4`（`xrdp_m3_probe_main.c:4773-4774`），故 `results[2] = [r16+360]`。fw4 写它的两处：
+- **NATC 命中**：`0x2a24 op=0x04`（U）→ `0x2a28 movi.hi.z r8,0x8000` → **`0x2a2c st.w r8,[r16+r15]`**
+  （`r15 = [0x1be8] 低 16 位 = 0x0168 = 360`，见 `0x29b8 ld.h r15,[r19+0]`、表 0x1be8 = `0168 0180 00b8 0004`）→ 写 `results[2] = 0x80000000`（bit31=1）。
+  即 `results[2].bit31` = **NATC（flow cache）命中标志**，`0x1dc0` 用它做门。
+- **TCAM/表查找完成**：`0x29a0 cbnz r8→0x29b0`；`0x29a4 movi r8,0x2`；`0x29a8 ins r30,r8,8,0,8`（`r30` 原值保留 bits[8:0]）；
+  `0x29ac st.w r14,[0x23b0]` → 当 `[0x23b0]==0` 时把 `results[2][15:8]=2`（`r30` 的写回在未识别链上，`U`）。
+  这与 `0x1f10 ext r15,r30,8,8,0; cmpi r15,0x3`（`0x1f14`，要求 [15:8]==3）等块配合，是 fw 内部“TCAM lookup 状态码”的用法。
+
+**残留问题（U）**：P220 没有 `m2_natc_added`（`p220-P220-3-e5all.txt:4`），但 buf0/buf1 都显示 `res2=80000000`。
+最可能是 **PB 未清零导致上一轮（p210/p216 NATC 实验）数据残留**；p221 第一次 dump 前应对 PB 的 0x160..0x17f / 0x0c0..0x11f 打快照或清 0 再复测以区分。
+
+### 25.6 F2（`actions=0x200`）映射核对 + D/F 是否真进 entry2/3
+
+- `rdpa_ip_class_basic.h` 的 `rdpa_fc_action`：bit9 = `dslite_tunnel`。
+- `port/rdpa-core/rdd/rdd_ip_class.c` 的 `_map_rdpa_to_rdd_actions`（:39-98）：ds 方向 `dslite_tunnel` → **`ACTION_ID_DEFAULT`=14**（RDD bit14=0x4000）；
+  反向 `_map_rdd_to_rdpa_actions`：`ACTION_ID_DEFAULT/GRE_TUNNEL` → rdpa bit11 = **`l2gre`=0x800**。
+- 实测 F2 decode = `0x800` ⇔ RDD 写入 bit14 ⇒ **F2 走 handler 表 `0x1fc0`[14] = `0x12ac`（DEFAULT/NOP 类），不是 [11]=0x0dd8（IPBITS_US）**。
+  F2 不是“映射错了”，而是 **dslite 在 ds 方向被映射成 DEFAULT**，仅证明该映射；它没有进入任何 TX 路径（同 25.3）。
+- handler 表 `0x1fc0`（17 项 u16，来自 p213 dmem）：`[0]=0x0c00(TRAP),[1]=0x17c4(POLICER),[2]=0x0b80(TTL),[3]=0x12b0(SPDSVC),[4]=0x0cc4(DSCP),
+  [5]=0x0a30(NAT_DS),[6]=0x0bfc(GRE),[7]=0x0d3c(OPBITS_DS),[8]=0x0ec4(IPBITS_DS),[9]=0x0ffc(PPPOE),[10]=0x0ad8(NAT_US),
+  [11]=0x0dd8(OPBITS_US),[12]=0x0f60(IPBITS_US),[13]=0x1038(DS_LITE),[14]=0x12ac(DEFAULT),[15]=0x1674(LLC_SNAP),[16]=0x2450(header-update)`。
+  `0x1e00 ffs r8,r25` 取最低置位（`0x1df8 movi.hi r25,0x10000` 保底 bit16）→ 无 action 时必进 [16] `0x2450`。
+- D（TTL，RDD bit2=0x4）→ handler[2]=`0x0b80`；F（SPDSVC 0x2000 → 注意 SPDSVC 的 RDD 位是 bit3=0x8，见 `_map_rdpa_to_rdd_actions`
+  `service_queue` 无映射、`spdsvc`→`ACTION_ID_SPDSVC`=3；host 日志 decode 的 `0x2000` 是 rdpa 位而 RDD 侧是 bit3）→ handler[3]=`0x12b0`；
+  两者都不改变“无 TX 出口”的结论（P220-3 即便走 action 表最后仍回到 0x2638/0x23ac 回收，且 P220-D/F 实测 0 出口、r58=0）。
+
+### 25.7 建议的 p221 变体（≤4 个，均只改参数/单变量；若允许改代码再加 T5）
+
+| # | 规则 | 目的 | 预期/判定 |
+|---|---|---|---|
+| T1 | `add table=5 match=0 in=1 action=host trap=0`（再 `trap=4`）各 10 包 | 验证 reason = `56+trap`（25.1） | 预期 `m2_reason[56]+=10`、`m2_reason[60]+=10`，包上 CPU |
+| T2 | `action=drop ...`（P220-4）与 `action=host` 各 10 包，先清 PB 后再 dump | 验证 drop 与 fwd 同走 0x2380；验证 `res2` 是否残留 | 预期 drop：r58=0、0 出口、清除后 res2 不含 0x80000000（除非 NATC hit） |
+| T3 | `action=host` + `forw_mode=pkt`（host 语义=flow；修 bug 前）与 `forw_mode=flow`（host 语义=pkt），各 10 包 | 排除 `forw_mode` 字段对 host 路径影响；确认 `flow_based_forward` 不改变 0x278c 可达性 | 预期两者 r58 均 +10（host 只看 bit17） |
+| T4 | `action=fwd to_lan=1 egress=2 tx_flow=2 queue=161 forw_mode=pkt`（=flow ctx） | 确认 P220-3 结果可重复，且 `res7_b31`、`res2` 在清 PB 后取值 | 预期 0 出口、r58=0；若 dump 仍见 `res2=0x80000000` 而 `m2_natc_added=0`，则确认是残留 |
+| T5（需写代码，只读约束下仅建议） | debugfs 旋钮 `cpu_redirect_mode`（DMEM `0x1bf9`）与 `ctx word0` bit16/bit17/bit25 独立覆盖 | 验证 `0x262c [0x1bf9]` 分支、`no_fwd` bit25、`flow_based_forward` 是否影响 fw4 路径 | 若 0x1bf9≠0 时仍无 TX，则 fw4 确实无 TX 出口 |
+
+**若 T1-T4 全部证实 25.3**：TCAM IP_FLOW 的 forward 在 fw4 下不可行，硬件加速路线应转回 **L2 ARL 硬件桥接（p206 已验证）** 或
+**NATC flow-cache 路径**（需要另解 p208/p210 的 NATC hit 无出口问题——那属于 `0x2a0c→0x2a24` 后的另一条链，本 § 不展开）。
+
+### 25.8 本节新增未知点
+- `0x2380` 段在 P220-2/3 是否真的执行到（vs 在 `0x266c..0x2684` 之前别处退出）——静态路径支持，但未用未定义指令 `op=0x04/0x50/0xa0/0xeb` 的实际语义验证；
+- `0x1e78..0x1ebc → 0x149c` 块的入口：反汇编无静态来路，疑为死代码或计算跳转；若它是 fwd 出口，入口条件未知；
+- `[0x23b8]`（二次 lookup 使能）与 `0x1e30` 里 `[0x1bf7]`（调试计数）在现网是否被任何 host 路径改写；
+- `0x2380` 中 `ld.h.alt r8,[r9+r15]` 的表基址 `r9` 与内容（`U`）；
+- `results[7]` 的写入者与 bit31 含义（P220-1 host 时=1、P220-3 buf0=0，无法从 fw4 找到写点，`U`）。
+
+---
+
+## 26. §26：p206 硬件桥接 vs E5 flow-cache —— L2 路径为何成功、E5 为何失败、缺什么
+
+> 起因：§25 末结论把 TCAM IP_FLOW 的"无 TX 出口"归为 fw4 无 TX 命令。但 p206（`tx_qos_map=1`）的 **硬件 L2 桥接转发** 是 100% 走通的（`docs/plans/M8-hwaccel-p206-results.md:46-76,100`；`docs/plans/M8-hwaccel-WRAPUP.md:13,16,18`：hw 909.36/909.86/916.84 Mbps、idle 99.5%、softirq 0%、netdev rx=0）。而 reconfig 显示 4.1.45 的 L2 桥接由 **ARL hash + forwarding matrix（硬件查表直出）** 完成，**不走 fw4**。于是必须逐段对照两条路径并回答四个问题。
+
+### 26.0 结论摘要（先读）
+
+1. **p206 的硬件 L2 桥接一次都不进 fw4**：
+   - 4.1.45 `docs/plans/M8-hwaccel-recon-stock.md:18,79-88`：L2 跨 vport 转发 = 入口 vport → 硬件 `HASH_TABLE_ARL` 查表（key=vid/mac）→ result `vport=N` + `da_match_action_fwd=1` → **按 N 从出向调度直接发出**；不经 CPU host ring，也不经 TCAM/NATC。
+   - fw4 反汇编无任何 ARL/hash/bridge 查表指令：`/tmp/fw4.new.dis` 全程只有 4 处 `natc_lkp`（`0x2a0c/0x2a20/0x2a7c/0x2a88` 一带）和 4 处 `tcam_lkp`（`0x2d04` 等），**hash 查表 0 处**（§25.1 已就地 grep）。
+   - 因此 p206 的转发与 `0x2450` 之后的 header_update / `bb_msg cmd=8` / `[0x1be8]` / `results[2]` / `results[7]` / `CPU_REDIRECT_MODE` **全部无关**。p206 的成功只依赖：ARL 项 + 转发矩阵/桥 hash（vport1..5）+ DS TX qos mapper（`tx_qos_map=1`）。
+2. **E5 flow-cache 的"无出口"不是"fw4 没 TX 命令"**：fw4 **确实有**发帧路径 —— `0x2a2c` 写 `results[NAT_CACHE]=0x80000000` → `0x1d90..0x1e2c` 分派 → handler 表 `0x1fc0`（DMEM，17×u16 BE；`0x1fc0[0]=0x0c00` TRAP、`[1]=0x17c4`、`[2]=0x0b80`(TTL)、`[3]=0x12b0`(SPDSVC->0x2944? 见 24.1)、`[5]=0x0a30`、`[7]=0x0d3c`、`[13]=0x1038`、`[14]=0x12ac`、`[16]=0x2450` header_update）→ 汇入 **`0x266c..0x2684` 公共闸** → `0x2380..0x23e8`（PD 组装 + `bb_msg cmd=7` SBPM free）→ **`0x23a8..0x2658` 回收循环** → `0x2644 bb_msg cmd=9`（DISPATCHER_PD_ACK，dest=`0x12|(r9<<6)`）、`0x2650 bb_msg cmd=8`（RUNNER_REORDER_PD_WRITE，`b14=1,b13=0`，rA=r12/rB=`0x12|(serial<<6)`/rC=r10）。
+   - 也就是说 E5 缺的不是"TX 引擎"，而是**进入 `0x2380` 之后仍无帧出**的条件/字段；并且 §25.3 的"TCAM 路径无出口"结论需修正：**TCAM IP_FLOW（res7）与 NATC（res2）共用同一套 `0x266c→0x2380→0x23a8→0x2650` 出口机制**，区别只在进入 handler 前的 `r12`(tx_flow/tx 位) 与 `r10`(queue) 来源。
+3. 真正卡点重新定位到三点（按证据强弱）：
+   - **(A) `0x2380..0x23e8` 对 PD W2 的依赖**：`0x2380 ld.w r14,[r16+328]`（pd W2）；`ext r8,r14,9,18,0` 取 `(lan<<8)|ingress_port` 做 `r9+2*index` 的 u16 查表（`0x2394 ld.h.alt r8,[r9+r15]`）；`0x2390 bclr r14,26,+5` 判 `pd W2.bit26`(lan)；`0x23a8 ext r8,r11,10,22,0` 取 **serial_num**（pd W1[31:22]）作 reorder id（`0x2648 ins r14,r8,10,0,6`，r14=0x12|serial<<6，bit19:10 = `serial<<6` 的 bit13:4→ 实际 `0x12 | (serial & 0x3FF)<<6`）；`0x23c4 ext r15,r11,7,14,0`（bn_num）在 `0x23c8 subs r19,r15,r1` 与 SBPM free 的 `cmd=7`（`0x23cc bb_msg ... 0x30 ...`）配合。
+   - **(B) `0x266c..0x2684` 公共闸的 `r30` 语义**：`r30[15:8]` ∈ {1 → `0x278c` CPU 流程, 2 → `0x2380` 回收/出口流程}`，`r30[7:0]` 是 reason/idx（host 路径 `0x1e6c` 组 `0x138+trap` → 0x13x；NATC 顶层分派给 `r30=0x249`（`0x1d90`）或 `r30=0x213`（TCAM 走 `0x2674` 时 `0x1e54` 赋））。**P220-3/A 的 value 若 r30 不是 0x2xx 而是 0x1xx，`0x267c` 会判 `r8==1` 走 `0x278c`（CPU 消息）而非 `0x2380`** —— 这是"hit 后 r58=0 且无出口"一条可能解释（U，需动态确认）。
+   - **(C) `0x278c..0x27d0` 的 CPU 消息组装**：`0x278c cmpi r20,0x23; beq 0x28ec`（reason==35=udef_3 特殊），`0x27b8 ins r10,r20,6,0,16`（r20 低码进 r10[21:16]）、`0x27bc ins r10,r0,1,0,22`（bit22=0）、`0x27c4 cmpi r20,0x37; beq 0x2928`、`0x27cc jmp 0x2638` —— 走 `0x2638..0x2650` 的 `cmd=9`+`cmd=8` 是给 **dispatcher** 的；`r10` 的 bit22 与 `0x27d4 movi r14,0x010c; ins r10,r14,9,0,7`（queue=0x44? 0x010c 9 位=0x10c→r10[15:7]）说明 `0x278c` 路径复用同一 `0x2638` 尾段发 `cmd=8`。
+4. **p206 路径给 E5 的启示（硬件直出 vs fw4 出口）**：
+   - L2 ARL 直出 = **硬件管线在 fw4 之前（或并行）就把包发走**，因此**想绕开 fw4 的 CPU 往返，应把转发规则放进 ARL/forwarding matrix（L2）而不是 flow-cache/TCAM 结果**。E5 的 NATC/TCAM 结果即使正确命中，也必须经 fw4 的 `0x266c→0x2380→bb_msg cmd=8` 出口，而该出口机制当前的字段/条件未打通（p214/p220 六轮皆 0 出口）。
+   - 若坚持 L3/L4 flow-cache 路线，下一轮必须验证 **(A)(B)(C)**（见 26.6 p221 建议）。
+
+### 26.1 两条路径在 4.1.45 里的定位（不是猜测，来自源码/清单）
+
+| 路径 | 入口查表 | 结果位置 | 谁完成"发" | 证据 |
+|---|---|---|---|---|
+| L2 硬件桥（p206 成功） | 硬件 ARL hash（`HASH_TABLE_ARL` 1024×60-bit key） | result `vport=N` + `da_match_action_fwd=1` | **RX/TX 管线内的 ARL 结果 → 出向调度直接发送**；不经过 fw4 | `M8-hwaccel-recon-stock.md:18,79-88`；`rdd_bridge.c` 泛洪/转发矩阵；fw4 无 hash 查表 |
+| L3/L4 NATC flow-cache（p208/p210/p214/p220 失败） | `0x29c0..` `natc_lkp.sync` 查 `0x1be8` 指向的 cfg（`[+0]=res=0x168`→results[2]、`[+2]=ctx=0x180`→flow_cache[0]、`[+4]=key=0xb8`） | 命中：fw 写 `results[2]=0x80000000`（`0x2a2c`），`0x2a24 op=0x04` 跳 `0x1d90`→后续；未命中：`0x2a64` 二次查 `[0x23b8]`→`0x2a90` cache fill | fw4：`0x1d94..0x2668`（handler 表 `0x1fc0`）→ **`0x266c..0x2684` → `0x2380..0x23e8` → `0x23a8..0x2658` → `0x2650 bb_msg cmd=8`**（+`0x2644 cmd=9`） | §10–§25；`/tmp/fw4.new.dis`；b157–b266 |
+| L3 TCAM IP_FLOW（res7） | `0x2cb8..` `tcam_lkp`（cfg=`0x1ae0` 硬编码 IP_FLOW_DS，cmd_table=`0x1e80`） | 命中：`results[7]` bit31=1（`0x1dbc bset r8,31,+29 → 0x1e30`）；`0x1e30 ld.d r14,[r16+496]`（IP_FLOW ctx word0/1）`0x1e48 ext r15,r14,1,17,0`（bit17=`no_fwd_action` 反向位） | 同 NATC 的 fw4 出口（`0x1e50 cbz.1 r15,0x2674` → 直接进 `0x266c`，**没有 header_update/L2 头改写**），因此 TCAM 的 forward 走 fw4 而非硬件直出 | §21/§24/§25；b313 |
+
+**关键点**：recon-stock 说"hw L2 桥 = ARL 查表直接发出"，而 fw4 只做 `natc_lkp`/`tcam_lkp`/L2 header 改写/CPU 消息 —— 所以 **p206 与 E5 是两条完全不同的数据路径**，p206 的成功不能直接证明 fw4 出口机制可用；反过来，E5 的失败也不否定 p206 路线。
+
+### 26.2 问题 1：p214-A / D / F / F2 与 p220-3 的 fw4 控制流
+
+以下地址为 `/tmp/fw4.new.dis`（fw4 2.4.0.168516，md5 `66f8c286645ee10ac4ce4c75f7df4383`）。
+
+**(1) 公共前缀（每包进入 fw4 的头部）：**
+- `0x186c ld.w r17,[r16+128]`：parser_result 低字（`r17` = 包解析结果，含 `lan`/`proto`/`action` 等位；`0x18a0 bset r30,+180→0x1b70`，`0x18a4 ld.b r8,[0x1b6d]` FORCE_IC_IP_FLOW 全 0 → `0x18b0 jmp 0x29b4`，2 个延迟槽 `0x18b4 movi r19,0x1be8`、`0x18b8 movi.lo r8,0x1d94`）。
+- `0x29b4 bclr.1 r17,11,+89`：若 parser_result bit11==1 → `0x2b18`（U 区）；否则 `0x29b8 ld.h r15,[r19+0]`（=0x168 res_offset）、`0x29bc bset r17,5,+29`（bit5==1 → `0x2a30`？ U 区 0x2a30 是 hit 后; 需核）。
+- **NATC 查表**：`0x29c0` 组 key/ctx → `0x29f4 st.w` → `0x2a0c natc_lkp.sync r14,r21`（r21=`r16+0x180`，即 flow_cache[0] 被引擎写入/读取）→ `0x2a18 ld.w r20,[r21]`（control word）→ `0x2a20 bclr r20,30,+17`（bit30=0 → miss `0x2a64`）→ 命中 `0x2a24 op=0x04`（跳 `0x1d90`？U）→ `0x2a28 movi.hi.z r8,0x8000`（r8=0x80000000）→ `0x2a2c st.w r8,[r16+r15]`（r15=0x168 → **results[2]=0x80000000**）→ `0x2a30..0x2a5c` 读 `[r16+161]` 写 `0xa8/0xac`（`0x2a3c/0x2a4c movi.hi r14,0xa8/0xac`；`op=0xeb`×2）→ `0x2a60 jmp.0 0x29c0`（0 延迟槽）。
+- **`0x1d90..0x1e2c` 分派**（`0x1d94 ld.h r8,[r16+442]; 0x1d98 st.h r8,[r16+344]`；`0x1d9c ld.w r30,[r16+352]` res0 bit31==1 → `0x2674`；`0x1da8 ld.w r30,[r16+356]` res1 bit31==1 → `0x2674`；`0x1db4 ld.w r8,[r16+380]; 0x1dbc bset r8,31,+29` → res7 bit31==1 → `0x1e30`；`0x1dc0 ld.w r30,[r16+360]; 0x1dc4 beq 0x2674` res2 bit31==0 → `0x2674`；否则 flow 路径：`0x1dcc ld.b r8,[r16+408]`（flow ctx +24 = **queue**）→ `0x1dd0 ins r10,r8,9,0,7`（r10[15:7]=queue）；`0x1dd4 ld.h r8,[r16+442]`（`to_lan<<8|tx_flow`）→ `0x1dd8 ins r12,r8,8,0,18`（r12[25:18]=tx_flow）；`0x1ddc ld.h r25,[r16+406]`（ctx +22 = **actions u16 BE**）；`0x1de0 ins r8,r0,22,0,9`（r8=低9位=to_lan<<8|tx_flow）→ `0x1de4 bset.1 r25,1,-426`（actions bit1==1 → 0x1d9c?）→ `0x1d94 st.h [344]`?）；`0x1de8 movi.lo r19,0x1dec`；`0x1dec andis r0,r17,0x800000; 0x1df0 bne.1 0x2664`（parser_result bit23==1 → `0x2664 jmp.1 0x278c` **CPU 消息**）；`0x1df4 st.h r8,[r16+342]`（**=to_lan<<8|tx_flow**，即 [342]）；`0x1df8 movi.hi r25,0x0001`（r25 |= 0x10000）；`0x1dfc movi r19,0x1fc0; 0x1e00 ffs r8,r25; 0x1e04 ins r19,r8,5,0,1`（handler 表 index = ffs bit）；`0x1e10 ld.h r8,[r19]`；`0x1e14..0x1e28 op=0xa0/op=0x04`（跳转，U）；`0x1e2c jmp.0 0x266c`。
+- **结论**：p214-A（idx=0x102 valid、actions=0）：`r25=0x10000` → ffs=16 → handler `0x1FC0[16]=0x2450`（`processing_header_update`：L2 头改写 + `[342]=idx` + 尾部 `0x2668 movi r20,0x002a`？）；D（actions=TTL）→ `r25=0x10004` → ffs=2 → `0x1FC0[2]=0x0B80`（`action_ttl_decrement`）；F（SPDSVC）→ `r25=0x10000|0x2000=0x12000` → ffs=17? 表长 17（0..16），若 `ffs=17` 越界读 `0x1FC0+34`（=0x1FE2，sanity `0x1fe4` 前）→ 读到 0 会怎样 U；F2（`actions=0x200` → RDD `0x800`）→ 具体见 26.5。
+- **汇总**：A 与 D/F/F2 都没到 `0x2644/0x2650` 的 `bb_msg`，故 0 出口的原因一致落在 **`0x266c..0x2684` 的闸**或更早的 handler 退出。A 走 header_update（`0x2450`），已知其尾部 `0x2668 movi r20,0x2a; 0x266c bset.1 r25,3,+182`——但执行到 `0x266c` 前需过 `0x2664 jmp.1 0x278c`、`0x25b4`、`0x25ec`、`0x261c`、`0x2624`、`0x2634` 等闸（见 26.2(2)）。
+
+**(2) `0x266c..0x2684` 公共闸 + `0x2380` 出口块：**
+- `0x266c bset.1 r25,3,+182`：r25 bit3（actions bit3=RDD `ACTION_ID_SPDSVC`？）==1 → `0x2944`（SPDSVC handler）。注意 **NATC/TCAM 分派也把 `r25` 装成 `0x10000|actions` 并单独 `r25` 用于 `0x266c`**，所以 `actions bit3` 会在此改道。
+- `0x2674 ext r8,r30,8,8,0`（r30[15:8]）→ `0x2678 cmpi r8,1` → `0x267c beq.1 0x278c`（**==1 走 CPU 消息**）→ `0x2680 ext r20,r30,8,0,0`（r30[7:0]）→ `0x2684 jmp.1 0x2380`（**!=1 走 0x2380 回收/出口**）。
+- 因此 **只要各 handler 以 `r30=0x2xx` 收尾，`0x2380` 必被执行**；若 handler 留下 `r30` 为 0x1xx（如 host trap 路径的 0x13x），则转 `0x278c` CPU。**p214-A 的 `r30` 由谁决定**：`0x2450` 途中未改 `r30`，而 `0x1dc0` 在 flow 路径时把 `r30 = results[2]`? 不，`0x1dc0 ld.w r30,[r16+360]` 确实 **把 r30 载成 results[2] 的值（0x80000000）**，然后 `0x1dc4 beq`（bit31==1 不跳），之后 **r30 再未见改写**（`0x2450` 前 `0x1d90 movi r30,0x249` 被 0x1dc0 覆盖；此后到 `0x266c` 只有 `0x1e14` 区可能改，但那在 TCAM 侧）→ 到 `0x2674` 时 **r30=0x80000000** → `r30[15:8]=0x00` ≠1 → `0x2680 r20=r30[7:0]=0` → `jmp 0x2380`！
+  - **这是一个关键的自洽点**：flow 路径（res2.b31=1）经过 `0x1dc0` 后 `r30` = results[2]（0x80000000），于是 `0x2674` 判 `[15:8]` = 0 → 走 `0x2380`（不是 `0x278c`）。而 **`0x2380` 的 `0x2390 bclr r14,26,+5`（pd W2.lan）与 `0x23a8` 的 `ext r8,r11,10,22,0`（serial_num）用的是 PD 原值**，与我们写入的 ctx fields 无关 —— 因此 **flow 路径应该能进 `0x2380`**，26.0 的 (B) 猜测（r30 不对）**对 NATC 路径不成立**（只在 TCAM 的 `0x1e50` 强赋 `r30=0x213` 时成立，而 0x213 的 [15:8]=2 → 仍走 0x2380）。→ **卡点在更后：`0x2380..0x2658` 内部**。
+- **`0x2380..0x23e8`**：
+  - `0x2380 ld.w r14,[r16+328]`（pd W2）→ `0x2384 ext r8,r14,9,18,0`（index=(lan<<8)|ingress_port）→ `0x2390 bclr r14,26,+5`：pd W2 bit26（lan）==0 → 跳 `0x23a4`（U 以为 `0x23A4` 是 delay slot），否则 `0x2394 ld.h.alt r8,[r9+r15]`（表基址 r9 U）→ `0x2398 jmp 0x23a8`（ds `0x239c ext r8,r8,9,0,8`、`0x23a0 op=0x50`）。
+  - `0x23a8 ext r8,r11,10,22,0`（**serial_num（pd W1[31:22]）**）→ `0x23ac ld.b r17,[r16+336]`（resolution_context[0]）→ `0x23b0 movi r18,0x12` → `0x23b4 bclr.2 r17,7,+8`：若 r17 bit7==1 → `0x23b8` 的 `ins r17,r0,1,0,7`（清 bit7），`0x23bc movi r14,0x30`（BB_ID_SBPM=48），`0x23c4 ext r15,r11,7,14,0`（bn_num），`0x23c8 subs r19,r15,r1`，`0x23cc bb_msg r0,r14,r18,b14=0,b13=1,cmd=0x07`（SBPM free）→ `0x23d0 movi r18,0x1e`；若 bit7==0 → `0x23d4 call 0x0140`（`0x0140 bset r13,30; ret.yield`，延迟槽 `movi r14,0x17; bb_msg ... 0x17 ... cmd=3` = 写 FPM 计数）。
+  - `0x23d8 st.b r17,[r16+336]`（回写 resolution_context[0]）→ `0x23e0 jmp 0x263c`（ds `0x23e4 movi r14,0x12`、`0x23e8 ins r12,r1,1,0,31` → 置 **r12 bit31**）。
+  - 注意：`0x23a8` 的 `ext r8,r11,10,22,0` 得到的 **serial_num** 只在 `0x2648` 被用（`ins r14,r8,10,0,6` → 作为 reorder id 低 10 位）；**r8 在 0x23cc 之后也没被改**。若 `pd W1` 的 serial_num 为 0（NIC 发来的包由 RX 填写，通常非 0），reorder id=0。
+- **`0x2638..0x2658`**：
+  - `0x263c movi r14,0x12` → `0x2640 ins r14,r9,9,0,6`：**r9 的 bit3:0？** 不——`ins r14,r9,9,0,6` = 把 r9[8:0] 插到 r14[14:6]；r14 原=0x12（二进制 `0..0 10010`），r14[14:6] 覆盖为 r9 低 9 位。**r9 从哪来？** 上面 `0x23a8` 区未改 r9；进入 `0x2380` 前 r9 应是 **flow ctx/queue** 或 **cmd 参数**（U；`0x29a0` 区曾 `movi r8,0x2`；r9 疑似由 `0x2a24`/`op=0x04` 设置）。若不设，r9 可能是残留值。
+  - `0x2644 bb_msg r0,r14,r0,b14=0,b13=0,cmd=0x09`（DISPATCHER_PD_ACK；rA=0，rB=r14=`0x12|(r9&0x1ff)<<6`，rC=0）。
+  - `0x2648 ins r14,r8,10,0,6`（r14=`0x12|(serial&0x3ff)<<6`）、`0x264c ctx_sleep 0x17E4,7`（延迟槽 7）、**`0x2650 bb_msg r12,r14,r10,b14=1,b13=0,cmd=0x08`**（RUNNER_REORDER_PD_WRITE；rA=`r12`、rB=`r14`、rC=`r10`）、`0x2658 jmp 0x23ac`（**循环**：回 0x23ac 重新做 resolution_context/SBPM/free）。
+  - 循环条件由 `0x23b4 bclr r17,7,+8` 驱动的 **r17 bit7** 与 `0x23d8` 写回 `[r16+336]` 决定；`0x2658` 无条件回 `0x23ac`，因此该循环的退出只能在 `0x23ac..` 内的 `bclr`/`call` 分支（`0x23b4` 若 bit7=1 直接跳过 `0x23d4 call`，其跳 `0x23b8` 后走 `0x23e0 jmp 0x263c` → 回 0x263c → **`0x2644`/`0x2650` 再发一次 cmd**，仍回 0x23ac → **死循环 / 多帧发送** U）。
+  - **`0x2650` 命令中 `r12` 的 bit31（`0x23e8 ins r12,r1,1,0,31` 置 1）** 很可能是 **bb_msg 的"write PD"标志位**（recon/6856 `bb_msg` 第 1 参数 rA 是 "data word w2"；`0x2650` rA=r12 即 data word，bit31 置 1 = PD write 的 valid/type 位）。**若 r12 的 bit31 不置 1 则 dispatcher 不写/丢弃**（U，但这是 p214-A 中 header_update 路径与 NATC 路径的共性：两条都经 `0x23e8` 置位）。
+- **对 p214-A 的判定**：`0x1dcc..0x1e2c` → handler 16 = `0x2450`。`0x2450` 走到 `0x259c`（`processing_header_update_length_calc`）检查 `TX_FLOW[0x102]=0x81` VALID 后继续 → 其尾部 `0x2668 movi r20,0x2a` 后 **`0x266c`**：`bset.1 r25,3,+182` 难判（p214-A 的 r25=0x10000|0 → bit3=0 → 不跳）→ `0x2674`：r30=0x80000000 → [15:8]=0 → `0x2680 r20=0` → `0x2380` → `0x23a8` 等 → 应发 `cmd=8`。**所以 p214-A 的 0 出口意味着 `0x2450` 在到 `0x266c` 前已退出**，或在 `0x2380..0x2650` 被不发出去。
+  - `0x2450` 内部关键分支（`/tmp/fw4.new.dis`）：
+    - `0x259c ld.h r18,[r16+342]`（=to_lan<<8|tx_flow）；`0x25ac ld.b r15,[0x2200+r18]`（TX_FLOW 表）；`0x25b4 bclr r15,7,-114`（bit7(VALID)==0 → `0x23ec`）。p214-A idx=0x102 VALID=1，通过。
+    - `0x25bc subs r15,0x6e-r8`、`0x25c0 ext r20,r11,14,0,0`（pkt len）、`0x25c4 cmp r20,r15; 0x25c8 ble → 0x25d4`；`0x25cc subis r19,r23,0x12`、`0x25d0 ext r15,r11,14,0,0`；**若 pkt len > (0x6e - r8) 且 r23-0x12 ≤ len → 走 `0x25d4 subis r15,0x12; ext r18,r13,9,18,0` 是"超长/不需要 TTL"路径**。普通 ICMP 64B：len=64，r8=[r16+304]（未知，U）→ `0x6e-r8` 若 0x6e=110、r8=0（常见）→ r15=110 > 64 → `ble → 0x25d4`。
+    - `0x25f8 dma_wr r14,r18,r15,mode=2,flags=0x17`：**DMA 改写 L2 头到包缓冲 `r16+r14`**（r14=r16 + l2_offset? r14 在 0x25d8–0x25e0 计算：`0x25d8 ext r18,r13,9,18,0; 0x25dc adds r18,r18,r8; 0x25e0 adds r21,r18,r19` 等；r13 为...U）。
+    - `0x2604 ins r12,r1,1,0,30`（r12 bit30=1）、`0x2610 subs r19,r14,r8`、`0x2614 ld.h r14,[r16+344]`（to_lan<<8|tx_flow）、`0x261c bset r14,15,+114`（bit15(?)==1 → `0x27e4`）、`0x2620 cmpi r19,0x40; 0x2624 bmi → 0x27dc`、`0x2628 ins r11,r19,14,0,0`（packet_len 更新）、`0x262c ld.b r15,[0x1bf9]`（`CPU_REDIRECT_MODE`，当前 0）→ `0x2634 cbnz r15 → 0x2744`；r15==0 → `0x2638 subis r11,4` 进入尾部循环。
+    - **`0x2634 cbnz [0x1bf9]`**：若 `CPU_REDIRECT_MODE` 读 0 → 走 `0x2638`（公用尾段）；若 p214 时板端 `0x1bf9` 非 0（host 可写但默认 0；`rdd_data_structures_auto.h:8585-8593` `RDD_CPU_REDIRECT_TYPE{NONE=0,ALL=1,FLOW=2}`），则会走 `0x2744`（带 `ctx_sleep 0x17E4,6/7` 的另一循环）→ U。
+  - 另：`0x1dec andis r0,r17,0x800000; 0x1df0 bne.1 0x2664`：**parser_result bit23==1 的包直接 `0x2664 jmp 0x278c`（CPU 消息）**。若 p214-A 的 ICMP 包被 parser 置了该位（如 ICMP error/特殊 proto），就会走 CPU 消息（但 p214-A 实测 r58=0 说明没走 CPU 消息）。→ 排除。
+- **对 p214-D/F 的判定**：D（TTL）→ entries[2]=0x0B80；F（SPDSVC，若 idx=3）→ `0x12B0`；这两者在 §24 前的静态里都只看到通用尾段 `0x266c/0x2674`；**而 `0x266c` 的 `r25 bit3` 闸会把任何 `actions bit3=1`（=RDD 8?）改到 `0x2944`**。p214-F 的 `actions=0x2000`（rdpa bit13=spdsvc）映射到 RDD bit?（见 26.5）若映射到 RDD **3**（`ACTION_ID_SPDSVC=3`）→ `r25=0x10008` → `r25 bit3=1` → `0x266c` 跳 `0x2944`（SPDSVC handler）→ **不是 `0x12B0`**！这是个重要的映射/路由更正：`0x266c bset r25,3` 特判的是 **RDD action bit3**，RDD action bit3 = `ACTION_ID_SPDSVC`（3）或 `ACTION_ID_...`（见 driver `rdd_action_id` 枚举，`rdd_ip_class.c:20-38`：TRAP=0,POLICER=1,TTL=2,SPDSVC=3,DSCP=4,NAT_DS=5,GRE_TUNNEL=6,OPBITS_DS=7,IPBITS_DS=8,PPPOE=9,NAT_US=10,OPBITS_US=11,IPBITS_US=12,DS_LITE=13,DEFAULT_GRE_TUNNEL=14,LLC_SNAP=15）。所以 **F（SPDSVC=rdpa bit13=0x2000）** 经 `_map_rdpa_to_rdd_actions`（`rdd_ip_class.c:39-98`）：rdpa bit13 (spdsvc) → RDD `ACTION_ID_SPDSVC`(3) → `r25=0x10008` → `0x266c` 走 `0x2944`（SPDSVC handler，`0x2944..0x2998` 含 3 个 rd_sr/op=0x12，尾部 `0x2998 ld.w r8,[0x23b0]; 0x299c st.w r14,[0x23b4]` → `0x29a0..` 回 `0x2a1c/op=0x04`；**这条链最终回 `0x29c0`（NATC 查表循环）**）→ 这也解释了 p214-F "进 entry3 都无出口"：F 实际走 `0x2944`（SPDSVC）而不是 `0x12B0`（`0x12B0` 是 `action_default`/GRE 类）。**映射细节 U，但 `0x266c` 对 bit3 的特判是确凿证据**。
+
+### 26.3 问题 2：对比"能出帧"的路径 —— L2 桥（p206）在 fw4 里怎么把包交给 BBH_TX？
+
+**答案：p206 根本不经 fw4 把包交给 BBH_TX；4.1.45 的 L2 桥接由硬件 ARL 查表 + 出向调度直发，fw4 只在 TCAM `invoke bridge`（`0x1ED4 rule_based_resolution_invoke_bridge_ds`）时才介入 L2 头改写。**
+- 证据 1：`/tmp/fw4.new.dis` 无 `hash`/ARL 查表指令；仅有 `tcam_lkp`/`natc_lkp`；`grep -n "jmp.*0x1fc0\|0x1e80\|0x1ec0\|0x1f80"` 显示 fw4 只使用 TCAM cmd_table（`0x1e80/0x1ec0/0x1f80`）。
+- 证据 2：recon-stock `M8-hwaccel-recon-stock.md:18,79-88` 的 L2 跨 vport FWD 机制描述（ARL 查表 → 按 N 直发）。
+- 证据 3：p206 实测（`docs/plans/M8-hwaccel-p206-results.md:46-76,100`）：`m3lan*` rx 0、r2=0、r16=9、r41=0、Rx#=0、`various[80/81]=0`，即 **fw4 侧计数器全 0**，说明包没进 fw4 也没进 CPU host ring；输出帧的特征只剩 L2 头改写（`tx_qos_map=1` 修复的是 DS TX qos mapper）。
+- **E5 少什么**：若要对标 p206，E5 必须要么（a）把 L3 规则下沉到 **ARL/forwarding matrix（L2）** 层（p206 路线），要么（b）让 fw4 的 NATC/TCAM 结果真的执行到 `0x2650 bb_msg cmd=8` 并被 dispatcher 接收。当前证据：(b) 缺的是 `0x2380..0x2658` 出口链路的某个字段/前置（`r9`、`[r16+336]`、`r12` 的 PD/queue 位等），或 `cmd=8` 的 rB/rC 语义与 dispatcher 期望不符（这需要 6858 dispatcher 的 `RUNNER_REORDER_PD_WRITE` 解码，仓库内无源码，U）。
+- 另：`0x1ed4 rule_based_resolution_invoke_bridge_ds` 存在，说明 TCAM 规则 `invoke bridge` 会把包交回 **bridge 解析**（`0x1f10..0x2278` 的 bridge 转发块，含 `0x2278 mcast_repl_0_header_update`、`0x2e14` TCAM cmd 等）；若想让 L3 flow 走"bridge 硬件转发"，可在 TCAM 规则里设 `invoke bridge` + host 侧 **ARL 表项**（p206 已能写 ARL + 配置 bridge hash 的 vport 项），让转发段由 ARL 完成而 fw4 不动 DAT，这是**最接近"混合方案"的已验证组合**。
+
+### 26.4 问题 3：p221 单变量实验建议（≤4 个参数变体 + 1 个代码建议）
+
+| # | 变体/操作 | 目的 | 判据（明确） |
+|---|---|---|---|
+| A | **p206 消融**：`arl_learn=0` 但保留 `bridge_iso_map=0x3f`/`tx_qos_map=1`，重跑 LAN↔LAN：预期回退化到 CPU 桥（p206c0 基线 839 Mbps、softirq~7%） | 证明 p206 的"hw FWD"确由 ARL 项完成、非 fw4 | 若 `arl_learn=0` 掉速 → 证 ARL 是唯一出口通道；同时 dump `r2/r16/r41` 与 `pktmon` |
+| B | **NATC flow 路径出口探针：把 `e5_queue` 设为一个已知会发帧的 QM 队列（如 `txflow` 对应 qptr 的 DS TX 队列 0x160/0x161/0x164），并确保 `r12[25:18]`=tx_flow 与 `TX_FLOW[idx]` 的 qptr 一致**；`e5_actions=0`，`to_lan=1`，`tx_flow=2` | 区分"出口块没执行" vs "`cmd=8` 的 queue/tx_flow 无效" | 若仍 0 出口但 `bbh_cnt` 对 **未达 TX** 计数（BBH_TX ingress）不增 → 停在 `0x2650` 之前/参数被拒；若 bbh_tx ingress 计到但 **长包被丢** → tx 侧（`tx_qos_map`/qptr）。**需 p220 已有 bbh-hw dump 作对照** |
+| C | **TCAM IP_FLOW forward：`tcam rule ... action=forward to_lan=1 egress=2 tx_flow=2 queue=161`**（TCAM 规则本身，`forw_mode` 按 RDD 正确值填）且 **`e5_enable=0`**（禁用 NATC，只让 TCAM 路径生效） | 单独验证 TCAM IP_FLOW 路径（`0x1e30`）是否能出口 | 若 TCAM forward 也 0 出口而 `res7.b31=1` → 证明**两条 flow 路径共用的 fw4 出口块**是共同卡点；若 TCAM forward 能出口 → 问题在 NATC 路径的 ctx/actions 映射 |
+| D | **`CPU_REDIRECT_MODE` 读值核对**：从 p220 的 e5dump 已见 `0x1bf9=0`；再新增 debugfs 打印 `[0x1be8..0x1bf0]`（cfg 表）确认 p220-3 时 `+2 context_offset` 与 `+4 key_offset` 仍是 0x180/0xb8 | 排除 `0x262c/0x2634` 因 `0x1bf9≠0` 改道 `0x2744` | 若 `0x1bf9` 实测非 0 → 修正 §26.2 判读；均为 0 则排除 |
+| T5（需改代码，只读下仅建议） | debugfs 旋钮：`0x1bf9` 可写（CPU_REDIRECT_MODE）；并在 `0x2380` 出口前插"是否到达 `0x2650`"的 DMEM 计数位 | 动态确认 `0x2380..0x2650` 是否执行、`cmd=8` 是否被 dispatcher 接收 | 计数增长到 1 → 卡在 dispatcher 不认 `cmd=8`；不增长 → 卡在 `0x2380` 之前的 `r9/r17` 分支（`0x2390/0x23b4`） |
+
+**建议优先级**：先 C（最小改动、能一刀切分"NATC ctx 问题" vs "fw4 出口问题"），再 B、A。若 C 证明 fw4 出口块对 TCAM forward 也不发帧，则 **L3 flow-cache 路线在 fw4 层面整体不可行**，应转回 p206 L2 路线（ARL + 转发矩阵）或混合：TCAM 规则只做 `trap`/`invoke bridge`，转发由 ARL 完成。
+
+### 26.5 问题 4：F2 映射与 D/F 入口核对
+
+- **F2 `actions=0x200` → 打印 `actions_vector_rdd=0x800`**：
+  - `0x200` 是 rdpa bit9 = `rdpa_fc_act_dslite_tunnel`（`rdpa_ip_class_basic.h:40-64` 枚举：forward=0,policer1,ttl2,reserved3,dscp4,nat5,gre6,opbit7,ipbit8,dslite9,pppoe10,l2gre11,service_q12,spdsvc13,llc_snap14，若该头文件枚举顺序如此）；`0x800` 是 rdpa bit11 = `l2gre_tunnel`。
+  - `rdd_ip_class.c:39-98 _map_rdpa_to_rdd_actions`（见 §13/§21）：rdpa bit9（dslite）在 **ds** 方向映射到 RDD `ACTION_ID_DEFAULT`(14)（bit14=0x4000）；`_map_rdd_to_rdpa_actions`（:100-131）反解 RDD bit14 在 **ds** 方向映射回 rdpa `l2gre_tunnel`(bit11=0x800) —— 因此 **decode 打印的 0x800 是"回写成 rdpa 编号"的结果，不是 RDD 真值**；真实 RDD `actions_vector=0x4000` → `ffs(0x10000|0x4000)=14` → `0x1FC0[14]=0x12AC`（`action_l2gre`；**0x12AC 在 `/tmp/fw4.bin` 里是 `0x000000fc` = NOP 字**，即该 action handler 在本版可能是 NOP/跳 0x12B0？`0x12B0=0x0480001a`… U）。这解释了"不是预期的 entry13（0x1038）/0x2000"。
+  - → **F2 判读修正**：F2 走 entry 14（`0x12AC`），不是 RDD DS_LITE(13)；无出口与 F/F2 同类（0x12AC 起点是什么需动 /tmp/fw4.bin 读 `0x12AC` 附近的字；上一轮只读了 `0x12A0..0x12C0` 的 `jmp 0x262c`，0x12AC 本身为 NOP 字 → 可能落空/0x12B0）。
+  - **`e5_dir=0` 对应方向**：从 F2 打印 0x800 可知 `e5_dir=0` 是 **DS**（因为 ds 方向 dslite→DEFAULT→回写 l2gre），与 §21 前"e5_dir=0=US"的旧假设**相反**（§13 表格曾写 `e5_dir=0=US`，此处以 F2 实测回推 ds，需核对 `xrdp_m3_m2_e5_compose` 里 `dir = e5_dir ? rdpa_dir_ds : rdpa_dir_us` 到底如何传参；若代码是 `dir = e5_dir ? us : ds` 则一致）。
+- **D（TTL `actions=0x4`）**：RDD bit2 = `ACTION_ID_TTL`(2) → `ffs(0x10004)=2` → `0x1FC0[2]=0x0B80`（`action_ttl_decrement`）；**`0x0B80` 确实是 TTL handler**（`rdd_runner_4_labels.h` `action_ttl_decrement=0xB80`）；其代码（0x0B80..0x0BFC）需核是否写 `results[2]` 或跳 `0x278c`（本轮未读，U）。D 的 `to_lan=0` 使其经过 `0x259c` 的 `bclr`/`0x25ec` 分支不同：`0x25b8` 后 `TX_FLOW[idx=0x100]=0x40` **VALID=0 → 0x23EC**（drop/异常路径）→ 这就是 D 无出口的**确证原因**（D 未 prefill idx 0x100；`e5_fill_txf1=1` 只填 idx1，`0x100` 仍为 0x40 INVALID）。**D 的 0 出口与 F2 的 0 出口原因不同**：D 是 TX_FLOW VALID=0 静默走 `0x23EC`，F/F2 是 action handler（需分列）。
+- **F（`actions=0x2000`，rdpa bit13=spdsvc）**：`_map_rdpa_to_rdd_actions`：spdsvc → RDD `ACTION_ID_SPDSVC`(3)（bit3=0x8）→ 与 `0x266c bset.1 r25,3,+182` 对 bit3 特判吻合 → 走 `0x2944`（SPDSVC handler，而不是 `0x12B0`）。`0x2944..` 尾部回 `0x2a04/0x2a24/0x29c0`（NATC 循环）→ 最终仍经 `0x266c/0x2674/0x2380` 或 `0x29c0` 循环 → 无出口。**"F 进 entry3=0x12B0" 的旧判读错误**：entry3=0x12B0 对应 RDD `ACTION_ID_SPDSVC`? 0x1FC0[3]=0x12B0，但 `r25 bit3` 特判走 `0x2944` 说明 **handler 表在 `0x266c` 前已被短路**；`0x12B0` 是 `action_default`/`action_spdsvc`? 需要看 0x2944 与 0x12B0 的 label 归属（`rdd_runner_4_labels.h` 中 `action_spdsvc=` 的地址是哪一个；本轮只见 b315 摘要列 `action_spdsvc=0x…` 未展开）。**建议 lead 侧用 `grep -n "spdsvc" rdd_runner_4_labels.h` 核实**。
+
+### 26.6 本节新增未知点
+
+1. `op=0x04`（`0x2a24`、`0x056c` 等 9 处）语义未定：若 `0x2a24` 不是"跳 0x1d90"而是别的，则 26.2(2) 的"hit 后进分派块"需重算（§21/§22 曾以 `0x2a24` 为跳转点，标 U）。
+2. `r9` 在 `0x2380` 块的来源与 `0x2394 ld.h.alt r8,[r9+r15]` 查的表（可能影响 0x2390 分支/0x2398 出口）；`0x2640 ins r14,r9,9,0,6` 用的是同一个 r9 → 该值决定 `cmd=9` 的 dest（`0x12|(r9&0x1ff)<<6`）。
+3. `0x2658 jmp 0x23ac` 造成的循环是否会按 `r17`/`resolution_context` 位自然退出（若不能则多发 `cmd=8`/卡死，与实测 0 帧矛盾 → 说明执行未到 0x2658）。
+4. `0x1ED4/0x1F10..0x2278` bridge 转发块与 `0x1660/0x149c` 的入口条件（无静态来路，可能靠计算跳转 `op=0x04`/`0xa0`）；若它是 L2 硬件转发在 fw4 内的对应体，则 E5 可通过 TCAM `invoke bridge` 走它——需动态确认。
+5. `CPU_REDIRECT_MODE`（0x1bf9）在 p214/p220 每轮的实际值（p218f 曾读 0，p220 未见重读）；`0x2634` 分支是否被误触发。
+6. `e5_dir` 与方向的真实对应（F2 反推 `e5_dir=0` 为 DS，与 §13 表格的 US 相反，需对 `xrdp_m3_m2_e5_compose` 传参核实）。
+7. `0x1FC0` handler 表项 16 项（0x1fc0..0x1fe0）+ sanity `0x1fe4` 的含义：`0x2944`（SPDSVC）是否在表内、`0x12AC` 是否 NOP 落空。

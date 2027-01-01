@@ -1,0 +1,62 @@
+p220 build record (2027-01-01, M2/E5 TCAM diagnostics: BE decode, all-buffer dump, full reason, RNR window)
+===============================================================================================
+Source: port/xrdp/xrdp_m3_probe_main.c
+  version: m3-2027-01-01-p220 (XRD_M3_VERSION line 109)
+  main.c sha256: 48f61db7cec79d7c187dddbb6c742f4c0722ad8399b2b29b361300a100d0879f
+
+Module build (incremental over p219):
+  export PATH=/home/enthlinn/BGW320/immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin:$PATH
+  K=/home/enthlinn/BGW320/immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69
+  make -C $K M=/home/enthlinn/BGW320/port/xrdp MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules
+  log: logs/p220-m3-build.log sha256 05b57b5a3f467b4f423931b91b1d7d6afabf2d3acc581fb28777d436902bb9a1
+  BUILD_RC=0; main.c warning=0/error=0 (vendor warnings + modpost missing MODULE_DESCRIPTION only); nm -u 154
+  unstripped port/xrdp/m3-build/xrdp_m3_probe.ko 7256080 B
+    md5 82f09c6f83ba77a42d46f261c3b96f2e
+    sha256 a0e0970a6f4efb9c0e18d03ef60b0eeeb88f4391aee67f1fbfff73d9f4a283f5
+  stripped port/xrdp/xrdp_m3_probe.p220.ko 1841816 B
+    md5 d974f2cbef17b58069d354c2eb2c1389
+    sha256 c4f91dd6e31c8aa6eea76be11cb3c74cd8c0939e7ac48c2599c79db4a12947ac
+  strip command: aarch64-openwrt-linux-musl-strip --strip-debug port/xrdp/xrdp_m3_probe.p220.ko
+
+Changes (port/xrdp/xrdp_m3_probe_main.c):
+  - line 49: include <linux/byteorder/generic.h>; line 109 version p220.
+  - xrdp_m3_e5_dump_pb_one/format (4749-4860): scr_hit now readb(PD+0x113)&0x80
+    (BE bit31), results[0..7] decoded with be32_to_cpu(readl(...)); res2 bits
+    printed as (res[2]>>8)&0xff = 1 means TCAM/NATC gate value, res[7] bit31
+    printed as res7_b31.  Added g_e5_pb_all / "echo all > e5_dump_pb":
+    prints every non-zero buffer (24 buffers cores 4/5/6 x 8) with BE
+    res0..7, scratch_key[192..223], scratch_res[256..277], ctx[384..511]
+    and full 512 B PD hex (8 x 64 B lines).  Default cat scan also prints
+    the same res/key/scratch/ctx compact line per non-zero buffer.
+    Dump buffer 64 KiB -> 128 KiB (XRD_M3_E5_DUMP_BUF 131072).
+  - xrdp_m3_p217_tcam_flow_format (1393): cfg4/cfg5 readback now prints all BE
+    fields: res@0, ctx@2, cmd@4, scratch@6, ks@8, cls@12 (classification_result)
+    from 0x1ae0/0x1af0 on cores 4/5/6.
+  - xrdp_m3_p217_tcam_flow_del (1342): after delete calls drv_tcam_rule_find
+    for readback and logs readback_find_rc/readback_absent; cat tcam_flow
+    shows "no active rule (last.valid=0)" after successful del.
+  - xrdp_m3_p217_tcam_parse_kv (6033): forw_mode accepts flow|pkt|packet or
+    numeric; action accepts fwd|forward|host|trap|drop; wild=1 maps match=4
+    (etype-only; rdd_tcam_rule_add rejects field_mask=0).
+  - xrdp_m3_m2_reason_off (3563): full m2_reason[0..63] dump every read, plus
+    total/flow(r2)/unknown_sa(r16)/ip_flow_miss(r41) header; m2_fc read buffer
+    4 KiB -> 16 KiB so all 64 lines fit.
+  - xrdp_m3_rnr_dmem_format (4201): fixed window 0x1e00 len 0x600 (0x1e00..0x23ff,
+    includes 6 cmd slots + 0x2380 handler table), plus existing windows; read
+    buffer 16 KiB -> 32 KiB.
+
+Repack:
+  python3 port/owrt-test/p220_build.py > logs/p220-build.log (rc=0)
+  p220_build.py sha256 d4bcc4592da6fb411d04a5f89a5c552f6d87680b671fdf9ee210b1668a259143
+  logs/p220-build.log sha256 d34036716700b5ff41097d4a567dd9bca2080c6cc28cd1ef4f9977c3c7aad538
+  base: k618p219.elf sha256 dc54c8a6a02d7848e3d8cf0066ddd9ecc0bd22eb28ee3a6c303bcae0d6fcf40c (untouched)
+  overlay: p220_overlay/etc/modules.d/60-xrdp-m3 1408 B
+           sha256 14f7952fab294b2dbe8225347e5335f87026b63455343c4889af458848c040aa
+           (= p218f overlay params + e5_tcam_action=1 (host); e5_force_ic=1 table=5 in_vport=1 match=0)
+  embedded ko: 1841816 B sha256 c4f91dd6e31c8aa6eea76be11cb3c74cd8c0939e7ac48c2599c79db4a12947ac (readback match)
+  k618p220.elf: 43425800 B md5 9a98b2196cf76545c2417b88ce389894
+                sha256 f9785af7437ed978aaacd4605e9d6e8170934db1e1852dd31f23cc5f8942de37
+  k618p220.dtb: 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc
+                sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  raw/padded/slack: 28948648 / 28948992 / 2621444 (CAPACITY 31570436)
+  copied to /mnt/c/tftproot and root@192.168.6.2:/tmp/tftp, sha256 verified on both.

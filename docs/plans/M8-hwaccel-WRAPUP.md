@@ -17,6 +17,16 @@
 - **已收敛但暂停**：NATC 命中后 **无硬件出口/L2 重写帧**。p211–p216 排除了 queue（8-bit 截断与 0/1/2/12）、TX_FLOW valid 预填（H1/H2）、SPDSVC 分支（p216SPD）、pkt mode（p216P）、TC/flows、l2_hdr_size、redirect_mode、TX_FLOW 索引等；根因收敛到 fw4 公共尾闸门 `results[2][15:8]==1`（0x2674）——NATC 命中只写 `results[2]=0x80000000`，fw4 内未见写 `0x00000100` / cmd=1 发帧路径，`0x278c` 后续无可见出口。按 U-A 记录，**M2/E5 暂停**，留作后续固件级/其他出帧入口研究。
 - **未完成/风险**：SFP vport0 的 L2 硬件直转未通（p206 只打通 LAN vport1/2/5，bridge hash 只有 vport1..5 五条、**无 vport0**）；未知 DA/FDB 同步未实现（仅学习已知 SA/DA 路径，未知 DA 仍 trap 到 CPU，仅 `m3lan0 rx`/reason17）；吞吐/CPU 占比量化已量化（见 `M8-hwaccel-perf-results.md`：硬件路径 909–917 Mbps / idle 99.5% / IRQ36 仅背景 vs CPU 桥 839–903 Mbps / idle 86–88% / ~0.5 核），仍缺多口并发、2.5G/10G 量化与真实 `bridge_iso_map=0` 可控软件桥对照。
 
+## 0.1 C 路线：L2 ARL 产品化（p222–p226，2027-01-01）
+
+- **C1 实现（p222，源码已入 `port/xrdp/`）**：默认 `arl_learn=1 arl_age_sec=300 bridge_iso_map=0x3f bridge_lan_only=0 arl_bridge_sync=1 arl_fdb_sync=1 bc_mc_to_cpu=1`；ARL 学习/老化/station move/FDB 同步统一 `g_arl_mtx`；动态桥成员隔离图（`NETDEV_CHANGEUPPER` 跟踪，iso[v]=其他成员位图）；ARL↔Linux bridge FDB 双向同步（switchdev atomic notifier + ordered workqueue，用户/静态 FDB pinned，ARL 学习/移动/老化通知 bridge）；`bc_mc_to_cpu` ingress filter bits21/22；SFP vport0 默认保留 stock bridge hash（`sfp_bridge_hash=0`）、可选 `sfp_arl_en/sfp_bridge_hash`；debugfs `arl_dump` 扩 stats。默认参数/回退/判据见 `M8-hwaccel-C-results.md`。
+- **板测结论**：
+  - **p224l 产品默认通过**：LAN 三对+双向硬件直转（CPU idle 99.9–100%、IRQ36 背景）、未知 DA 上 CPU、BC/MC 上 CPU、管理 SSH/ICMP/DHCP 正常、FDB/ARL 双向 sync、station move、300s aging 两轮过期删除+重学通过。
+  - **p225 默认**等价 p224l；**p225s 严格 `bridge_lan_only=1`** 修复 FDB 非成员风暴（`skip nonmember` 按帧日志消除，`fdb_skip_nonmember` 计数），if14 按设计走 CPU。
+  - **p225s 异常根因**：p225s 先 perf 跑 ~1.7M CPU-RX 帧后再测 SFP 27↔20，host dstRx=0、m3sfp0 0、IRQ36 0、ping 失败，无 Oops；核对所有 C overlay 均未开 `recycle_rings`（默认 0 → 无 ring17/18 feed/recycle kthread）。与 p192/p194 同类 CPU RX 回收耗尽；p194 已证 `recycle_rings=1 ring34=0` 10 分钟稳定。不是 lan_only=1 专属，产品默认在持续 CPU 回退流量下同样有风险。
+  - **p226/p226s 修复镜像**：复用 p225 ko，仅 overlay 插入 `recycle_rings=1 ring34=0`（其余与 p225/p225s 一致）。ELF：`k618p226.elf` md5 `8a8b390082b49012fead98a1ab2ae122` sha `f06e3ccca9d08d4698f80a9702c0c09061c894b0dc3540eade4bfc343ee7af0c`；`k618p226s.elf` md5 `91b3f9974a94f78e5b19bb3ec9f8c2f3` sha `22277a8f5b206bac60eec1a2e3f8520c4d6d47a2b9bc3339b18ada71fcdc7d9f`；DTB sha `910816d4…0b7929c5`。已拷 tftproot 与路由器 /tmp/tftp；待板测（判据见 `M8-hwaccel-C-results.md` §13.5）。
+- **风险/遗留**：SFP vport0 仍走 CPU（r58、US 路径，vport0 无 M1 LAN DS 硬件直转）；严格模式/台架 host MAC 迁移仍有 FDB 反复学习（控制面抖动，非 RX 停摆根因）；WiFi 长期并发与 2.5G/10G 吞吐未测；`C2/C3` 未做。
+
 ## 1. 背景与设计基座
 
 - **M8 数据面**：CPU trap 慢路径 + 硬件 ARL 命中直转。入口 RX 默认 trap 到 CPU；SA 学习写 ARL（`da_fwd+sa_FWD`），双方都学到后单播帧由 XRDP 硬件 FWD、不再进 CPU。

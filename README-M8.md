@@ -4,10 +4,10 @@
 
 > 板级操作（CFE + TFTP 内存启动、串口、HA 智能插座、测试台）不在仓库内；全程**零 eMMC 写入**，实验结束 HA off。
 
-## 当前状态（截至 2027-01-01，镜像 p201 基线 + 硬件加速 p203–p216）
+## 当前状态（截至 2027-01-01，镜像 p201 基线 + 硬件加速 p203–p225 + C1 p222–p225/p226）
 
-- **硬件加速（p203–p216）**：**M1 ARL 学习/老化/station move/SFP vport0 学习已通过**（p203/p203a）；**LAN 跨 vport L2 硬件直转已通过**（p204e2/`ffc=1` 安全；p206 `bridge_iso_map=0x3f` + `tx_qos_map=1` 修复 DS QOS mapper 后，if14↔if20、if12↔if20 四方向各 5/5、入口 CPU 计数不增；**吞吐 909–917 Mbps（线速 ~948–956 Mbps）、CPU idle 99.5%/softirq 0%/IRQ36 仅背景、netdev 0**；CPU 桥接对照 p206c0 839–903 Mbps、~0.5 核、IRQ36 ~3.7k/s）；**M2 NATC flow offload（p207–p216）** 命中已通但硬件出口未通，根因收敛到 fw4 `results[2][15:8]==1` 闸门，暂停。完整报告/板测/镜像 md5 见 `docs/plans/M8-hwaccel-WRAPUP.md` 与 `M8-hwaccel-perf-results.md`；遗留：SFP vport0 L2 直转、未知 DA/FDB 同步、多口/2.5G/10G 量化。
-
+- **C 路线 L2 ARL 产品化（p222–p225，p226 修复待测）**：p222 默认 `arl_learn=1 arl_age_sec=300 bridge_lan_only=0`、动态桥成员隔离图、ARL↔Linux bridge FDB 双向同步、BC/MC 上 CPU 与统计；p224l 产品默认板测通过（LAN 三对+双向硬件直转、未知 DA/BC/MC/管通、FDB/station move 同步、300s aging 删除/重学）；p225 等价默认+严格模式 FDB storm 修复；p225s perf 后 SFP RX 停摆根因为 overlay 未开 `recycle_rings=1`，p226/p226s 加 `recycle_rings=1 ring34=0`。详见 `docs/plans/M8-hwaccel-C-results.md`、`M8-hwaccel-p225-results.md`。
+- **硬件加速探索（p203–p216）**：
 - **LAN/WAN0-RJ45 以太口**：已打通（`m3lan0/1/4` netdev ↔ lport port0/1/4 ↔ XLMAC / BBH_TX/RX ↔ QM/DS 表 ↔ RNR/XRDP host ring ↔ FPM 回收）。
   - bench 端口口径：外壳 LAN4=lport port1、LAN3=port2、LAN2=port3；外壳 LAN1(5G)=port4（XFI/BCM54991L，未做）；WAN0-RJ45=lport port0（`m3lan0`，通用 LAN/WAN 口，可入 `br-lan` 或当 WAN）。
 - **SFP+ 光口（10G AE 模式，对端 Intel X520-2）**：**链路 + 收发 + 桥接全部通过**（镜像 p201）

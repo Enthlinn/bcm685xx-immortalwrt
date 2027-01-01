@@ -1,0 +1,40 @@
+p219 build record (2027-01-01, M2/E5 TCAM runtime cmd-table diagnostics)
+==============================================================================
+Source: port/xrdp/xrdp_m3_probe_main.c
+  version: m3-2027-01-01-p219 (XRD_M3_VERSION line 108)
+  main.c sha256: 8ae44cf58f2a6d558f8da75f6df63ca0d1708fa0af3ce125582506ee9d08e5f2
+
+Module build (incremental over p218):
+  export PATH=/home/enthlinn/BGW320/immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin:$PATH
+  K=/home/enthlinn/BGW320/immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69
+  make -C $K M=/home/enthlinn/BGW320/port/xrdp MO=/home/enthlinn/BGW320/port/xrdp/m3-build XRDP_BUILD_M3=1 ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules
+  log: logs/p219-m3-build.log sha256 f19cca6678209ce0dd6681928d3fa9f59b826317e094fbb94bab410db15ea53b
+  BUILD_RC=0; main.c warning=0/error=0 (vendor warnings + modpost only); nm -u 154
+  unstripped port/xrdp/m3-build/xrdp_m3_probe.ko 7250248 B
+    md5 afa6d3965d430ff160b810facd3c852a
+    sha256 669168b3fb2af6ffa622afa9dc3ab4152a450d48a9e4ee37137076de830110c8
+  stripped port/xrdp/xrdp_m3_probe.p219.ko 1839984 B
+    md5 d55226b62629c1d422c3083ee65d5f6b
+    sha256 9056c95e4e1e87c6466a97d1a36a6762ad3d53c2ed07636ea660e5e009b808a3
+
+Changes:
+  - rnr_dmem fixed window 0x1e00 len 0x22 -> 0x1c0 (7 slots 0x1e00..0x1fbf);
+    read buffer/format size 8192 -> 16384; header line updated to 1e00:1c0.
+  - tcam_flow format env section adds p219 cfg4/5 readback from core4/5/6
+    via ioremap(0x82300000/0x82320000/0x82340000 + 0x1ae0): BE u16
+    cfg4_cmd/scratch/keysize (@0x1ae4/1ae6/1ae8), cfg5 @0x1af4/1af6/1af8.
+  - no other functional changes; overlay/params identical to p218f.
+
+Repack:
+  python3 port/owrt-test/p219_build.py > logs/p219-build.log (rc=0)
+  p219_build.py sha256 606dc208b51212d81e01890b4e3a32c0eb3cda71d19aa69924e42109b7579a9e
+  logs/p219-build.log sha256 d766a633626df049b4556589e6ff397005e1cbe21b92edb31a695ec63e4ffa1d
+  base: k618p218f.elf sha256 b1b6e10535bc957ce9128cf1dd806a367a9bb66597ec731f769ab2a0e9eb96a6 (untouched)
+  overlay: p218f_overlay/etc/modules.d/60-xrdp-m3 sha256 aa6d0a7a5d440f0038c18b14c9a1c52b8d146b6132db98ecfe86734de8989974 (unchanged, e5_force_ic=1)
+  embedded ko: 1839984 B sha256 9056c95e4e1e87c6466a97d1a36a6762ad3d53c2ed07636ea660e5e009b808a3 (readback match)
+  k618p219.elf: 43425800 B md5 817654bd93293705f0ef22e1ef720e7d
+                sha256 dc54c8a6a02d7848e3d8cf0066ddd9ecc0bd22eb28ee3a6c303bcae0d6fcf40c
+  k618p219.dtb: 7661 B md5 3e9ecab17c3cfdecfec12f151f0342bc
+                sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  raw/padded/slack: 28946756 / 28946944 / 2623492
+  copied to /mnt/c/tftproot and root@192.168.6.2:/tmp/tftp, sha verified.

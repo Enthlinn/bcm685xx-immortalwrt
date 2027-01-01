@@ -1,0 +1,64 @@
+# p223 (L2 ARL bridge productisation C1 fixes, base k618p221.elf)
+# Built 2027-01-01.  p223 adds: SFP vport0 stock-hash preservation
+# (sfp_bridge_hash=0), WAN exclusion (bridge_lan_only=1), BC/MC ingress
+# trap (bc_mc_to_cpu=1), ARL->bridge FDB delete/learn sync (arl_fdb_sync=1).
+# A rollout fallback image p222b (arl_learn=0, sync off) reuses same ko.
+
+## 1. Module build
+# m3-build: port/xrdp/m3-build (linux-6.18.69, gcc 15.3.0 musl aarch64)
+# log: port/owrt-test/logs/p223-m3-build.log
+source:
+  port/xrdp/xrdp_m3_probe_main.c  sha256=807f3fac542f30b44d8f3c07448c3477d264aae60ca5e36eb2cac560647ec0ae  (17022 lines; version m3-2027-01-01-p223)
+  port/xrdp/xrdp_m3_netdev.c      sha256=a3d8fea42e4a5e32ec94b4bec4c5f0da62f358494b58f344e27f2c3a31d5a21d
+  port/xrdp/xrdp_m3_sfp_dp.c      sha256=070a51e547d6a623abb466ea76e589e359add64ccfd5d1db0cc7c55c28cc96d0
+  log                             sha256=dfd904575aae5839cd3ff70134da55f135d0a3c380359842d1ad868d914048d4
+compile: main.c warning=0 (only vendor warnings bdmf/access_macros/ipv6 + STAGING_DIR env warning), errors=0, nm -u=162
+unstripped port/xrdp/m3-build/xrdp_m3_probe.ko: 7,352,224 B md5=7e7e1b2b9502875feecbd5102fc7ecf5 sha256=c615ed63447a976d944a504c1c4aa7115802b499c1bb7d69f567095ed28828c4
+stripped   port/xrdp/xrdp_m3_probe.p223.ko: 1,869,904 B md5=4e6f23caadfe4b42a388780a380eab18 sha256=2208bf39b8caa29e90d8ec21347dbd53513a856bb012a1beb43093db44c98e56
+strip: aarch64-openwrt-linux-musl-strip --strip-debug port/xrdp/xrdp_m3_probe.p223.ko
+
+## 2. Overlays
+p223_overlay/etc/modules.d/60-xrdp-m3 (11 lines, 1521 B, sha256=a3fcc15d65063ba9019f2b4bf03c38fd9693ac601a5ef32f83187357b11f3f29):
+  xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1 sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=1 arl_age_sec=300 bridge_iso_map=0x3f bridge_hash=1 bridge_lan_only=1 arl_bridge_sync=1 arl_fdb_sync=1 sfp_bridge_hash=0 bc_mc_to_cpu=1 def_flow=1 def_flow_action=2 def_flow_mode=0 def_flow_sel=295 ffc=0 tx_qos_map=1 e5_enable=0 e5_cpu_redirect=0
+p222b_overlay/etc/modules.d/60-xrdp-m3 (4 lines, 843 B, sha256=45855b42082353299aaf123ff922ba2b64364103a5faf8eb680c74548fd2bfdc):
+  same as p223 but arl_learn=0 arl_bridge_sync=0 arl_fdb_sync=0 bridge_lan_only=1 sfp_bridge_hash=0 bc_mc_to_cpu=1
+
+## 3. Repack (port/owrt-test/p223_build.py, sha256=c1a2aedb69e9511a17adddbfbf9e7c94fce0d04d07757133f14899115e619894)
+base: port/owrt-test/k618p221.elf 43,425,800 B
+  sha256=0159083d43204e872c5129b231801bb0c810fa2b970a7adcf17dced28f763267
+  raw=28,953,688 padded=28,954,112 slack=2,616,324
+base DTB: port/owrt-test/k618p221.dtb 7661 B
+  md5=3e9ecab17c3cfdecfec12f151f0342bc sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+
+### k618p223.elf (+ k618p223.dtb)
+  ELF: 43,425,800 B md5=3ed6cf7ebbe3cd69600b1489962f84ae
+       sha256=c8470105fc1c9bed3332a90c0bcd7e8fadd08081a2679b633f1f05d4a910ffa4
+  DTB: 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc
+       sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5 (== k618p221.dtb)
+  entries=801 real=800 raw=28,976,852 padded=28,977,152 slack=2,593,284
+  replaced etc/modules.d/60-xrdp-m3: 1486 -> 1521 B sha256=a3fcc15d...
+  embedded lib/modules/6.18.69/xrdp_m3_probe.ko: 1,869,904 B
+       sha256=2208bf39b8caa29e90d8ec21347dbd53513a856bb012a1beb43093db44c98e56 (readback == stripped ko)
+  retained entries verified (base minus 60-xrdp-m3 unchanged; 02_network etc unchanged)
+
+### k618p222b.elf (+ k618p222b.dtb)  [p222 fallback: ARL disabled, CPU bridge]
+  ELF: 43,425,800 B md5=dffa55c46f881ec70bc1a9b2d583f151
+       sha256=cda521181a48823ec14f613e35368ba9b75eed7a18a73d8f70e11940ce70b028
+  DTB: same as above (md5 3e9ecab17c3cfdecfec12f151f0342bc)
+  entries=801 real=800 raw=28,976,172 padded=28,976,640 slack=2,593,796
+  replaced etc/modules.d/60-xrdp-m3: 1486 -> 843 B sha256=45855b42...
+  embedded lib/modules/6.18.69/xrdp_m3_probe.ko: 1,869,904 B sha256=2208bf39... (readback == stripped ko)
+
+## 4. Deployment (copied + hashes matched 2027-01-01)
+/mnt/c/tftproot/: k618p223.elf, k618p223.dtb, k618p222b.elf, k618p222b.dtb
+router root@192.168.6.2:/tmp/tftp/: same four files; md5sum matched:
+  3ed6cf7ebbe3cd69600b1489962f84ae  k618p223.elf
+  3e9ecab17c3cfdecfec12f151f0342bc  k618p223.dtb
+  dffa55c46f881ec70bc1a9b2d583f151  k618p222b.elf
+  3e9ecab17c3cfdecfec12f151f0342bc  k618p222b.dtb
+
+## 5. Result
+p223_build.py OK (base k618p221 untouched). p223 default keeps ARL enabled
+but skips vport0 bridge-hash/isolation writes, traps BC/MC at ingress,
+deletes stale bridge FDB entries on ARL aging/flush. p222b is the CPU-bridge
+fallback using the same module.

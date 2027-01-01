@@ -1,0 +1,50 @@
+p221 build record (2027-01-01) — M8 DP4/M2 E5 pure diagnostics
+================================================================
+TAG p221; base k618p220.elf/.dtb untouched; version m3-2027-01-01-p221.
+Source tree: /home/enthlinn/BGW320
+
+1. Kernel module (p221)
+   log:    port/owrt-test/logs/p221-m3-build.log
+           sha256=05b57b5a3f467b4f423931b91b1d7d6afabf2d3acc581fb28777d436902bb9a1
+   BUILD_RC=0; xrdp_m3_probe_main.c warnings/errors=0
+   log warnings: 3 (pre-existing vendor: STAGING_DIR env, bdmf_system_common.h qualifiers,
+                access_macros.h FIELD_GET redefine; no M3 warning)
+   nm -u:  154
+   unstripped: port/xrdp/m3-build/xrdp_m3_probe.ko
+               7267048 B  md5=bfcbb57e9851727287a68a51a7fc7564
+               sha256=d8e4ca52ccd2472f5ac66fa5c703738337ee82162517941e9ab78f7b8c34f195
+   stripped:   port/xrdp/xrdp_m3_probe.p221.ko  (aarch64-openwrt-linux-musl-strip --strip-debug)
+               1846776 B  md5=7d5756741e7f3b19e47e5c59f4ba1223
+               sha256=3759af29bbb21ea64ef5abee8a635cdaeab9d4ce736c67e61fef9f9fb0576710
+   main.c:     sha256=67354bc38aa17ba74772edb0c7b0ae9c70833fe9ffdd214eb1792f37b55aa003
+   modinfo:    version string m3-2027-01-01-p221 present in ko strings; vermagic 6.18.69 SMP mod_unload aarch64
+
+2. Repack (port/owrt-test/p221_build.py; sha256=1146f2355154da02a5fb0d33fb27c1c7a8da7728b876e522555de5548d01cffd)
+   base: k618p220.elf sha256=f9785af7437ed978aaacd4605e9d6e8170934db1e1852dd31f23cc5f8942de37
+         k618p220.dtb sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+   overlay: p221_overlay/etc/modules.d/60-xrdp-m3 1486 B
+            sha256=fb5b31ee7a78a19c9230321d1f9c37a7e38c1e98ae6514ff983f1a8db4d39d83
+   output:
+     k618p221.elf 43425800 B md5=84d915de5bbaec01afe23f9f21880ab1
+                  sha256=0159083d43204e872c5129b231801bb0c810fa2b970a7adcf17dced28f763267
+                  entries=801 real=800 raw=28953688 padded=28954112 slack=2616324
+     k618p221.dtb 7661 B md5=3e9ecab17c3cfdecfec12f151f0342bc
+                  sha256=910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+   embed readback: lib/modules/6.18.69/xrdp_m3_probe.ko 1846776 B
+                   sha256=3759af29bbb21ea64ef5abee8a635cdaeab9d4ce736c67e61fef9f9fb0576710
+                   == stripped ko (yes)
+                   etc/modules.d/60-xrdp-m3 1486 B sha256=fb5b31ee...d39d83 == p221_overlay
+   p221_build.py OK; base k618p220.elf untouched; previous k618p220 artifacts not overwritten.
+   repack log: port/owrt-test/logs/p221-build.log sha256=edd52d48b95229dcb5888f89eff9c0a084e3f4b98bcc8b150e19f8bde1861a68
+
+3. Copies / verification
+   /mnt/c/tftproot/k618p221.elf sha256=0159083d...763267; k618p221.dtb sha256=910816d4...29c5
+   root@192.168.6.2:/tmp/tftp/k618p221.elf sha256=0159083d...763267
+   root@192.168.6.2:/tmp/tftp/k618p221.dtb sha256=910816d4...29c5
+   (both ends match; router unreachable fallback not triggered)
+
+4. Notes
+   - p221 fixes: scr_hit now be32(readl(PD+0x110))>>31 (old readb(PD+0x113)&0x80 kept as scr_hit_old);
+     forw_mode parser "flow"->1 / "pkt"->0 (was inverted); ctx_decode fields; cpu_redirect debugfs rw
+     and e5_cpu_redirect param (0 no-op); tcam_cnt live_vals noted unusable.
+   - No board run here; board-b1 to execute T1..T6 from docs/plans/M8-hwaccel-p221-build.md.

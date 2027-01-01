@@ -203,6 +203,33 @@ bool xrdp_m3_netdev_napi_mode(void)
 	return netdev_mode && rx_mode == 1;
 }
 
+struct net_device *xrdp_m3_netdev_lport_dev(int lport)
+{
+	struct xrdp_m3_netdev_priv *priv;
+
+	if (lport < 0 || lport >= XRD_ND_LPORT_NUM)
+		return NULL;
+	priv = nd_ports[lport];
+	if (!priv || !priv->registered)
+		return NULL;
+	return priv->dev;
+}
+
+int xrdp_m3_netdev_dev_to_vport(const struct net_device *dev)
+{
+	int i;
+
+	if (!dev)
+		return -1;
+	for (i = 0; i < XRD_ND_LPORT_NUM; i++) {
+		struct xrdp_m3_netdev_priv *priv = nd_ports[i];
+
+		if (priv && priv->dev == dev)
+			return i + 1;
+	}
+	return -1;
+}
+
 static int xrdp_m3_nd_port_from_vport(u16 vport)
 {
 	/* vport 1..5 -> lport 0..4 (vport5 = XFI/LAN4 = lport4). */
@@ -699,13 +726,16 @@ int xrdp_m3_netdev_init(void)
 		struct xrdp_m3_netdev_priv *priv = nd_ports[ports[i]];
 		struct net_device *dev = priv->dev;
 
+		/* Publish before register_netdev so bridge/netdev notifiers
+		 * fired during registration can map dev -> lport. */
+		priv->registered = true;
 		rc = register_netdev(dev);
 		if (rc) {
+			priv->registered = false;
 			pr_err("xrdp_m3: netdev: register_netdev(%s) failed rc=%d\n",
 			       dev->name, rc);
 			goto err;
 		}
-		priv->registered = true;
 		priv->link_up = READ_ONCE(nd_link_up[priv->lport]);
 		if (priv->link_up) {
 			netif_carrier_on(dev);
@@ -729,8 +759,8 @@ err:
 		struct xrdp_m3_netdev_priv *priv = nd_ports[i];
 
 		if (priv && priv->dev && priv->registered) {
-			unregister_netdev(priv->dev);
 			priv->registered = false;
+			unregister_netdev(priv->dev);
 		}
 	}
 	xrdp_m3_nd_free_all();
@@ -750,8 +780,8 @@ void xrdp_m3_netdev_exit(void)
 		if (!priv || !priv->dev)
 			continue;
 		if (priv->registered) {
-			unregister_netdev(priv->dev);
 			priv->registered = false;
+			unregister_netdev(priv->dev);
 		}
 		pr_info("xrdp_m3: netdev: exit %s lport=%d rx_pkts=%lld rx_bytes=%lld rx_err=%lld rx_drop=%lld tx_pkts=%lld tx_bytes=%lld tx_err=%lld tx_drop=%lld\n",
 			priv->dev->name, priv->lport,

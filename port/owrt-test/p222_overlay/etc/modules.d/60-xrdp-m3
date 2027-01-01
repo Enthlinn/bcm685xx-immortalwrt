@@ -1,0 +1,9 @@
+# BGW320 M8 C1 p222: L2 ARL hardware bridge product default.
+# Base k618p221.elf untouched + p222 ko (dynamic bridge isolation, ARL learn/aging under mutex,
+# switchdev FDB sync, SFP vport0 bridge hash, unknown DA/BC/MC -> CPU bridge).
+# Isolation follows actual br-lan member ports (m3lan1/vport2, m3lan4/vport5 in the p190
+# lab bridge; m3lan0/vport1 is forwarded only if it is a bridge member). Set
+# bridge_lan_only=1 to strictly exclude WAN vport1 even if added to br-lan.
+# Rollback: p222c0 overlay (arl_learn=0 arl_bridge_sync=0 arl_fdb_sync=0; keeps
+# bridge_iso_map=0x3f like p206c0) returns to CPU bridge.
+xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1 phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0 pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1 sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=1 arl_age_sec=300 bridge_iso_map=0x3f bridge_hash=1 bridge_lan_only=0 arl_bridge_sync=1 arl_fdb_sync=1 def_flow=1 def_flow_action=2 def_flow_mode=0 def_flow_sel=295 ffc=0 tx_qos_map=1 e5_enable=0 e5_cpu_redirect=0

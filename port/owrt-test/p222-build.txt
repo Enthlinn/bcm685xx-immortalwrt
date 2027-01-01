@@ -1,0 +1,107 @@
+BGW320 M8 路线 C1 p222 构建记录 (2027-01-01, 未上板/未 commit)
+========================================================================
+TAG: p222 / p222c0 (fallback CPU bridge, same p222 ko)
+版本: m3-2027-01-01-p222
+
+一、源码
+--------
+port/xrdp/xrdp_m3_probe_main.c  sha256 6ec763053e6813adc55bb24e808caebb8bf1f88ed80f96d9189a90b8b57d166f  (16978 行)
+port/xrdp/xrdp_m3_netdev.c      sha256 a3d8fea42e4a5e32ec94b4bec4c5f0da62f358494b58f344e27f2c3a31d5a21d  (804 行)
+port/xrdp/xrdp_m3_sfp_dp.c      sha256 070a51e547d6a623abb466ea76e589e359add64ccfd5d1db0cc7c55c28cc96d0  (1313 行)
+
+二、编译 (0 error / 目标文件 0 warning / unresolved 162)
+---------------------------------------------------------
+工具链: immortalwrt/staging_dir/toolchain-aarch64_cortex-a53_gcc-15.3.0_musl/bin (aarch64-openwrt-linux-musl-)
+KERNEL: immortalwrt/build_dir/target-aarch64_cortex-a53_musl/linux-bcm6858_generic/linux-6.18.69
+命令:
+  make -C <KERNEL> M=$PWD/port/xrdp MO=$PWD/port/xrdp/m3-build XRDP_BUILD_M3=1 \
+       ARCH=arm64 CROSS_COMPILE=aarch64-openwrt-linux-musl- modules -j4
+日志: port/owrt-test/logs/p222-m3-build.log
+  sha256 347c738944808e5e94ec8dd0af2fa1fabde8da9e3e3ea3b3f3d8e46ac766c5f7
+  warning 仅 3 条 vendor 既有诊断 (bdmf_system_common.h / access_macros.h FIELD_GET / ipv6.h NEXTHDR_IPV4)；
+  另有 modpost "missing MODULE_DESCRIPTION" info；xrdp_m3_* 无 warning。
+  nm -u port/xrdp/xrdp_m3_probe.p222.ko | wc -l = 162
+
+未 strip 原件:
+  port/xrdp/m3-build/xrdp_m3_probe.ko
+    size 7,347,792 B
+    sha256 a613e9197accc64cdcc297e73c0fb5604ae4cb4501daef266e42be01fe396cca
+    md5    31a051fddf30aca82b6997e63962176f
+strip: aarch64-openwrt-linux-musl-strip --strip-debug
+stripped 原件:
+  port/xrdp/xrdp_m3_probe.p222.ko
+    size 1,867,456 B
+    sha256 70a9fbb452b3d18dd0984ac68881f67ae9dee9b493ef07cfbcc2d1e36bc155f0
+    md5    f8d2a408cac491a03c8f6ef73db62d93
+
+三、overlay
+----------
+p222 (默认产品配置):
+  port/owrt-test/p222_overlay/etc/modules.d/60-xrdp-m3  1139 B
+  sha256 a6f1daee2544d9a1d5aa185572bbe0f5dd03378f859aa96aee7d3d0cdab0ca2f
+  xrdp_m3_probe stage=3 enable_writes=1 lport_ports=0x13 nd_lport_mask=0x13 phy_init=1
+  phy_poll=60 phy_poll_interval_ms=100 phy_wait_ms=30000 link_cfg=1 netdev_mode=1 diag=0
+  pon_mode=ae10 pon_laser=1 sfp_dp=1 sfp_dp_mask=0xf sfp_rx_path=0 sfp_tx_path=1
+  sfp_us_queue=-1 sfp_fix_mask=0x3f sfp_dp_diag=1 arl_learn=1 arl_age_sec=300
+  bridge_iso_map=0x3f bridge_hash=1 bridge_lan_only=0 arl_bridge_sync=1 arl_fdb_sync=1
+  def_flow=1 def_flow_action=2 def_flow_mode=0 def_flow_sel=295 ffc=0 tx_qos_map=1
+  e5_enable=0 e5_cpu_redirect=0
+  说明: 默认动态跟随实际 Linux bridge 成员口（p190 实验 br-lan 为 m3lan0/m3lan1/m3lan4 →
+  vport1/2/5，因此 bridge_lan_only=0 才能让 if14=vport1 参与硬件 L2 直转）；
+  若生产环境需强制排除 WAN vport1，可设 bridge_lan_only=1（不加入 br-lan 的端口本来就被动态排除）。
+
+p222c0 (回退 CPU bridge, 同一 p222 ko):
+  port/owrt-test/p222c0_overlay/etc/modules.d/60-xrdp-m3  730 B
+  sha256 8cac077d517b4f29f670bda378fdf0b72d7f2dd20ea24ff1159cd0894bcb6528
+  同 p222 但: arl_learn=0 arl_age_sec=300 bridge_iso_map=0x3f bridge_lan_only=0
+            arl_bridge_sync=0 arl_fdb_sync=0
+  说明: 保持 bridge_iso_map=0x3f（同 p206c0；p206b0 证明 map=0 是黑洞，不用 map=0 回退）。
+
+四、repack (base = k618p221.elf, DTB = k618p221.dtb)
+-----------------------------------------------------
+base: port/owrt-test/k618p221.elf
+  size 43,425,800 B
+  sha256 0159083d43204e872c5129b231801bb0c810fa2b970a7adcf17dced28f763267
+  内嵌 overlay == p221_overlay sha256 fb5b31ee7a78a19c9230321d1f9c37a7e38c1e98ae6514ff983f1a8db4d39d83
+  内嵌 xrdp ko == xrdp_m3_probe.p221.ko sha256 3759af29bbb21ea64ef5abee8a635cdaeab9d4ce736c67e61fef9f9fb0576710
+base DTB: k618p221.dtb  sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+          md5 3e9ecab17c3cfdecfec12f151f0342bc (7661 B)
+
+脚本: port/owrt-test/p222_build.py
+  sha256 a627aabdb553e1dfea357c8b3ed3d3217d900765f0bcaa3e769a5456c09f84b7
+日志: port/owrt-test/logs/p222-build.log
+  sha256 9dfe20fea17ab1ede846736419d49f45429ef6caa0a54a67ade033ed31ac361f
+  (注意: repack 生成条目 mtime 参与外层 ELF，重复构建 ELF md5 会变化；内嵌内容 sha 不变。
+   以下为最终落盘版本。)
+
+k618p222.elf:
+  size 43,425,800 B
+  sha256 c12371d2f6ce373b36abc5b1f0cc557d12c06929617e931eec7a176b3398d050
+  md5    907df8eb63479a5cbc13ecb2c154bdd8
+  entries=801 real=800
+  raw=28,974,020  padded=28,974,080  capacity=31,570,436  slack=2,596,356
+  内嵌 60-xrdp-m3: 1139 B sha256 a6f1daee2544d9a1d5aa185572bbe0f5dd03378f859aa96aee7d3d0cdab0ca2f
+  内嵌 ko: 1,867,456 B sha256 70a9fbb452b3d18dd0984ac68881f67ae9dee9b493ef07cfbcc2d1e36bc155f0 (回读==stripped ko)
+k618p222.dtb:
+  size 7,661 B
+  sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+  md5    3e9ecab17c3cfdecfec12f151f0342bc
+
+k618p222c0.elf:
+  size 43,425,800 B
+  sha256 09076eb6bc26d7e7830ef5e040f1f24b6c707c522440473f5a6cfa79f6612787
+  md5    9506941241efab3e3c1c6ba73578baf0
+  entries=801 real=800
+  raw=28,973,612  padded=28,974,080  capacity=31,570,436  slack=2,596,356
+  内嵌 60-xrdp-m3: 730 B sha256 8cac077d517b4f29f670bda378fdf0b72d7f2dd20ea24ff1159cd0894bcb6528
+  内嵌 ko: 1,867,456 B sha256 70a9fbb452b3d18dd0984ac68881f67ae9dee9b493ef07cfbcc2d1e36bc155f0 (回读==stripped ko)
+k618p222c0.dtb: 同 p222.dtb sha256 910816d4...
+
+五、部署/回读
+-------------
+/mnt/c/tftproot/k618p222.elf     sha256 c12371d2f6ce373b36abc5b1f0cc557d12c06929617e931eec7a176b3398d050
+/mnt/c/tftproot/k618p222.dtb     sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+/mnt/c/tftproot/k618p222c0.elf   sha256 09076eb6bc26d7e7830ef5e040f1f24b6c707c522440473f5a6cfa79f6612787
+/mnt/c/tftproot/k618p222c0.dtb   sha256 910816d4de754c6141cf3432364f0b872b4f30d8b1bd9520c38b19ff0b7929c5
+root@192.168.6.2:/tmp/tftp/ 同名四文件 sha256 已核对一致（仅 SSH pq KEX 提示，无影响）。
+base k618p221.elf 未修改（前后 sha256 一致）。
